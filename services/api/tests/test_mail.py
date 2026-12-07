@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.main import app as fastapi_app
@@ -221,3 +223,174 @@ def test_patch_settings_validates_color_and_updates(mail_app):
         1,
         {"display_name": "Réception", "color_tag": "#103d2c"},
     )
+
+
+# --- T03 : isolation des comptes (organisation / boîte / pièce jointe) --------
+
+def organization_row(mailbox_id: int, org_id: int, address: str, display_name: str) -> dict:
+    """Ligne de `mailboxes` telle que la renvoie le dépôt, rattachée à une organisation."""
+    return {
+        "id": mailbox_id,
+        "org_id": org_id,
+        "address": address,
+        "display_name": display_name,
+        "color_tag": "#568B47",
+        "signature_html": "",
+        "stalwart_principal": address,
+        "credentials_encrypted": ENCRYPTED_PASSWORD,
+        "is_default": mailbox_id == 1,
+    }
+
+
+class FakeCursor:
+    """Curseur psycopg2 minimal : ne simule que les deux requêtes de `MailRepository`."""
+
+    def __init__(self, database: "FakeDatabase"):
+        self._database = database
+        self.rowcount = 0
+        self._rows: list[dict] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        statement = " ".join(sql.split())
+        if statement.startswith("SELECT") and "FROM mailboxes" in statement:
+            org_id = params[0]
+            self._rows = [
+                dict(row) for row in self._database.mailboxes if row["org_id"] == org_id
+            ]
+            self.rowcount = len(self._rows)
+        elif statement.startswith("UPDATE mailboxes"):
+            mailbox_id, org_id = params[-2], params[-1]
+            self.rowcount = sum(
+                1
+                for row in self._database.mailboxes
+                if row["id"] == mailbox_id and row["org_id"] == org_id
+            )
+        else:
+            raise AssertionError(f"Requête non simulée par FakeCursor : {statement}")
+
+    def fetchall(self) -> list[dict]:
+        return list(self._rows)
+
+
+class FakeDatabase:
+    """Connexion PostgreSQL simulée, limitée aux requêtes réellement utilisées par `MailRepository`."""
+
+    def __init__(self, mailboxes: list[dict]):
+        self.mailboxes = mailboxes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self, **_kwargs):
+        return FakeCursor(self)
+
+    def rollback(self):
+        pass
+
+
+TWO_ORGANIZATIONS = [
+    organization_row(1, 1, "contact@hotel-a.localhost", "Réception"),
+    organization_row(2, 1, "reservations@hotel-a.localhost", "Réservations"),
+    organization_row(9, 2, "direction@hotel-b.localhost", "Direction B"),
+]
+
+
+def test_repository_list_is_scoped_to_organization():
+    """Une lecture ne doit jamais remonter les boîtes d'une autre organisation."""
+    database = FakeDatabase(TWO_ORGANIZATIONS)
+    assert [row["id"] for row in mail_router.MailRepository(database, 1).list()] == [1, 2]
+    assert [row["id"] for row in mail_router.MailRepository(database, 2).list()] == [9]
+
+
+def test_repository_update_settings_rejects_foreign_mailbox():
+    """La mutation porte sur `(id, org_id)` : une boîte hors organisation est introuvable."""
+    database = FakeDatabase(TWO_ORGANIZATIONS)
+    repository = mail_router.MailRepository(database, 1)
+    with pytest.raises(HTTPException) as excinfo:
+        repository.update_settings(9, {"display_name": "Direction B"})
+    assert excinfo.value.status_code == 404
+    repository.update_settings(1, {"display_name": "Réception"})  # boîte de l'organisation : OK
+
+
+def test_get_repository_requires_an_organization():
+    """Un porteur de jeton sans organisation ne peut pas accéder à la messagerie."""
+    with pytest.raises(HTTPException) as excinfo:
+        mail_router.get_repository(user={"id": 1, "org_id": None}, db=object())
+    assert excinfo.value.status_code == 403
+
+
+def test_get_repository_binds_the_user_organization():
+    database = FakeDatabase([])
+    repository = mail_router.get_repository(user={"id": 1, "org_id": 7}, db=database)
+    assert isinstance(repository, mail_router.MailRepository)
+    assert repository.org_id == 7
+    assert repository.db is database
+
+
+def test_mailbox_outside_organization_is_invisible(mail_app):
+    """Le dépôt simulé ne rend que les boîtes de l'organisation : un id étranger vaut introuvable."""
+    client = mail_app.install(jmap_transport())
+    assert client.get("/api/mail/folders", params={"mailbox_id": 99}).status_code == 404
+    assert client.get("/api/mail/threads", params={"mailbox_id": 99}).status_code == 404
+
+
+def test_mailbox_selector_rejects_contradictory_scope(mail_app):
+    client = mail_app.install(jmap_transport())
+    response = client.get(
+        "/api/mail/folders",
+        params={"mailbox_id": 1},
+        headers={"x-mailbox-id": "2"},
+    )
+    assert response.status_code == 422
+
+
+def test_attachment_reference_is_bound_to_its_mailbox(mail_app):
+    http = httpx.AsyncClient(transport=jmap_transport())
+    context = MailContext(FakeMailRepository(mailbox_rows()), http)
+    try:
+        reference = context.attachment_ref(1, "b1", "devis.pdf", "application/pdf")
+        assert context.resolve_attachment(reference, 1)[0] == 1
+        with pytest.raises(HTTPException) as excinfo:
+            context.resolve_attachment(reference, 2)
+        assert excinfo.value.status_code == 404
+    finally:
+        asyncio.run(http.aclose())
+
+
+def test_routes_bind_the_repository_to_the_token_organization(monkeypatch):
+    """Bout en bout HTTP : le dépôt réel est construit depuis l'organisation du jeton."""
+    monkeypatch.setenv("MAIL_CREDENTIALS_KEY", FERNET_KEY.decode("ascii"))
+    database = FakeDatabase(TWO_ORGANIZATIONS)
+    fastapi_app.dependency_overrides[mail_router.get_current_user] = (
+        lambda: {"id": 1, "org_id": 1}
+    )
+    fastapi_app.dependency_overrides[mail_router.get_db] = lambda: database
+    monkeypatch.setattr(
+        mail_router, "http_client", lambda: httpx.AsyncClient(transport=jmap_transport())
+    )
+    try:
+        with TestClient(fastapi_app) as client:
+            response = client.get("/api/mail/accounts")
+            assert response.status_code == 200
+            assert [box["id"] for box in response.json()] == [1, 2]
+            # La boîte de l'organisation B reste invisible depuis ce jeton.
+            assert client.get("/api/mail/folders", params={"mailbox_id": 9}).status_code == 404
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+
+def test_mail_routes_never_log_credentials(mail_app, caplog):
+    client = mail_app.install(jmap_transport())
+    with caplog.at_level(logging.DEBUG):
+        assert client.get("/api/mail/accounts").status_code == 200
+    assert MAIL_PASSWORD not in caplog.text
+    assert ENCRYPTED_PASSWORD not in caplog.text

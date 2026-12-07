@@ -193,6 +193,24 @@ Comparaison `docs/API_CONTRACT.md` §5 ↔ `services/api/app/routers/mail.py` �
 - Aucune route pour les opérations groupées, la mise en attente ou l'envoi programmé :
   extensions à spécifier en T08/T14/T15.
 
+### 5.1 Isolation des comptes (T03 — livré)
+
+Chaque lecture ou mutation est bornée à l'organisation portée par le jeton, puis à la boîte
+sélectionnée. Les garanties sont vérifiées hors réseau par 9 tests ajoutés à
+`services/api/tests/test_mail.py` (54 tests au total) :
+
+| Garantie | Mécanisme serveur | Test |
+|---|---|---|
+| Lecture bornée à l'organisation | `MailRepository.list()` filtre `WHERE org_id = %s` | `test_repository_list_is_scoped_to_organization` |
+| Mutation bornée à l'organisation | `UPDATE … WHERE id = %s AND org_id = %s`, `rowcount != 1 → 404` | `test_repository_update_settings_rejects_foreign_mailbox` |
+| Organisation obligatoire | `get_repository` → `403` si `org_id` absent | `test_get_repository_requires_an_organization` |
+| Dépôt lié au jeton | `get_repository` construit `MailRepository(db, user.org_id)` | `test_get_repository_binds_the_user_organization` |
+| Boîte hors organisation invisible | `MailContext.row()` → `404` | `test_mailbox_outside_organization_is_invisible` |
+| Portée unique et cohérente | `mailbox_selector` refuse une contradiction query/header → `422` | `test_mailbox_selector_rejects_contradictory_scope` |
+| Pièce jointe liée à sa boîte | `resolve_attachment` (HMAC + `mailbox_id == selector`) → `404` | `test_attachment_reference_is_bound_to_its_mailbox` |
+| Bout en bout HTTP | dépôt réel construit depuis le jeton (org A) ; boîte de l'org B → `404` | `test_routes_bind_the_repository_to_the_token_organization` |
+| Aucun secret journalisé | aucun mot de passe (clair ou chiffré) dans les journaux | `test_mail_routes_never_log_credentials` |
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -201,6 +219,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 |---|---|---|---|---|---|---|
 | Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | à faire | — |
 | Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | partiel | backend prêt, UI absente |
+| Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
 | Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | à faire | UI absente |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | à faire | route de vue « Tous » à définir |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
@@ -259,4 +278,10 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   Stalwart (dev) pour provisionner par script. Tests hors réseau (10) et `./scripts/verify.sh`
   verts (45 tests) ; corpus vérifié de bout en bout via l'API, isolation Hôtel A / Hôtel B
   confirmée.
+- **2026-12-08 (T03)** : contraction du contrat v1 §5 revalidée (routes, champs, code de
+  statut conformes, voir §5) ; isolation des comptes verrouillée par 9 tests hors réseau
+  (`services/api/tests/test_mail.py`) : lecture et mutation bornées à `org_id`, organisation
+  obligatoire (403), boîte hors organisation introuvable (404), portée query/header cohérente
+  (422), pièce jointe liée à sa boîte (404), bout en bout HTTP sur dépôt réel, absence de
+  secret dans les journaux. `./scripts/verify.sh` vert (54 tests).
 
