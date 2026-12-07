@@ -88,8 +88,8 @@ export default function ComposeWindow({ compose }) {
 
   return (
     <div
-      className={`pointer-events-auto flex flex-col overflow-hidden rounded-t-card border border-line bg-white shadow-chat ${
-        compose.maximized ? "h-[70vh] w-[560px]" : "h-[460px] w-[460px]"
+      className={`pointer-events-auto flex flex-col overflow-hidden bg-white shadow-chat max-lg:fixed max-lg:inset-0 max-lg:z-50 max-lg:rounded-none max-lg:border-0 lg:rounded-t-card lg:border lg:border-line ${
+        compose.maximized ? "lg:h-[70vh] lg:w-[560px]" : "lg:h-[460px] lg:w-[460px]"
       }`}
     >
       <header className="flex items-center gap-2 bg-ink px-4 py-3 text-white">

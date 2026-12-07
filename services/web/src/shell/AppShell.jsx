@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthProvider.jsx";
@@ -13,9 +14,7 @@ function SidebarLink({ to, label, Icon: Component }) {
       to={to}
       className={({ isActive }) =>
         `flex items-center gap-3 rounded-input px-3 py-2.5 text-sm font-bold transition ${
-          isActive
-            ? "bg-soft text-forest-dark"
-            : "text-muted hover:bg-cream hover:text-ink"
+          isActive ? "bg-soft text-forest-dark" : "text-muted hover:bg-cream hover:text-ink"
         }`
       }
     >
@@ -25,8 +24,8 @@ function SidebarLink({ to, label, Icon: Component }) {
   );
 }
 
-/** Cadre applicatif : navigation Workspace à gauche, contenu à droite. */
-export default function AppShell() {
+/** Contenu partagé entre la colonne fixe (grand écran) et le tiroir (petit écran). */
+function SidebarContent({ onNavigate }) {
   const { user, logout, isAdmin } = useAuth();
   const navigate = useNavigate();
 
@@ -36,39 +35,75 @@ export default function AppShell() {
   };
 
   return (
-    <div className="flex h-full bg-white">
-      <aside className="flex w-[248px] flex-none flex-col border-r border-line bg-cream">
-        <div className="px-5 py-6">
-          <Logo size={26} tagline={user?.org_name || "Workspace"} />
-        </div>
+    <>
+      <div className="px-5 py-6">
+        <Logo size={26} tagline={user?.org_name || "Workspace"} />
+      </div>
 
-        <nav className="flex flex-col gap-1 px-3">
-          {NAV.map((item) => (
-            <SidebarLink key={item.to} {...item} />
-          ))}
-          {isAdmin ? (
-            <div className="mt-2 px-3 py-2 text-[11px] font-bold uppercase tracking-[1.8px] text-muted">
-              Administration
-            </div>
-          ) : null}
-        </nav>
-
-        <div className="mt-auto border-t border-line p-4">
-          <div className="flex items-center gap-3">
-            <Avatar person={{ name: user?.full_name, email: user?.email }} color="#252722" size="md" />
-            <div className="min-w-0">
-              <p className="truncate text-sm font-bold text-ink">{user?.full_name}</p>
-              <p className="truncate text-xs text-muted">{user?.email}</p>
-            </div>
+      <nav className="flex flex-col gap-1 px-3" onClick={onNavigate}>
+        {NAV.map((item) => (
+          <SidebarLink key={item.to} {...item} />
+        ))}
+        {isAdmin ? (
+          <div className="mt-2 px-3 py-2 text-[11px] font-bold uppercase tracking-[1.8px] text-muted">
+            Administration
           </div>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="mt-3 w-full rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark"
-          >
-            Se déconnecter
-          </button>
+        ) : null}
+      </nav>
+
+      <div className="mt-auto border-t border-line p-4">
+        <div className="flex items-center gap-3">
+          <Avatar person={{ name: user?.full_name, email: user?.email }} color="#252722" size="md" />
+          <div className="min-w-0">
+            <p className="truncate text-sm font-bold text-ink">{user?.full_name}</p>
+            <p className="truncate text-xs text-muted">{user?.email}</p>
+          </div>
         </div>
+        <button
+          type="button"
+          onClick={onLogout}
+          className="mt-3 w-full rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark"
+        >
+          Se déconnecter
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** Cadre applicatif : navigation Workspace (colonne ou tiroir), contenu à droite. */
+export default function AppShell() {
+  const [navOpen, setNavOpen] = useState(false);
+
+  return (
+    <div className="flex h-full flex-col bg-white lg:flex-row">
+      <header className="flex items-center gap-3 border-b border-line px-4 py-3 lg:hidden">
+        <button
+          type="button"
+          onClick={() => setNavOpen(true)}
+          aria-label="Ouvrir le menu"
+          className="flex h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+        >
+          <Icon.Menu size={20} />
+        </button>
+        <Logo size={22} tagline="Workspace" />
+      </header>
+
+      {navOpen ? (
+        <div
+          className="fixed inset-0 z-40 bg-ink/30 lg:hidden"
+          onClick={() => setNavOpen(false)}
+          aria-hidden="true"
+        />
+      ) : null}
+
+      <aside
+        aria-label="Navigation du Workspace"
+        className={`fixed inset-y-0 left-0 z-50 flex w-[248px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
+          navOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <SidebarContent onNavigate={() => setNavOpen(false)} />
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col">

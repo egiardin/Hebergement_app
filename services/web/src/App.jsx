@@ -32,8 +32,9 @@ export default function App() {
         }
       >
         <Route index element={<Navigate to="/messagerie" replace />} />
-        <Route path="messagerie" element={<MailPage />} />
-        <Route path="messagerie/:folderId" element={<MailPage />} />
+        {/* Une seule route à segments optionnels : MailProvider reste monté,
+            donc les brouillons survivent aux changements d'URL. */}
+        <Route path="messagerie/:mailboxId?/:folderId?" element={<MailPage />} />
         <Route path="*" element={<Navigate to="/messagerie" replace />} />
       </Route>
     </Routes>

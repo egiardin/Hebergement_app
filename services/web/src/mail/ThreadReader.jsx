@@ -1,10 +1,13 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import Avatar from "../components/Avatar.jsx";
 import Icon from "../components/Icon.jsx";
-import { displayName, fullDate, formatSize, recipientsLabel } from "../lib/format.js";
-import { sanitizeHtml } from "../lib/sanitize.js";
+import { displayName, fullDate, formatSize, listDate, recipientsLabel } from "../lib/format.js";
+import { collapseQuotes, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
 import { useMail } from "./MailProvider.jsx";
+
+const BODY_CLASS =
+  "px-4 pb-3 text-sm leading-relaxed text-ink [&_a]:text-forest [&_a]:underline [&_img]:max-w-full";
 
 function Attachment({ file, mailboxId }) {
   const href = `/api/mail/attachments/${encodeURIComponent(file.blob_id)}?mailbox_id=${mailboxId}`;
@@ -21,124 +24,218 @@ function Attachment({ file, mailboxId }) {
   );
 }
 
-function MessageCard({ message, mailboxId }) {
+/** Message déplié : en-têtes détaillés, corps HTML assaini (citations repliées) ou texte. */
+function MessageCard({ message, mailboxId, showText, onToggle, onReply }) {
   const body = useMemo(
-    () => sanitizeHtml(message.html_body || "<p></p>"),
+    () => collapseQuotes(sanitizeHtml(message.html_body || "<p></p>")),
     [message.html_body]
   );
+  const text = message.text_body?.trim() || htmlToText(message.html_body);
+
   return (
-    <article className="rounded-card border border-line bg-white p-5 shadow-card">
-      <header className="flex items-start gap-3">
+    <article className="overflow-hidden rounded-card border border-line bg-white shadow-card">
+      <header className="flex items-start gap-3 border-b border-line px-4 py-3">
         <Avatar person={message.from} color="#103d2c" size="md" />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-x-2">
-            <span className="text-sm font-extrabold text-ink">
-              {displayName(message.from)}
-            </span>
+            <span className="text-sm font-extrabold text-ink">{displayName(message.from)}</span>
             <span className="text-xs text-muted">&lt;{message.from.email}&gt;</span>
           </div>
           <p className="truncate text-xs text-muted">
             à {recipientsLabel(message.to)}
             {message.cc?.length ? ` · cc ${recipientsLabel(message.cc)}` : ""}
           </p>
+          <time className="text-[11px] text-muted">{fullDate(message.date)}</time>
         </div>
-        <time className="flex-none text-xs text-muted">{fullDate(message.date)}</time>
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-label="Réduire le message"
+          title="Réduire le message"
+          className="flex h-7 w-7 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+        >
+          <Icon.Chevron size={16} className="rotate-180" />
+        </button>
       </header>
 
-      <div
-        className="prose-mail mt-4 text-sm leading-relaxed text-ink [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-4 [&_blockquote]:text-muted [&_img]:max-w-full"
-        dangerouslySetInnerHTML={{ __html: body }}
-      />
+      <div className={BODY_CLASS}>
+        {showText ? (
+          <pre className="whitespace-pre-wrap break-words font-sans text-sm text-ink">
+            {text || "(message vide)"}
+          </pre>
+        ) : (
+          <div dangerouslySetInnerHTML={{ __html: body }} />
+        )}
+      </div>
 
       {message.attachments?.length ? (
-        <div className="mt-4 flex flex-wrap gap-2 border-t border-line pt-4">
+        <div className="flex flex-wrap gap-2 border-t border-line px-4 py-3">
           {message.attachments.map((file) => (
             <Attachment key={file.blob_id} file={file} mailboxId={mailboxId} />
           ))}
         </div>
       ) : null}
+
+      <div className="flex items-center gap-3 border-t border-line px-4 py-2">
+        <button
+          type="button"
+          onClick={onReply}
+          className="flex items-center gap-1.5 text-xs font-bold text-muted transition hover:text-forest"
+        >
+          <Icon.Reply size={15} /> Répondre
+        </button>
+      </div>
     </article>
   );
 }
 
-/** Volet de lecture d'une conversation (du plus ancien au plus récent). */
-export default function ThreadReader() {
+/** Message replié : aperçu compact, cliquable pour déplier. */
+function CollapsedMessage({ message, onExpand }) {
+  const preview = (message.text_body || htmlToText(message.html_body) || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 140);
+  return (
+    <button
+      type="button"
+      onClick={onExpand}
+      className="flex items-center gap-3 rounded-card border border-line bg-white px-4 py-3 text-left transition hover:border-forest"
+    >
+      <Avatar person={message.from} color="#103d2c" size="sm" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-bold text-ink">{displayName(message.from)}</span>
+        <span className="block truncate text-xs text-muted">{preview || "(message vide)"}</span>
+      </span>
+      <time className="flex-none text-xs text-muted">{listDate(message.date)}</time>
+      <Icon.Chevron size={16} className="flex-none text-muted" />
+    </button>
+  );
+}
+
+/** Volet de lecture : messages du plus ancien au plus récent, dernier ouvert. */
+export default function ThreadReader({ className = "flex" }) {
   const { activeThread, loadingThread, activeMailboxId, openCompose, closeThread, patchMessage } =
     useMail();
+  const [expanded, setExpanded] = useState([]);
+  const [showText, setShowText] = useState(false);
 
-  if (loadingThread && !activeThread) {
-    return (
-      <section className="flex flex-1 items-center justify-center text-sm text-muted">
-        Ouverture de la conversation…
-      </section>
-    );
-  }
+  const messages = activeThread?.messages || [];
+  const lastId = messages.length ? messages[messages.length - 1].id : null;
 
-  if (!activeThread) {
-    return (
-      <section className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-muted">
-        <Icon.Inbox size={40} className="text-line" />
-        <p className="text-sm">Sélectionne une conversation pour la lire.</p>
-      </section>
+  // À l'ouverture d'une conversation : dernier message déplié, les autres repliés.
+  useEffect(() => {
+    setExpanded(lastId ? [lastId] : []);
+    setShowText(false);
+  }, [activeThread?.thread_id, lastId]);
+
+  const toggle = (id) =>
+    setExpanded((current) =>
+      current.includes(id) ? current.filter((value) => value !== id) : [...current, id]
     );
-  }
 
   const mailboxId =
-    activeMailboxId === "all" ? Number(activeThread.thread_id.split(":")[0]) : activeMailboxId;
-  const first = activeThread.messages[0];
+    activeMailboxId === "all" ? Number((activeThread?.thread_id || "").split(":")[0]) : activeMailboxId;
 
-  const reply = () => {
+  const reply = (message) => {
+    const subject = activeThread?.subject || "";
     openCompose({
       mailboxId,
-      to: first?.from?.email || "",
-      subject: /^re:/i.test(activeThread.subject)
-        ? activeThread.subject
-        : `Re: ${activeThread.subject}`,
-      inReplyTo: first?.id || null,
+      to: message?.from?.email || messages[0]?.from?.email || "",
+      subject: /^re:/i.test(subject) ? subject : `Re: ${subject}`,
+      inReplyTo: message?.id || messages[0]?.id || null,
     });
   };
 
   const markUnread = async () => {
-    const last = activeThread.messages[activeThread.messages.length - 1];
+    const last = messages[messages.length - 1];
+    if (!last) return;
     await patchMessage(last.id, { is_unread: true }).catch(() => {});
     closeThread();
   };
 
   return (
-    <section className="flex min-w-0 flex-1 flex-col bg-cream">
-      <header className="flex items-center gap-3 border-b border-line bg-white px-4 py-3">
-        <button
-          type="button"
-          onClick={closeThread}
-          aria-label="Fermer la conversation"
-          className="flex h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
-        >
-          <Icon.Back size={18} />
-        </button>
-        <h2 className="min-w-0 flex-1 truncate text-base font-extrabold tracking-[-0.02em] text-ink">
-          {activeThread.subject || "(sans objet)"}
-        </h2>
-        <button
-          type="button"
-          onClick={markUnread}
-          className="rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-muted transition hover:border-forest hover:text-forest"
-        >
-          Marquer non lu
-        </button>
-        <button
-          type="button"
-          onClick={reply}
-          className="flex items-center gap-2 rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
-        >
-          <Icon.Reply size={16} /> Répondre
-        </button>
-      </header>
+    <section className={`min-w-0 flex-1 flex-col bg-cream ${className}`}>
+      {loadingThread && !activeThread ? (
+        <div className="flex flex-1 items-center justify-center text-sm text-muted">
+          Ouverture de la conversation…
+        </div>
+      ) : !activeThread ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-muted">
+          <Icon.Inbox size={40} className="text-line" />
+          <p className="text-sm">Sélectionne une conversation pour la lire.</p>
+        </div>
+      ) : (
+        <>
+          <header className="flex items-center gap-2 border-b border-line bg-white px-3 py-3 sm:px-4">
+            <button
+              type="button"
+              onClick={closeThread}
+              aria-label="Fermer la conversation"
+              className="flex h-9 w-9 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+            >
+              <Icon.Back size={18} />
+            </button>
+            <h2 className="min-w-0 flex-1 truncate text-base font-extrabold tracking-[-0.02em] text-ink">
+              {activeThread.subject || "(sans objet)"}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowText((value) => !value)}
+              aria-label={showText ? "Afficher en HTML" : "Afficher en texte brut"}
+              title={showText ? "Afficher en HTML" : "Afficher en texte brut"}
+              className={`flex h-9 w-9 flex-none items-center justify-center rounded-full transition hover:bg-cream hover:text-ink ${
+                showText ? "text-forest" : "text-muted"
+              }`}
+            >
+              <Icon.Text size={17} />
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              aria-label="Imprimer la conversation"
+              title="Imprimer"
+              className="flex h-9 w-9 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+            >
+              <Icon.Print size={17} />
+            </button>
+            <button
+              type="button"
+              onClick={markUnread}
+              className="hidden flex-none rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-muted transition hover:border-forest hover:text-forest sm:block"
+            >
+              Marquer non lu
+            </button>
+            <button
+              type="button"
+              onClick={() => reply(messages[messages.length - 1])}
+              className="flex flex-none items-center gap-2 rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
+            >
+              <Icon.Reply size={16} /> Répondre
+            </button>
+          </header>
 
-      <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
-        {activeThread.messages.map((message) => (
-          <MessageCard key={message.id} message={message} mailboxId={mailboxId} />
-        ))}
-      </div>
+          <div className="scroll-thin print-area flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 sm:p-5">
+            {messages.map((message) =>
+              expanded.includes(message.id) ? (
+                <MessageCard
+                  key={message.id}
+                  message={message}
+                  mailboxId={mailboxId}
+                  showText={showText}
+                  onToggle={() => toggle(message.id)}
+                  onReply={() => reply(message)}
+                />
+              ) : (
+                <CollapsedMessage
+                  key={message.id}
+                  message={message}
+                  onExpand={() => toggle(message.id)}
+                />
+              )
+            )}
+          </div>
+        </>
+      )}
     </section>
   );
 }

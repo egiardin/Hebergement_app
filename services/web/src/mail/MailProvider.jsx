@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api } from "../lib/api.js";
 
@@ -36,42 +37,81 @@ function emptyCompose(mailboxId) {
   };
 }
 
+/** Décode un paramètre d'URL sans jamais lever d'exception. */
+function decodeParam(value) {
+  if (!value) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** « all » ou un identifiant numérique ; tout le reste est invalide. */
+function mailboxFromParam(value) {
+  if (!value) return null;
+  if (value === "all") return "all";
+  return /^[1-9][0-9]*$/.test(value) ? Number(value) : null;
+}
+
 /**
- * Source de vérité du webmail : comptes, dossiers, conversations et fenêtres de
- * rédaction. Chaque appel réseau reste borné par `mailbox_id`, comme l'exige le contrat.
+ * Source de vérité du webmail. La navigation (compte, dossier, conversation,
+ * recherche, page) vit dans l'URL : le bouton retour, les liens profonds et le
+ * rechargement fonctionnent, tandis que les données restent chargées ici.
  */
 export function MailProvider({ children }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const params = useParams();
+  const [searchParams] = useSearchParams();
+
   const [accounts, setAccounts] = useState([]);
-  const [activeMailboxId, setActiveMailboxId] = useState(null);
   const [folders, setFolders] = useState([]);
-  const [activeFolderId, setActiveFolderId] = useState(null);
-  const [query, setQuery] = useState("");
   const [threads, setThreads] = useState({ total: 0, items: [] });
-  const [page, setPage] = useState(1);
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [activeThread, setActiveThread] = useState(null);
   const [loadingThread, setLoadingThread] = useState(false);
   const [error, setError] = useState("");
   const [composes, setComposes] = useState([]);
-  const loadedRef = useRef(false);
+  const [reloadToken, setReloadToken] = useState(0);
+  const accountsRequested = useRef(false);
 
-  const loadAccounts = useCallback(async () => {
-    const list = await api.get("/mail/accounts");
-    setAccounts(list);
-    return list;
-  }, []);
+  // --- Navigation dérivée de l'URL -----------------------------------------
+  const mailboxParam = params.mailboxId || null;
+  const activeMailboxId = mailboxFromParam(mailboxParam);
+  const activeFolderId = decodeParam(params.folderId);
+  const query = searchParams.get("q") || "";
+  const threadParam = searchParams.get("thread") || null;
+  const page = Math.max(1, Number(searchParams.get("page")) || 1);
 
-  // Chargement initial : comptes puis boîte par défaut.
+  const mailboxSegment = activeMailboxId === "all" ? "all" : String(activeMailboxId);
+
+  /** Réécrit les paramètres de recherche en conservant le chemin courant. */
+  const updateSearch = useCallback(
+    (patch, options = {}) => {
+      const next = new URLSearchParams(location.search);
+      Object.entries(patch).forEach(([key, value]) => {
+        if (value === null || value === undefined || value === "") next.delete(key);
+        else next.set(key, String(value));
+      });
+      const search = next.toString();
+      navigate(
+        { pathname: location.pathname, search: search ? `?${search}` : "" },
+        options
+      );
+    },
+    [location.pathname, location.search, navigate]
+  );
+
+  // --- Chargement initial des comptes --------------------------------------
   useEffect(() => {
-    if (loadedRef.current) return undefined;
-    loadedRef.current = true;
+    if (accountsRequested.current) return undefined;
+    accountsRequested.current = true;
     let active = true;
     (async () => {
       try {
-        const list = await loadAccounts();
-        if (!active || !list.length) return;
-        const preferred = list.find((box) => box.is_default) || list[0];
-        setActiveMailboxId(preferred.id);
+        const list = await api.get("/mail/accounts");
+        if (active) setAccounts(list);
       } catch (failure) {
         if (active) setError(failure?.detail || "Impossible de charger les comptes.");
       }
@@ -79,22 +119,27 @@ export function MailProvider({ children }) {
     return () => {
       active = false;
     };
-  }, [loadAccounts]);
+  }, []);
 
-  // Dossiers de la portée courante.
+  // Sans boîte dans l'URL : on bascule sur la boîte par défaut.
   useEffect(() => {
-    if (activeMailboxId === null) return undefined;
+    if (mailboxParam || !accounts.length) return;
+    const preferred = accounts.find((box) => box.is_default) || accounts[0];
+    navigate(`/messagerie/${preferred.id}`, { replace: true });
+  }, [accounts, mailboxParam, navigate]);
+
+  // Dossiers de la boîte sélectionnée.
+  useEffect(() => {
+    if (activeMailboxId === null) {
+      setFolders([]);
+      return undefined;
+    }
     let active = true;
+    setFolders([]);
     (async () => {
       try {
         const list = await api.get(`/mail/folders?mailbox_id=${activeMailboxId}`);
-        if (!active) return;
-        setFolders(list);
-        setActiveFolderId((current) => {
-          if (current && list.some((folder) => folder.id === current)) return current;
-          const inbox = list.find((folder) => folder.role === "inbox");
-          return inbox ? inbox.id : list[0]?.id ?? null;
-        });
+        if (active) setFolders(list);
       } catch (failure) {
         if (active) setError(failure?.detail || "Impossible de charger les dossiers.");
       }
@@ -104,59 +149,60 @@ export function MailProvider({ children }) {
     };
   }, [activeMailboxId]);
 
-  const loadThreads = useCallback(
-    async (targetPage = 1) => {
-      if (activeMailboxId === null || !activeFolderId) return;
+  // Sans dossier dans l'URL : on ouvre la boîte de réception (ou le premier dossier).
+  useEffect(() => {
+    if (activeMailboxId === null || activeFolderId || !folders.length) return;
+    const inbox = folders.find((folder) => folder.role === "inbox") || folders[0];
+    if (!inbox) return;
+    navigate(`/messagerie/${mailboxSegment}/${encodeURIComponent(inbox.id)}`, {
+      replace: true,
+    });
+  }, [activeMailboxId, activeFolderId, folders, mailboxSegment, navigate]);
+
+  // Conversations de la portée courante.
+  useEffect(() => {
+    if (activeMailboxId === null || !activeFolderId) return undefined;
+    let active = true;
+    (async () => {
       setLoadingThreads(true);
       setError("");
       try {
-        const params = new URLSearchParams({
+        const search = new URLSearchParams({
           mailbox_id: String(activeMailboxId),
           folder_id: activeFolderId,
-          page: String(targetPage),
+          page: String(page),
           limit: String(PAGE_SIZE),
         });
-        if (query.trim()) params.set("q", query.trim());
-        const result = await api.get(`/mail/threads?${params.toString()}`);
-        setThreads(result);
-        setPage(targetPage);
+        if (query.trim()) search.set("q", query.trim());
+        const result = await api.get(`/mail/threads?${search.toString()}`);
+        if (active) setThreads(result);
       } catch (failure) {
-        setError(failure?.detail || "Impossible de charger les conversations.");
+        if (active) setError(failure?.detail || "Impossible de charger les conversations.");
       } finally {
-        setLoadingThreads(false);
+        if (active) setLoadingThreads(false);
       }
-    },
-    [activeMailboxId, activeFolderId, query]
-  );
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeMailboxId, activeFolderId, query, page, reloadToken]);
 
+  // Conversation ouverte : détail, puis marquage lu du premier message non lu.
   useEffect(() => {
-    loadThreads(1);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeMailboxId, activeFolderId, query]);
-
-  const selectMailbox = useCallback((mailboxId) => {
-    setActiveMailboxId(mailboxId);
-    setActiveFolderId(null);
-    setActiveThread(null);
-    setQuery("");
-  }, []);
-
-  const selectFolder = useCallback((folderId) => {
-    setActiveFolderId(folderId);
-    setActiveThread(null);
-  }, []);
-
-  const openThread = useCallback(
-    async (threadId) => {
-      if (activeMailboxId === null) return;
+    if (!threadParam || activeMailboxId === null) {
+      setActiveThread(null);
+      return undefined;
+    }
+    let active = true;
+    (async () => {
       setLoadingThread(true);
       setError("");
       try {
         const detail = await api.get(
-          `/mail/threads/${encodeURIComponent(threadId)}?mailbox_id=${activeMailboxId}`
+          `/mail/threads/${encodeURIComponent(threadParam)}?mailbox_id=${activeMailboxId}`
         );
+        if (!active) return;
         setActiveThread(detail);
-        // Lecture = marquer comme lu le premier message non lu du fil.
         const unread = detail.messages.find((message) => message.is_unread);
         if (unread) {
           await api
@@ -165,6 +211,7 @@ export function MailProvider({ children }) {
               is_unread: false,
             })
             .catch(() => {});
+          if (!active) return;
           setActiveThread((current) =>
             current && current.thread_id === detail.thread_id
               ? {
@@ -175,20 +222,63 @@ export function MailProvider({ children }) {
                 }
               : current
           );
-          loadThreads(page);
+          setReloadToken((token) => token + 1);
         }
       } catch (failure) {
-        setError(failure?.detail || "Impossible d'ouvrir cette conversation.");
+        if (active) setError(failure?.detail || "Impossible d'ouvrir cette conversation.");
       } finally {
-        setLoadingThread(false);
+        if (active) setLoadingThread(false);
       }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [threadParam, activeMailboxId]);
+
+  // --- Actions de navigation -----------------------------------------------
+  const selectMailbox = useCallback(
+    (mailboxId) => {
+      const target = mailboxId === "all" ? "all" : String(mailboxId);
+      navigate(`/messagerie/${target}`);
     },
-    [activeMailboxId, loadThreads, page]
+    [navigate]
   );
 
-  const closeThread = useCallback(() => setActiveThread(null), []);
+  const selectFolder = useCallback(
+    (folderId) => {
+      if (activeMailboxId === null) return;
+      navigate(`/messagerie/${mailboxSegment}/${encodeURIComponent(folderId)}`);
+    },
+    [activeMailboxId, mailboxSegment, navigate]
+  );
 
-  /** Étoiler ou déplacer un message, puis rafraîchir la liste. */
+  const openThread = useCallback(
+    (threadId) => {
+      updateSearch({ thread: threadId, page: null });
+    },
+    [updateSearch]
+  );
+
+  const closeThread = useCallback(() => {
+    updateSearch({ thread: null });
+  }, [updateSearch]);
+
+  const setQuery = useCallback(
+    (value) => {
+      updateSearch({ q: value.trim() ? value : null, page: null }, { replace: true });
+    },
+    [updateSearch]
+  );
+
+  const goToPage = useCallback(
+    (targetPage) => {
+      updateSearch({ page: targetPage <= 1 ? null : targetPage });
+    },
+    [updateSearch]
+  );
+
+  const refresh = useCallback(() => setReloadToken((token) => token + 1), []);
+
   const patchMessage = useCallback(
     async (messageId, patch) => {
       if (activeMailboxId === null) return;
@@ -196,26 +286,25 @@ export function MailProvider({ children }) {
         mailbox_id: activeMailboxId,
         ...patch,
       });
-      await loadThreads(page);
-      if (activeThread) {
-        setActiveThread((current) =>
-          current
-            ? {
-                ...current,
-                messages: current.messages.map((message) =>
-                  message.id === messageId ? { ...message, ...patch } : message
-                ),
-              }
-            : current
-        );
-      }
+      setReloadToken((token) => token + 1);
+      setActiveThread((current) =>
+        current
+          ? {
+              ...current,
+              messages: current.messages.map((message) =>
+                message.id === messageId ? { ...message, ...patch } : message
+              ),
+            }
+          : current
+      );
     },
-    [activeMailboxId, activeThread, loadThreads, page]
+    [activeMailboxId]
   );
 
   const openCompose = useCallback(
     (partial = {}) => {
-      const mailboxId = partial.mailboxId ?? (activeMailboxId === "all" ? accounts[0]?.id : activeMailboxId);
+      const mailboxId =
+        partial.mailboxId ?? (activeMailboxId === "all" ? accounts[0]?.id : activeMailboxId);
       const compose = { ...emptyCompose(mailboxId), ...partial };
       setComposes((current) => [...current, compose]);
       return compose.id;
@@ -275,7 +364,7 @@ export function MailProvider({ children }) {
       try {
         await api.post("/mail/send", composePayload(compose));
         closeCompose(id);
-        loadThreads(page);
+        setReloadToken((token) => token + 1);
         return true;
       } catch (failure) {
         updateCompose(id, {
@@ -285,7 +374,7 @@ export function MailProvider({ children }) {
         return false;
       }
     },
-    [composes, closeCompose, loadThreads, page, updateCompose]
+    [composes, closeCompose, updateCompose]
   );
 
   const uploadAttachment = useCallback(
@@ -300,10 +389,7 @@ export function MailProvider({ children }) {
         setComposes((current) =>
           current.map((item) =>
             item.id === id
-              ? {
-                  ...item,
-                  attachments: [...item.attachments, result],
-                }
+              ? { ...item, attachments: [...item.attachments, result] }
               : item
           )
         );
@@ -340,9 +426,10 @@ export function MailProvider({ children }) {
       composes,
       selectMailbox,
       selectFolder,
-      loadThreads,
       openThread,
       closeThread,
+      goToPage,
+      refresh,
       patchMessage,
       openCompose,
       updateCompose,
@@ -350,7 +437,6 @@ export function MailProvider({ children }) {
       saveCompose,
       sendCompose,
       uploadAttachment,
-      refresh: () => loadThreads(page),
     }),
     [
       accounts,
@@ -359,6 +445,7 @@ export function MailProvider({ children }) {
       folders,
       activeFolderId,
       query,
+      setQuery,
       threads,
       page,
       loadingThreads,
@@ -368,9 +455,10 @@ export function MailProvider({ children }) {
       composes,
       selectMailbox,
       selectFolder,
-      loadThreads,
       openThread,
       closeThread,
+      goToPage,
+      refresh,
       patchMessage,
       openCompose,
       updateCompose,

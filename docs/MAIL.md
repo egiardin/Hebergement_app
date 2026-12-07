@@ -14,7 +14,7 @@ constatés. Les détails de mise en œuvre restent dans le code et les tests.
 | Lot 2 | Backend core FastAPI (auth, analytics, documents, admin) | livré |
 | Lot 3 | Frontière backend JMAP (`jmap_client.py`, `routers/mail.py`) | livré |
 | Lot 5 | Coquille front Workspace | coquille reconstruite (T05) |
-| Lot 6a–6d | Webmail Pierre | 6a livré (T05) ; 6b–6d à venir |
+| Lot 6a–6d | Webmail Pierre | 6a livré (T05) ; 6b livré (T05–T07) ; 6c–6d à venir |
 
 Le lot 3 fournit la frontière backend JMAP ; le lot 6 la consomme. Les travaux Reporter,
 PDF et GEO restent hors du chantier messagerie.
@@ -269,24 +269,79 @@ Vérification : `npm run build` (Vite) vert ; parcours réel via le proxy de dé
 `/mail/accounts` sans jeton → `401`. `./scripts/verify.sh` inclut désormais la construction
 du web.
 
+### 5.4 Webmail — lot 6b : consultation, classement et lecture avancée (T05–T07)
+
+Le lot 6b approfondit l'interface webmail sur trois axes (navigation/URL, responsive,
+listes et lecture), **sans toucher au backend** : le contrat §5 et les routes `/mail/*` sont
+inchangés. Cinq sous-lots, chacun livré dans un module dédié.
+
+#### 6b.1 — Navigation pilotée par l'URL
+
+La source de vérité du webmail est désormais **l'URL** (`/messagerie/:mailboxId?/:folderId?`
++ paramètres `q`, `thread`, `page`), dans `src/App.jsx` (une seule route à segments
+optionnels) et `src/mail/MailProvider.jsx`. `MailProvider` reste monté entre deux URL, donc
+les brouillons survivent aux changements de vue ; le bouton retour, les liens profonds et le
+rechargement fonctionnent.
+
+| Élément d'URL | Lecture | Écriture |
+|---|---|---|
+| `:mailboxId` | `"all"` (vue unifiée) ou entier ≥ 1 ; sinon ignoré | `selectMailbox(id)` |
+| `:folderId` | décodé `decodeURIComponent` (dossier custom `8:9` → `8%3A9`) | `selectFolder(id)` |
+| `q` | recherche texte de la portée | `setQuery` (`replace`, remet `page` à 1) |
+| `thread` | conversation ouverte | `openThread` / `closeThread` |
+| `page` | page de liste (≥ 1) | `goToPage` |
+
+Sans boîte dans l'URL : redirection `replace` vers la boîte par défaut ; sans dossier :
+vers la Réception. Correspondance de route vérifiée avec `matchRoutes` (react-router 6.30.6).
+
+#### 6b.2 — Responsive (rail rétractable, tiroir, volet optionnel)
+
+`src/pages/MailPage.jsx` et `src/shell/AppShell.jsx` :
+
+- **Rail** : colonne statique sur grand écran, rétractable par bouton ; **tiroir glissant**
+  avec voile sur petit écran, refermé à toute navigation.
+- **Volet de lecture optionnel** (`readerPaneOn`) : masquable, choix non persistant.
+- **Colonnes** : liste et lecture partagent l'écran sur grand écran ; sur petit écran,
+  ouvrir une conversation remplace la liste, un bouton retour revient à la liste.
+- **Rédaction plein écran** sur petit écran (`ComposeWindow` : `max-lg:fixed max-lg:inset-0`).
+
+#### 6b.3 — Listes, compteurs et états
+
+`src/mail/ThreadList.jsx` : repère de compte (pastille `color_tag` + libellé) sur chaque
+ligne **en vue unifiée seulement**, compteur de fil (`message_count > 1`), indicateur non-lu
+et pièces jointes, pied « Fin de la liste. », et états vides distincts (chargement /
+« Aucun résultat pour « … » » / « Aucune conversation dans ce dossier. »).
+
+#### 6b.4 — Lecture avancée
+
+`src/mail/ThreadReader.jsx` (+ `src/lib/sanitize.js`, `src/index.css`) : messages du plus
+ancien au plus récent, **dernier message déplié** à l'ouverture, précédents **repliés** avec
+aperçu cliquable ; **citations repliées** (`collapseQuotes` → `<details>/<summary>` natifs,
+`.mail-quote`) ; bascule **HTML / texte brut** ; **impression** limitée au volet
+(`.print-area` + `@media print`) ; pièces jointes téléchargeables ; HTML toujours **assaini**.
+
+Vérification : `npm run build` vert (51 modules, CSS 19,30 ko, JS 210,89 ko) ;
+`./scripts/verify.sh` vert (54 passés, 1 ignoré). Reste à traiter en 6c–6d : opérateurs de
+recherche (T09), libellés éditables, mise en attente, envoi programmé, raccourcis clavier.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 
 | Fonction | Source | Comportement observable attendu | Action serveur | Test | Statut | Écart |
 |---|---|---|---|---|---|---|
-| Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | partiel | liste livrée (T05) ; tri/indicateurs complets en 6b |
-| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | partiel | UI livrée (T05) ; tri global à affiner en 6b |
+| Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | livré | liste, compteurs et états livrés (6b) ; étoile **indicative** (pas de mutation au niveau du fil) |
+| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | livré | repère de compte livré (6b) ; tri global stable délégué au serveur |
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
 | Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
-| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | partiel | lecture livrée (T05, HTML assaini) ; repli des citations en 6b |
+| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | dernier message ouvert, citations repliées, texte brut, impression (6b) |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | à faire | route de vue « Tous » à définir |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
 | Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `move_to_folder_id` | T08 | à faire | rétention réelle Stalwart à vérifier (T15) |
-| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | champ `q` branché (T05) ; opérateurs en 6b |
-| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | partiel | rédaction flottante livrée (T05) ; signature et identité en 6b |
-| Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement en 6b |
-| Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression en 6b |
+| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | champ `q` et états de recherche livrés (6b) ; opérateurs et formulaire restent en T09 |
+| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | partiel | rédaction flottante + plein écran mobile livrés (T05, 6b) ; signature et identité (T16) |
+| Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement (T11) |
+| Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression (T12) |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
 | Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
@@ -366,4 +421,11 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   vert ; parcours réel via le proxy de développement confirmé (login 200, `/auth/me`,
   `/mail/accounts` 3 adresses, 401 sans jeton) ; `./scripts/verify.sh` vert (54 passés,
   1 ignoré, build web inclus).
+- **2026-12-08 (6b)** : UI webmail approfondie (lot 6b, T05–T07), sans changement de backend.
+  Navigation pilotée par l'URL (`/messagerie/:mailboxId?/:folderId?` + `q`/`thread`/`page`,
+  retour et liens profonds, brouillons préservés) ; responsive (rail rétractable, tiroir
+  mobile, volet de lecture optionnel, rédaction plein écran) ; listes (repère de compte en
+  vue unifiée, compteurs, états vides) ; lecture avancée (dernier message ouvert, précédents
+  repliés, citations repliées, texte brut, impression, pièces jointes, HTML assaini).
+  `npm run build` vert (51 modules) ; `./scripts/verify.sh` vert (54 passés, 1 ignoré).
 

@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
 import { MailProvider, useMail } from "../mail/MailProvider.jsx";
@@ -11,7 +13,7 @@ function ComposeDock() {
   const { composes } = useMail();
   if (!composes.length) return null;
   return (
-    <div className="pointer-events-none fixed bottom-0 right-5 z-30 flex items-end gap-3">
+    <div className="pointer-events-none fixed bottom-0 right-0 z-40 flex items-end gap-3 sm:right-5">
       {composes.map((compose) => (
         <ComposeWindow key={compose.id} compose={compose} />
       ))}
@@ -19,12 +21,38 @@ function ComposeDock() {
   );
 }
 
-function MailRail() {
+/**
+ * Rail de navigation : colonne fixe sur grand écran (rétractable), tiroir
+ * glissant sur petit écran porté par le bouton menu de l'en-tête.
+ */
+function MailRail({ drawerOpen, railCollapsed, onClose }) {
   const { openCompose } = useMail();
   return (
-    <div className="flex w-[244px] flex-none flex-col border-r border-line bg-cream">
+    <aside
+      aria-label="Navigation de la messagerie"
+      className={`fixed inset-y-0 left-0 z-40 flex w-[262px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
+        drawerOpen ? "translate-x-0" : "-translate-x-full"
+      } ${railCollapsed ? "lg:hidden" : ""}`}
+    >
+      <div className="flex items-center justify-between border-b border-line px-3 py-3 lg:hidden">
+        <span className="pierre-eyebrow">Navigation</span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Fermer la navigation"
+          className="flex h-8 w-8 items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-ink"
+        >
+          <Icon.Close size={16} />
+        </button>
+      </div>
       <div className="border-b border-line p-3">
-        <Button className="w-full" onClick={() => openCompose()}>
+        <Button
+          className="w-full"
+          onClick={() => {
+            openCompose();
+            onClose();
+          }}
+        >
           <Icon.Compose size={17} /> Nouveau message
         </Button>
       </div>
@@ -34,7 +62,7 @@ function MailRail() {
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 pb-4">
         <FolderList />
       </div>
-    </div>
+    </aside>
   );
 }
 
@@ -50,17 +78,70 @@ function ErrorBanner() {
 }
 
 function MailWorkspace() {
+  const { activeMailboxId, activeFolderId, activeThread } = useMail();
+  const [railOpen, setRailOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [readerPaneOn, setReaderPaneOn] = useState(true);
+
+  // Toute navigation referme le tiroir mobile.
+  useEffect(() => {
+    setRailOpen(false);
+  }, [activeMailboxId, activeFolderId, activeThread]);
+
+  const showReader = Boolean(activeThread) || readerPaneOn;
+  const listColumn = activeThread ? "hidden lg:flex" : "flex";
+  const readerColumn = activeThread ? "flex" : "hidden lg:flex";
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-3 border-b border-border-nav px-5 py-4">
+      <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3 sm:px-5 sm:py-4">
+        <button
+          type="button"
+          onClick={() => setRailOpen(true)}
+          aria-label="Ouvrir la navigation"
+          className="flex h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink lg:hidden"
+        >
+          <Icon.Menu size={20} />
+        </button>
+        <button
+          type="button"
+          onClick={() => setRailCollapsed((value) => !value)}
+          aria-label={railCollapsed ? "Afficher la navigation" : "Masquer la navigation"}
+          title={railCollapsed ? "Afficher la navigation" : "Masquer la navigation"}
+          className="hidden h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink lg:flex"
+        >
+          <Icon.Panel size={18} />
+        </button>
         <span className="pierre-eyebrow">Webmail</span>
         <h1 className="text-lg font-extrabold tracking-[-0.03em] text-ink">Messagerie</h1>
+        <button
+          type="button"
+          onClick={() => setReaderPaneOn((value) => !value)}
+          aria-label={readerPaneOn ? "Masquer le volet de lecture" : "Afficher le volet de lecture"}
+          title={readerPaneOn ? "Masquer le volet de lecture" : "Afficher le volet de lecture"}
+          className={`ml-auto hidden h-9 w-9 items-center justify-center rounded-full transition hover:bg-cream hover:text-ink lg:flex ${
+            readerPaneOn ? "text-forest" : "text-muted"
+          }`}
+        >
+          <Icon.Panel size={18} className="rotate-180" />
+        </button>
       </header>
       <ErrorBanner />
-      <div className="flex min-h-0 flex-1">
-        <MailRail />
-        <ThreadList />
-        <ThreadReader />
+      <div className="relative flex min-h-0 flex-1">
+        {railOpen ? (
+          <div
+            className="fixed inset-0 z-30 bg-ink/30 lg:hidden"
+            onClick={() => setRailOpen(false)}
+            aria-hidden="true"
+          />
+        ) : null}
+        <MailRail
+          drawerOpen={railOpen}
+          railCollapsed={railCollapsed}
+          onClose={() => setRailOpen(false)}
+        />
+        <ThreadList className={listColumn} />
+        {showReader ? <ThreadReader className={readerColumn} /> : null}
       </div>
       <ComposeDock />
     </div>

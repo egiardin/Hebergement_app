@@ -14,7 +14,7 @@ function StarMark({ starred }) {
   );
 }
 
-function ThreadRow({ item, active, onOpen }) {
+function ThreadRow({ item, account, active, onOpen }) {
   return (
     <li>
       <div
@@ -31,7 +31,7 @@ function ThreadRow({ item, active, onOpen }) {
           active ? "bg-soft" : "bg-white hover:bg-cream"
         }`}
       >
-        <Avatar person={item.from} color="#568b47" size="md" className="mt-0.5" />
+        <Avatar person={item.from} color={account?.color_tag || "#568b47"} size="md" className="mt-0.5" />
 
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
@@ -43,7 +43,10 @@ function ThreadRow({ item, active, onOpen }) {
               {displayName(item.from)}
             </span>
             {item.message_count > 1 ? (
-              <span className="flex-none rounded-full bg-soft px-2 py-0.5 text-[10px] font-bold text-forest-dark">
+              <span
+                className="flex-none rounded-full bg-soft px-2 py-0.5 text-[10px] font-bold text-forest-dark"
+                title={`${item.message_count} messages dans cette conversation`}
+              >
                 {item.message_count}
               </span>
             ) : null}
@@ -66,9 +69,21 @@ function ThreadRow({ item, active, onOpen }) {
 
           <p className="mt-0.5 truncate text-xs text-muted">{item.snippet}</p>
 
-          {item.labels?.length ? (
-            <div className="mt-1.5 flex flex-wrap gap-1">
-              {item.labels.map((label) => (
+          {account || item.labels?.length ? (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              {account ? (
+                <span
+                  className="flex items-center gap-1.5 rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
+                  title={account.address}
+                >
+                  <span
+                    className="h-1.5 w-1.5 flex-none rounded-full"
+                    style={{ backgroundColor: account.color_tag || "#666" }}
+                  />
+                  {account.display_name || account.address}
+                </span>
+              ) : null}
+              {item.labels?.map((label) => (
                 <span
                   key={label}
                   className="rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
@@ -86,24 +101,56 @@ function ThreadRow({ item, active, onOpen }) {
   );
 }
 
+function EmptyState({ loading, query }) {
+  if (loading) {
+    return (
+      <div className="flex flex-col items-center gap-3 px-5 py-16 text-muted">
+        <Icon.Refresh size={26} className="animate-spin text-line" />
+        <p className="text-sm">Chargement des conversations…</p>
+      </div>
+    );
+  }
+  if (query) {
+    return (
+      <div className="flex flex-col items-center gap-2 px-5 py-16 text-center text-muted">
+        <Icon.Search size={30} className="text-line" />
+        <p className="text-sm">Aucun résultat pour « {query} ».</p>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col items-center gap-2 px-5 py-16 text-center text-muted">
+      <Icon.Inbox size={32} className="text-line" />
+      <p className="text-sm">Aucune conversation dans ce dossier.</p>
+    </div>
+  );
+}
+
 /** Liste des conversations de la portée courante + pagination et recherche. */
-export default function ThreadList() {
+export default function ThreadList({ className = "flex" }) {
   const {
+    accounts,
+    activeMailboxId,
     threads,
     loadingThreads,
     page,
     query,
     setQuery,
-    loadThreads,
+    goToPage,
     activeThread,
     openThread,
     refresh,
   } = useMail();
 
+  const unified = activeMailboxId === "all";
   const totalPages = Math.max(1, Math.ceil(threads.total / 30));
+  const hasItems = threads.items.length > 0;
+  const accountById = (mailboxId) => accounts.find((box) => box.id === mailboxId);
 
   return (
-    <section className="flex min-w-0 flex-1 flex-col border-r border-line bg-white">
+    <section
+      className={`min-w-0 flex-1 flex-col border-r border-line bg-white ${className}`}
+    >
       <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3">
         <div className="flex min-w-0 flex-1 items-center gap-2 rounded-full border border-border-nav bg-surface-warm px-3 py-2">
           <Icon.Search size={17} className="flex-none text-muted" />
@@ -136,15 +183,13 @@ export default function ThreadList() {
 
       <div className="flex items-center justify-between border-b border-line px-4 py-2">
         <span className="text-xs text-muted">
-          {loadingThreads
-            ? "Chargement…"
-            : `${pluralize(threads.total, "conversation")}`}
+          {loadingThreads ? "Chargement…" : pluralize(threads.total, "conversation")}
         </span>
         <div className="flex items-center gap-1 text-xs">
           <button
             type="button"
             disabled={page <= 1}
-            onClick={() => loadThreads(page - 1)}
+            onClick={() => goToPage(page - 1)}
             className="flex h-7 w-7 items-center justify-center rounded-full text-muted transition hover:bg-cream disabled:opacity-40"
             aria-label="Page précédente"
           >
@@ -156,7 +201,7 @@ export default function ThreadList() {
           <button
             type="button"
             disabled={page >= totalPages}
-            onClick={() => loadThreads(page + 1)}
+            onClick={() => goToPage(page + 1)}
             className="flex h-7 w-7 items-center justify-center rounded-full text-muted transition hover:bg-cream disabled:opacity-40"
             aria-label="Page suivante"
           >
@@ -166,21 +211,25 @@ export default function ThreadList() {
       </div>
 
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-        {threads.items.length ? (
-          <ul>
-            {threads.items.map((item) => (
-              <ThreadRow
-                key={item.thread_id}
-                item={item}
-                active={activeThread?.thread_id === item.thread_id}
-                onOpen={openThread}
-              />
-            ))}
-          </ul>
+        {hasItems ? (
+          <>
+            <ul>
+              {threads.items.map((item) => (
+                <ThreadRow
+                  key={item.thread_id}
+                  item={item}
+                  account={unified ? accountById(item.mailbox_id) : null}
+                  active={activeThread?.thread_id === item.thread_id}
+                  onOpen={openThread}
+                />
+              ))}
+            </ul>
+            <p className="px-4 py-3 text-center text-[11px] text-muted">
+              {page >= totalPages ? "Fin de la liste." : ""}
+            </p>
+          </>
         ) : (
-          <p className="px-5 py-10 text-center text-sm text-muted">
-            {loadingThreads ? "Chargement…" : "Aucune conversation ici."}
-          </p>
+          <EmptyState loading={loadingThreads} query={query} />
         )}
       </div>
     </section>

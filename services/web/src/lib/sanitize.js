@@ -68,3 +68,23 @@ export function htmlToText(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   return doc.body.textContent || "";
 }
+
+/**
+ * Replie chaque citation (`blockquote`) dans un bloc `details/summary` natif,
+ * pour que les réponses citées restent masquées jusqu'au clic, sans script.
+ */
+export function collapseQuotes(html) {
+  if (!html) return "";
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("blockquote").forEach((quote) => {
+    if (quote.closest("details")) return;
+    const details = doc.createElement("details");
+    details.className = "mail-quote";
+    const summary = doc.createElement("summary");
+    summary.textContent = "Afficher la citation";
+    details.appendChild(summary);
+    quote.replaceWith(details);
+    details.appendChild(quote);
+  });
+  return doc.body.innerHTML;
+}
