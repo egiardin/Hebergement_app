@@ -1,0 +1,38 @@
+http://hotel-a.localhost {
+    @bad_bots {
+        header User-Agent *Bytespider*
+        header User-Agent *CCBot*
+    }
+    respond @bad_bots "Access denied" 403
+
+    log {
+        output file /var/log/caddy/access.log {
+            roll_size 50mb
+            roll_keep 5
+        }
+        format json
+    }
+
+    root * /srv/sites/hotel-a
+    encode zstd gzip
+    file_server
+}
+http://resto-b.localhost {
+    @bad_bots {
+        header User-Agent *Bytespider*
+        header User-Agent *CCBot*
+    }
+    respond @bad_bots "Access denied" 403
+
+    log {
+        output file /var/log/caddy/access.log {
+            roll_size 50mb
+            roll_keep 5
+        }
+        format json
+    }
+
+    root * /srv/sites/resto-b.localhost
+    encode zstd gzip
+    file_server
+}

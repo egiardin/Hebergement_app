@@ -1,0 +1,39 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: hebergeur_caddy
+    restart: unless-stopped
+    ports:
+      - "8080:80" # En local on utilise 8080 ; en prod ce sera 80 et 443
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/sites:/srv/sites:ro
+      - ./logs/caddy:/var/log/caddy
+      - caddy_data:/data
+      - caddy_config:/config
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: hebergeur_postgres
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+  collector:
+    build: ./services/collector
+    container_name: hebergeur_collector
+    restart: unless-stopped
+    depends_on:
+      - postgres
+      - caddy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    volumes:
+      - ./logs/caddy:/var/log/caddy:ro
+      
+volumes:
+  caddy_data:
+  caddy_config:
+  pg_data:

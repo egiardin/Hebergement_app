@@ -1,0 +1,5 @@
+.env
+logs/
+mcp_server/.venv/
+__pycache__/
+.DS_Store
