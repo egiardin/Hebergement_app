@@ -1,0 +1,70 @@
+# Contrat API — Pierre Workspace (v1)
+
+Base URL : `/api`
+Auth : JWT dans header `Authorization: Bearer <token>` (sauf `/api/auth/login`).
+Format d'erreur standard : `{ "detail": "Message clair en français" }`.
+
+## 1. Auth & Contexte (Lot 2 — TRAE)
+- `POST /api/auth/login`
+  - Body : `{ "email": "string", "password": "string" }`
+  - Réponse 200 : `{ "access_token": "jwt", "token_type": "bearer", "user": { "id": 1, "email": "...", "full_name": "...", "role": "client|admin", "org_id": 1, "org_name": "Hôtel A", "domain": "hotel-a.fr", "plan": "heberge|analyse" } }`
+- `GET /api/auth/me`
+  - Réponse 200 : objet `user` ci-dessus + `"impersonating": false`.
+
+## 2. Analytics GEO (Lot 2 — TRAE)
+- `GET /api/analytics/summary?days=7&domain=` *(paramètre `domain` réservé au rôle `admin`)*
+  - Réponse 200 :
+    ```json
+    {
+      "domain": "hotel-a.localhost",
+      "days": 7,
+      "kpi": {
+        "geo_score": 90,
+        "ai_visits": 42,
+        "crawls": 25,
+        "live_fetches": 12,
+        "human_referrals": 5,
+        "blocked_scrapers": 18,
+        "errors_404": 1,
+        "avg_latency_ms": 6.2,
+        "bytes_ai": 154200
+      },
+      "by_bot": [{ "bot_name": "OpenAI", "hits": 20 }],
+      "timeline": [{ "day": "2026-12-07", "crawls": 5, "live_fetches": 3, "referrals": 1 }],
+      "top_pages": [{ "domain": "hotel-a.localhost", "path": "/", "hits": 15, "live_hits": 4, "human_clicks": 2 }],
+      "alerts_404": [{ "domain": "hotel-a.localhost", "path": "/tarifs", "bot_name": "Claude", "hits": 1 }],
+      "geo_files": { "/llms.txt": 2, "/robots.txt": 4, "/sitemap.xml": 1 }
+    }
+    ```
+- `GET /api/analytics/export.csv?days=30&domain=` *(rôle `admin` uniquement)* -> renvoie `text/csv`.
+
+## 3. Documents PDF : Comptes rendus & Factures (Lot 2 — TRAE)
+- `GET /api/documents?doc_type=weekly_report|invoice`
+  - Réponse 200 : `[{ "id": 1, "doc_type": "weekly_report", "title": "Bilan semaine 49", "period_start": "2026-11-30", "period_end": "2026-12-06", "amount_cents": null, "status": "ready", "created_at": "2026-12-07T08:00:00Z" }]`
+- `GET /api/documents/{id}/download?inline=true|false` -> stream `application/pdf` (vérifie que `doc.org_id == user.org_id` ou `role == admin`).
+
+## 4. Admin & Impersonation (Lot 2 — TRAE)
+- `GET /api/admin/organizations` -> liste toutes les organisations + nb de boîtes mail + nb de hits 7j.
+- `POST /api/admin/impersonate/{org_id}` -> renvoie un nouveau JWT temporaire scopé sur `org_id` avec `"impersonating": true`.
+
+## 5. Messagerie JMAP Multi-Comptes (Lot 3 — ChatGPT)
+Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `?mailbox_id=all` (boîte unifiée).
+
+- `GET /api/mail/accounts`
+  - Réponse 200 : `[{ "id": 1, "address": "contact@hotel-a.fr", "display_name": "Réception", "color_tag": "#18181b", "unread_count": 3, "signature_html": "<p>...</p>", "is_default": true }]`
+- `GET /api/mail/folders?mailbox_id=1`
+  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|sent|drafts|trash|junk|custom", "unread_count": 3, "total_count": 42 }]`
+- `GET /api/mail/threads?mailbox_id=1&folder_id=inbox_id&q=&page=1&limit=30`
+  - Réponse 200 : `{ "total": 42, "items": [{ "thread_id": "t1", "mailbox_id": 1, "subject": "Réservation groupe", "snippet": "Bonjour...", "from": { "name": "Marc", "email": "marc@ex.fr" }, "date": "2026-12-07T10:15:00Z", "is_unread": true, "is_starred": false, "has_attachments": true, "message_count": 2, "labels": ["Réservations"] }] }`
+- `GET /api/mail/threads/{thread_id}?mailbox_id=1`
+  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120 }] }] }`
+- `POST /api/mail/send`
+  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "attachment_ids": [] }`
+  - Réponse 201 : `{ "message_id": "m2", "status": "sent" }`
+- `POST /api/mail/drafts` -> sauvegarde ou met à jour un brouillon (auto-save 10s).
+- `PATCH /api/mail/messages/{message_id}`
+  - Body : `{ "mailbox_id": 1, "is_unread": false, "is_starred": true, "move_to_folder_id": null }`
+- `POST /api/mail/attachments` (multipart upload) -> `{ "blob_id": "b1", "name": "...", "size": 1234 }`
+- `GET /api/mail/attachments/{blob_id}?mailbox_id=1` -> stream du fichier.
+- `PATCH /api/mail/accounts/{mailbox_id}/settings`
+  - Body : `{ "display_name": "Direction Hôtel A", "signature_html": "<p>Cordialement...</p>", "color_tag": "#0f766e" }`

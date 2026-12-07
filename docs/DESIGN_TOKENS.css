@@ -1,0 +1,186 @@
+/* ==========================================================================
+   PIERRE WORKSPACE — DESIGN TOKENS OFFICIELS (extraits du style.css pierre-ai.fr)
+   Source de vérité unique pour :
+   - Frontend React / Tailwind (services/web/ — Lots 5 & 6)
+   - Templates PDF WeasyPrint (services/reporter/templates/ — Lot 4)
+   ========================================================================== */
+
+/* Police officielle (importer dans index.html et templates PDF) :
+   https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..800;1,9..40,400..700&display=swap
+*/
+
+:root {
+  /* --- Variables natives pierre-ai.fr (surcharges Pierre incluses) --- */
+  --forest:        #568B47; /* Vert sapin principal (titres accentués, mascotte, CTA primary) */
+  --orange:        var(--forest);
+  --orange-dark:   #103d2c; /* Vert très foncé (hover primary, eyebrows, focus-visible, checks) */
+  --ink:           #252722; /* Texte principal, boutons secondaires foncés, mails non lus */
+  --muted:         #656e65; /* Paragraphes, descriptions, métadonnées */
+  --cream:         #f6faf7; /* Fond sidebar, zones secondaires douces */
+  --soft:          #eaf3ed; /* Fond sélections, badges verts, bulles actives */
+  --line:          #eaeae5; /* Bordures fines 1px des cartes et séparateurs */
+  --font:          'DM Sans', Arial, sans-serif;
+
+  /* --- Nuances d'appui issues du style.css --- */
+  --bg:            #ffffff;
+  --surface-warm:  #fdfdfb; /* Fond inputs et champs de recherche */
+  --surface-card:  #fafcfb; /* Fond carte mise en avant (.featured) */
+  --border-nav:    #ebf0ed; /* Bordure header/topbar */
+  --border-input:  #e5e6de; /* Bordure champs de formulaire */
+  --border-accent: #a9e1c2; /* Bordure carte mise en avant (.featured) */
+  --ring-featured: 0 0 0 4px #f6faf8;
+  --selection-bg:  #d5e7dd;
+  --selection-ink: #1e4831;
+
+  /* --- Sémantique discrète (alertes 404, statuts factures) --- */
+  --status-ok:       #369a63;
+  --status-ok-bg:    #ebf3ef;
+  --status-ok-line:  #d2e5db;
+  --status-warn:     #a16207;
+  --status-warn-bg:  #fef9c3;
+  --status-err:      #b91c1c;
+  --status-err-bg:   #fee2e2;
+
+  /* --- Pastilles par défaut des 3 boîtes mail hôtel --- */
+  --mailbox-contact:     #568B47; /* contact@ — Vert sapin Pierre */
+  --mailbox-reservation: #103d2c; /* reservation@ — Sapin foncé */
+  --mailbox-direction:   #252722; /* direction@ — Encre charbon */
+
+  /* --- Rayons & Ombres exacts pierre-ai.fr --- */
+  --radius-input:  10px;
+  --radius-strip:  15px;
+  --radius-card:   22px;
+  --radius-nav:    23px;
+  --radius-modal:  24px;
+  --radius-pill:   999px;
+
+  --shadow-nav:      0 3px 3px #25272204, 0 12px 35px #25272205;
+  --shadow-card:     0 12px 40px #25272204;
+  --shadow-chat:     0 3px 0 #e7eeea4d, 0 18px 55px #2870490b;
+  --shadow-primary:  0 4px 0 #41b87730, 0 7px 18px #61c89014;
+  --shadow-hover:    0 7px 16px #25272218;
+}
+
+/* ==========================================================================
+   COMPOSANTS SIGNATURE À RÉUTILISER DANS LE WORKSPACE
+   ========================================================================== */
+
+/* 1. Typographie */
+.pierre-h1, .pierre-h2 {
+  font-family: var(--font);
+  font-weight: 800;
+  line-height: 1.09;
+  letter-spacing: -0.045em;
+  color: var(--ink);
+}
+.pierre-h1 span, .pierre-h2 span { color: var(--forest); }
+
+.pierre-eyebrow {
+  font-size: 10px;
+  letter-spacing: 1.8px;
+  font-weight: 750;
+  text-transform: uppercase;
+  color: var(--orange-dark);
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.pierre-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--forest);
+  box-shadow: 0 0 0 4px #61c89015;
+  flex: none;
+}
+
+/* 2. Logo & Mascotte animée (sidebar + login + en-tête PDF statique) */
+.pierre-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 850;
+  font-size: 26px;
+  letter-spacing: -1.6px;
+  color: var(--ink);
+}
+.pierre-logo-dot { color: var(--forest); margin-left: -6px; }
+
+.pierre-mascot {
+  --size: 30px;
+  width: var(--size);
+  height: calc(var(--size) * 0.84);
+  background: var(--forest);
+  border-radius: 43% 43% 43% 13%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--size) * 0.12);
+  position: relative;
+  flex-shrink: 0;
+  transform: rotate(-5deg);
+}
+.pierre-mascot::after {
+  content: "";
+  position: absolute;
+  width: calc(var(--size) * 0.21);
+  height: calc(var(--size) * 0.2);
+  background: inherit;
+  left: calc(var(--size) * 0.03);
+  bottom: calc(var(--size) * -0.08);
+  border-radius: 0 0 80% 10%;
+  transform: skewY(-22deg);
+}
+.pierre-mascot i {
+  width: calc(var(--size) * 0.105);
+  height: calc(var(--size) * 0.25);
+  background: #fff;
+  border-radius: 99px;
+  transform: rotate(5deg);
+  animation: pierre-blink 6s infinite;
+}
+@keyframes pierre-blink {
+  0%, 42%, 46%, 100% { transform: rotate(5deg) scaleY(1); }
+  44% { transform: rotate(5deg) scaleY(0.08); }
+}
+
+/* 3. Boutons pilules (.button / .primary) */
+.pierre-btn {
+  min-height: 43px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--ink);
+  color: #fff;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  padding: 10px 18px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  transition: transform 0.2s, box-shadow 0.2s, background 0.2s;
+}
+.pierre-btn:hover { transform: translateY(-2px); box-shadow: var(--shadow-hover); }
+.pierre-btn-primary {
+  background: var(--forest);
+  color: #fff;
+  box-shadow: var(--shadow-primary);
+}
+.pierre-btn-primary:hover { background: var(--orange-dark); }
+.pierre-btn-ghost {
+  background: #fff;
+  color: var(--ink);
+  border-color: var(--border-input);
+}
+
+/* 4. Règles d'application Workspace / Gmail / PDF
+   - Fond principal : #ffffff ; Sidebar gauche : var(--cream) (#f6faf7) avec border-right 1px solid var(--line).
+   - Cartes Dashboard & Conteneur Webmail : radius 22px, border 1px solid var(--line), fond #fff.
+   - Bloc mis en avant (Score Santé GEO ou Résumé hebdo IA) : style .featured (#fafcfb, border #a9e1c2, ring #f6faf8).
+   - Sélecteurs de période (24h/7j/30j) et filtres PDF : style .offer-switch__inner (pilule blanche + onglet actif --forest texte #fff).
+   - Bouton "Nouveau message" (Webmail) : .pierre-btn-primary avec pastille blanche ; modale flottante bas-droite radius 22px + --shadow-chat.
+   - Switcher 3 comptes (en haut à droite) : dropdown radius 20px + --shadow-nav, pastille couleur par boîte + compteur non-lus en var(--soft)/var(--orange-dark).
+   - Chiffres KPI : DM Sans 800, tracking -0.05em, couleur var(--forest) (#568B47).
+*/
