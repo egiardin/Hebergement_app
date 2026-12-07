@@ -36,3 +36,14 @@ http://resto-b.localhost {
     encode zstd gzip
     file_server
 }
+
+https://localhost:8443 {
+    tls internal
+    reverse_proxy stalwart:8080
+}
+
+http://app.localhost {
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+}
