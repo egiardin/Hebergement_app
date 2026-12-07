@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+psycopg2-binary
+PyJWT
+passlib[bcrypt]
+
+# Dépendances de test (pytest + TestClient FastAPI)
+pytest
+httpx

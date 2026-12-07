@@ -14,6 +14,10 @@ set -e
     echo -e "\n=== docs/API_CONTRACT.md ==="
     cat docs/API_CONTRACT.md
   fi
+  if [ -f "docs/DESIGN_TOKENS.css" ]; then
+    echo -e "\n=== docs/DESIGN_TOKENS.css ==="
+    cat docs/DESIGN_TOKENS.css
+  fi
 } | pbcopy
 
 echo "📋 Contexte complet copié dans le presse-papiers macOS. Faites Cmd+V dans ChatGPT ou Gemini."
