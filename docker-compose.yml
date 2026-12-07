@@ -61,6 +61,10 @@ services:
     environment:
       TZ: Europe/Paris
       STALWART_PUBLIC_URL: https://localhost:8443
+      # Compte administrateur de secours (dev uniquement). Il donne un accès complet même
+      # en fonctionnement normal et sert à provisionner les comptes mail par script
+      # (fixtures T02, puis lot 7 « onboard_client »). À retirer en production.
+      STALWART_RECOVERY_ADMIN: ${STALWART_RECOVERY_ADMIN:-recovery:RecoveryDev123!}
     ports:
       - "8090:8080"
     volumes:

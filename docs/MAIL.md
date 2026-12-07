@@ -119,25 +119,51 @@ Reste à consulter pour compléter la matrice : [7] mise en attente
 (https://support.google.com/mail/answer/18522, `/6562`), [11] règles et filtres
 (https://support.google.com/mail/answer/6579), [13] WCAG 2.2, [15] assertions Playwright.
 
-## 4. T02 — Jeu de données et circuit de test (plan)
+## 4. T02 — Jeu de données et circuit de test (livré)
 
-À livrer : une commande reproductible de préparation et une commande de scénario.
+Le jeu de données est unifié dans le paquet `services/api/fixtures/` (source de vérité
+unique) et piloté par une commande reproductible et réinitialisable.
 
-Cible du cahier :
+Structure :
 
-- **Deux organisations** : Hôtel A (domaine `hotel-a.localhost`) et Hôtel B.
-- **Trois adresses dans l'hôtel A**, **une adresse dans l'hôtel B**.
-- Corpus : boîte vide, sujets identiques sans lien, fil à plusieurs réponses, mail texte,
-  HTML avec accents et citation, deux libellés, un brouillon, une image intégrée, un PDF.
-- Un **destinataire local de capture** et un lot volumineux généré à la demande.
-- Réexécutions isolées (données synthétiques, pas de doublon).
+| Module | Rôle |
+|---|---|
+| `fixtures/settings.py` | réglages lus dans l'environnement (mots de passe, URLs de session, clé Fernet) |
+| `fixtures/dataset.py` | organisations, utilisateurs et boîtes ; provisionnement PostgreSQL + comptes Stalwart |
+| `fixtures/corpus.py` | scénarios de courrier, purge, import JMAP, libellés, lot volumineux |
+| `fixtures/assets.py` | image intégrée (PNG) et PDF générés, sans dépendance externe |
+| `fixtures/__main__.py` | CLI `prepare`, `corpus`, `reset` |
 
-État actuel :
+Cible du cahier — état livré :
 
-- `services/api/seed.py` crée **1 admin** + **Hôtel A** avec **3 boîtes**
-  (`contact@`, `reservations@`, `direction@`). Idempotent.
-- **Écart** : aucune adresse sur la seconde organisation ; le destinataire de capture et le
-  corpus de messages n'existent pas encore.
+- **Deux organisations** : Hôtel A (`hotel-a.localhost`) et Hôtel B (`hotel-b.localhost`).
+- **Trois adresses dans l'Hôtel A** (`contact@`, `reservations@`, `direction@`) et **une dans
+  l'Hôtel B** (`direction@hotel-b.localhost`).
+- Corpus (12 messages) : boîte vide (**Direction Hôtel A**), deux messages « Facture » de même
+  sujet **sans lien** (fils distincts), fil « Question sur le petit-déjeuner » **à trois
+  messages**, un mail **texte**, un **HTML accentué avec citation**, deux **libellés**
+  (`Urgent`, `Clients`), un **brouillon**, une **image intégrée** (`cid:`), un **PDF**.
+- **Destinataire local de capture** : `boite@capture.localhost` (hors organisations).
+- **Lot volumineux** généré à la demande (`corpus --bulk N`).
+- Rejouable : `corpus` purge d'abord les boîtes concernées ; `reset` recrée les comptes.
+
+Preuve d'exécution sur l'environnement de test (2026-12-08) : `reset` provisionne les 2
+organisations, 3 + 1 boîtes et la capture, puis remplit 12 messages ; via l'API,
+`direction@hotel-a.localhost` voit 10 messages / 8 fils en Réception (dont le fil à 3
+messages et deux « Facture » séparés), les libellés `Clients`/`Urgent` et un brouillon ;
+`direction@hotel-b.localhost` ne voit que son message (isolation entre organisations).
+
+Notes d'implémentation :
+
+- L'authentification des boîtes utilise le mot de passe déterministe `HotelTest123!`, chiffré
+  Fernet (`MAIL_CREDENTIALS_KEY`) dans `mailboxes.credentials_encrypted`, conformément à
+  `routers/mail.py`.
+- Le provisionnement des comptes passe par l'API de gestion Stalwart (`urn:stalwart:jmap`) via
+  `app/services/stalwart_admin.py` et le compte de secours `STALWART_RECOVERY_ADMIN`
+  (dev uniquement, voir `docker-compose.yml`).
+- L'ancien `services/api/seed.py` délègue désormais à `fixtures` (compatibilité) : plus de
+  double définition des données.
+
 
 ## 5. T03 — Comparaison du contrat v1
 
@@ -200,8 +226,13 @@ docker compose up -d
 # État des services
 docker compose ps
 
-# Seed de développement (1 admin + Hôtel A, 3 boîtes) — idempotent
-cd services/api && DATABASE_URL=postgresql://admin:supersecret_local@localhost:5432/hebergeur_ia python seed.py
+# Jeu de données de test (T02) — provisionne PG + comptes Stalwart
+docker compose run --rm \
+  -e STALWART_ADMIN_URL=http://stalwart:8080/jmap/session \
+  -e STALWART_SESSION_URL=http://stalwart:8080/jmap/session \
+  api python -m fixtures reset          # prepare --reset puis corpus
+# Variantes : `python -m fixtures prepare` (idempotent),
+#             `python -m fixtures corpus --bulk 200` (lot volumineux à la demande)
 
 # Tests API (hors réseau, JMAP simulé)
 pytest services/api/tests
@@ -210,8 +241,10 @@ pytest services/api/tests
 ./scripts/verify.sh
 ```
 
-Comptes de test du seed : `admin@pierre-ai.fr` / `admin1234` (admin),
-`direction@hotel-a.localhost` / `hotel1234` (client).
+Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
+`direction@hotel-a.localhost` / `hotel1234` (client Hôtel A),
+`direction@hotel-b.localhost` / `hotelB1234` (client Hôtel B). Mot de passe des boîtes :
+`HotelTest123!`.
 
 ## 8. Journal
 
@@ -220,3 +253,10 @@ Comptes de test du seed : `admin@pierre-ai.fr` / `admin1234` (admin),
   documentation créée dans `docs/MAIL.md`. Écarts consignés : adresse manquante sur la
   seconde organisation, corpus et destinataire de capture absents, extensions API libellés /
   opérations groupées / envoi différé à spécifier, `holdUntil` à vérifier.
+- **2026-12-08 (T02)** : paquet `fixtures` livré (2 organisations, 3 + 1 adresses, capture
+  `boite@capture.localhost`, corpus de 12 messages couvrant tous les cas, lot volumineux à la
+  demande) ; `seed.py` réduit à une délégation ; `STALWART_RECOVERY_ADMIN` ajouté au service
+  Stalwart (dev) pour provisionner par script. Tests hors réseau (10) et `./scripts/verify.sh`
+  verts (45 tests) ; corpus vérifié de bout en bout via l'API, isolation Hôtel A / Hôtel B
+  confirmée.
+
