@@ -324,6 +324,36 @@ Vérification : `npm run build` vert (51 modules, CSS 19,30 ko, JS 210,89 ko) ;
 `./scripts/verify.sh` vert (54 passés, 1 ignoré). Reste à traiter en 6c–6d : opérateurs de
 recherche (T09), libellés éditables, mise en attente, envoi programmé, raccourcis clavier.
 
+### 5.5 Listes, vues et compteurs (T06 — livré)
+
+Backend (`app/routers/mail.py`, `app/services/jmap_client.py`) :
+
+- **Vues virtuelles** `starred` (Suivis, filtre `hasKeyword $flagged`) et `all-mail`
+  (Tous les messages, `AND(NOT inMailbox corbeille, NOT inMailbox indésirables)`), exposées
+  par `GET /mail/folders` dans l'ordre `inbox, starred, sent, drafts, all-mail, junk, trash`
+  puis dossiers `custom`, compteurs `null`. `email_query` accepte désormais un filtre JMAP
+  déjà construit (dossier → `inMailbox`, vue virtuelle → opérateurs), combiné à `q` par `AND`.
+- **Sources de fils** : dataclass `ThreadSource` (boîte + filtre JMAP + test d'appartenance)
+  unifie dossiers réels et vues virtuelles ; `thread_sources` renvoie `(sources, unavailable)`.
+- **Tri unifié stable** : `candidate_order = (-receivedAt, mailbox_id)` fusionné par
+  `heapq.merge` ; `thread_id` préfixé `mailbox_id:` en mode `all` ; pagination appliquée
+  après fusion (`position=0`, `count=offset+page_size`).
+- **Indisponibilité partielle** : en vue `all`, l'échec de lecture d'une adresse (dossiers,
+  requête ou résumés) est capté (`asyncio.gather(..., return_exceptions=True)`) et remonté
+  dans `unavailable: [{mailbox_id, kind, reason}]` sans faire échouer la page ; une
+  sélection mono-boîte en échec renvoie une erreur HTTP.
+- **Fils vs messages** : `total` compte les fils ; `message_count` porte le nombre de messages.
+
+Frontend : `FolderList.jsx` (icônes `Star`/`AllMail`, vues virtuelles) et `ThreadList.jsx`
+(`UnavailableBanner` nommant l'adresse en panne + « Réessayer » ; états de chargement
+nuancés « Chargement… » / « Actualisation… »).
+
+Vérification : `services/api/tests/test_mail.py` — transport JMAP simulé étendu à
+`Email/query`, `Thread/get`, `Email/get`, `Email/set` (état + compteurs dynamiques) ;
+12 tests T06 (vues virtuelles, exclusion corbeille/spam, `$flagged`, départage stable,
+pagination unifiée 3 comptes, compteur après action, `unavailable`, mono-boîte en échec).
+`python3 -m pytest services/api/tests/test_mail.py` : 25 passés.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -331,11 +361,14 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Fonction | Source | Comportement observable attendu | Action serveur | Test | Statut | Écart |
 |---|---|---|---|---|---|---|
 | Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | livré | liste, compteurs et états livrés (6b) ; étoile **indicative** (pas de mutation au niveau du fil) |
-| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | livré | repère de compte livré (6b) ; tri global stable délégué au serveur |
+| Vues de dossiers | [1] | Réception, Suivis, Envoyés, Brouillons, Tous les messages, Spam, Corbeille | `GET /mail/folders`, `GET /mail/threads?folder_id=` | T06 | livré | dossiers standard + vues virtuelles `starred`/`all-mail` ; Programmés (T14) et En attente (T15) à venir |
+| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable, provenance conservée | `?mailbox_id=all` | T06 | livré | `thread_id` préfixé `mailbox_id:`, départage stable `(-date, mailbox_id)`, pagination unifiée |
+| Indisponibilité partielle | [1] | Une adresse en panne ne bloque pas la liste ; signalée, reprise possible | `?mailbox_id=all` → `unavailable[]` | T06 | livré | bandeau front avec adresse + « Réessayer » ; mono-boîte en échec ⇒ erreur HTTP |
+| Fils vs messages | contrat §5 | `total` = fils ; `message_count` = messages du fil | `GET /mail/threads` | T06 | livré | distinction exposée au contrat §5 |
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
 | Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
 | Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | dernier message ouvert, citations repliées, texte brut, impression (6b) |
-| Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | à faire | route de vue « Tous » à définir |
+| Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | partiel | vue « Tous les messages » livrée (T06) ; action Archiver (déplacement) en T08 |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
 | Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `move_to_folder_id` | T08 | à faire | rétention réelle Stalwart à vérifier (T15) |
 | Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | champ `q` et états de recherche livrés (6b) ; opérateurs et formulaire restent en T09 |
@@ -428,4 +461,12 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   vue unifiée, compteurs, états vides) ; lecture avancée (dernier message ouvert, précédents
   repliés, citations repliées, texte brut, impression, pièces jointes, HTML assaini).
   `npm run build` vert (51 modules) ; `./scripts/verify.sh` vert (54 passés, 1 ignoré).
+- **2026-12-08 (T06)** : listes, vues et compteurs. Vues virtuelles `starred` (Suivis) et
+  `all-mail` (Tous les messages, hors Corbeille/Indésirables) exposées par `/mail/folders`
+  dans un ordre de navigation garanti ; `email_query` accepte un filtre JMAP construit ;
+  tri unifié stable (`-date, mailbox_id`) conservant `mailbox_id` ; indisponibilité partielle
+  d'une adresse remontée dans `unavailable[]` sans casser la page (mono-boîte en échec ⇒
+  erreur HTTP) ; distinction fils (`total`) / messages (`message_count`) portée au contrat §5.
+  Transport JMAP simulé étendu (`Email/query`, `Thread/get`, `Email/get`, `Email/set`) ;
+  12 tests T06 (`test_mail.py` : 25 passés). `./scripts/verify.sh` vert.
 

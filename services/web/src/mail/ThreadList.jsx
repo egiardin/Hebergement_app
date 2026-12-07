@@ -126,6 +126,33 @@ function EmptyState({ loading, query }) {
   );
 }
 
+/** Bandeau d'indisponibilité partielle : nomme les adresses en panne, propose la reprise. */
+function UnavailableBanner({ entries, accounts, onRetry, loading }) {
+  const label = (mailboxId) =>
+    accounts.find((box) => box.id === mailboxId)?.address || `Boîte ${mailboxId}`;
+  const names = entries.map((entry) => label(entry.mailbox_id)).join(", ");
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-[#fff7ed] px-4 py-2 text-xs text-[#9a3412]"
+    >
+      <Icon.Alert size={15} className="flex-none" />
+      <span className="min-w-0 flex-1">
+        {entries.length > 1 ? "Adresses indisponibles : " : "Adresse indisponible : "}
+        <span className="font-bold">{names}</span>. Les messages disponibles restent affichés.
+      </span>
+      <button
+        type="button"
+        onClick={onRetry}
+        disabled={loading}
+        className="flex-none rounded-full border border-[#fdba74] px-3 py-1 font-bold transition hover:bg-[#ffedd5] disabled:opacity-50"
+      >
+        Réessayer
+      </button>
+    </div>
+  );
+}
+
 /** Liste des conversations de la portée courante + pagination et recherche. */
 export default function ThreadList({ className = "flex" }) {
   const {
@@ -145,6 +172,7 @@ export default function ThreadList({ className = "flex" }) {
   const unified = activeMailboxId === "all";
   const totalPages = Math.max(1, Math.ceil(threads.total / 30));
   const hasItems = threads.items.length > 0;
+  const unavailable = threads.unavailable || [];
   const accountById = (mailboxId) => accounts.find((box) => box.id === mailboxId);
 
   return (
@@ -177,13 +205,17 @@ export default function ThreadList({ className = "flex" }) {
           aria-label="Rafraîchir"
           className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-border-nav text-muted transition hover:border-forest hover:text-forest"
         >
-          <Icon.Refresh size={17} />
+          <Icon.Refresh size={17} className={loadingThreads ? "animate-spin" : ""} />
         </button>
       </header>
 
       <div className="flex items-center justify-between border-b border-line px-4 py-2">
         <span className="text-xs text-muted">
-          {loadingThreads ? "Chargement…" : pluralize(threads.total, "conversation")}
+          {loadingThreads
+            ? hasItems
+              ? "Actualisation…"
+              : "Chargement…"
+            : pluralize(threads.total, "conversation")}
         </span>
         <div className="flex items-center gap-1 text-xs">
           <button
@@ -209,6 +241,15 @@ export default function ThreadList({ className = "flex" }) {
           </button>
         </div>
       </div>
+
+      {unavailable.length ? (
+        <UnavailableBanner
+          entries={unavailable}
+          accounts={accounts}
+          onRetry={() => refresh()}
+          loading={loadingThreads}
+        />
+      ) : null}
 
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
         {hasItems ? (

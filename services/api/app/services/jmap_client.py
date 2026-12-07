@@ -242,19 +242,40 @@ class JMAPClient:
 
     async def email_query(
         self,
-        folder_id: str,
+        mailbox_filter: str | dict[str, Any],
         search: str,
         position: int,
         limit: int,
         *,
         calculate_total: bool,
     ) -> dict[str, Any]:
-        condition = {"inMailbox": folder_id}
-        if search:
-            condition["text"] = search
+        """Interroge `Email/query` sur un dossier (`str`) ou un filtre JMAP (`dict`).
+
+        Un identifiant de dossier est converti en `inMailbox` ; un filtre déjà
+        construit (par exemple `NOT inMailbox corbeille`) est utilisé tel quel. La
+        recherche texte est combinée par un `AND` plutôt que fusionnée à la
+        condition, car un filtre peut être un opérateur (`NOT`, `AND`) et non un
+        simple ensemble de champs.
+        """
+        base = (
+            {"inMailbox": mailbox_filter}
+            if isinstance(mailbox_filter, str)
+            else dict(mailbox_filter)
+        )
+        conditions = [
+            condition
+            for condition in (base, {"text": search} if search else None)
+            if condition
+        ]
+        if not conditions:
+            query_filter: dict[str, Any] = {}
+        elif len(conditions) == 1:
+            query_filter = conditions[0]
+        else:
+            query_filter = {"operator": "AND", "conditions": conditions}
         return await self.call(
             "Email/query",
-            filter=condition,
+            filter=query_filter,
             sort=[{"property": "receivedAt", "isAscending": False}],
             collapseThreads=True,
             position=position,

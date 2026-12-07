@@ -26,6 +26,13 @@ export const Icon = {
       <path d="M5 5h14l2 7v7H3v-7z" />
     </Svg>
   ),
+  AllMail: (props) => (
+    <Svg {...props}>
+      <rect x="3" y="7" width="14" height="12" rx="2" />
+      <path d="M3 9l7 5 7-5" />
+      <path d="M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2" />
+    </Svg>
+  ),
   Send: (props) => (
     <Svg {...props}>
       <path d="M22 2 11 13" />

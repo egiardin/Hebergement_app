@@ -53,9 +53,15 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `GET /api/mail/accounts`
   - Réponse 200 : `[{ "id": 1, "address": "contact@hotel-a.fr", "display_name": "Réception", "color_tag": "#18181b", "unread_count": 3, "signature_html": "<p>...</p>", "is_default": true }]`
 - `GET /api/mail/folders?mailbox_id=1`
-  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|sent|drafts|trash|junk|custom", "unread_count": 3, "total_count": 42 }]`
+  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|sent|drafts|trash|junk|custom|starred|all-mail", "unread_count": 3, "total_count": 42 }]`
+  - Vues virtuelles (pas de dossier JMAP réel) : `role: "starred"` (Suivis, keyword `$flagged`) et `role: "all-mail"` (Tous les messages, tout sauf Corbeille et Indésirables). Leur `id` est stable (`"starred"` / `"all-mail"`) et leurs compteurs valent `null`.
+  - Ordre de navigation garanti : `inbox`, `starred`, `sent`, `drafts`, `all-mail`, `junk`, `trash`, puis les dossiers `custom`.
 - `GET /api/mail/threads?mailbox_id=1&folder_id=inbox_id&q=&page=1&limit=30`
-  - Réponse 200 : `{ "total": 42, "items": [{ "thread_id": "t1", "mailbox_id": 1, "subject": "Réservation groupe", "snippet": "Bonjour...", "from": { "name": "Marc", "email": "marc@ex.fr" }, "date": "2026-12-07T10:15:00Z", "is_unread": true, "is_starred": false, "has_attachments": true, "message_count": 2, "labels": ["Réservations"] }] }`
+  - `folder_id` accepte un dossier réel, une vue virtuelle (`starred`, `all-mail`) ou, en vue unifiée, `<mailbox_id>:<folder_id>` pour un dossier d'une adresse précise.
+  - Réponse 200 : `{ "total": 42, "items": [{ "thread_id": "t1", "mailbox_id": 1, "subject": "Réservation groupe", "snippet": "Bonjour...", "from": { "name": "Marc", "email": "marc@ex.fr" }, "date": "2026-12-07T10:15:00Z", "is_unread": true, "is_starred": false, "has_attachments": true, "message_count": 2, "labels": ["Réservations"] }], "unavailable": [] }`
+  - `total` compte des **fils** (conversations) ; `message_count` donne le nombre de **messages** du fil. En vue unifiée, `thread_id` est préfixé `"<mailbox_id>:"` et `total` est la somme des fils de chaque adresse disponible.
+  - `unavailable` : boîtes momentanément injoignables (vue unifiée uniquement), `[{ "mailbox_id": 3, "kind": "unavailable", "reason": "..." }]`. Une sélection mono-boîte en échec renvoie une erreur HTTP au lieu de `unavailable`.
+
 - `GET /api/mail/threads/{thread_id}?mailbox_id=1`
   - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120 }] }] }`
 - `POST /api/mail/send`

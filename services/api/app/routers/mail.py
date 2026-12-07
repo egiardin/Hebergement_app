@@ -13,8 +13,9 @@ import logging
 import os
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from email.headerregistry import Address
 from itertools import islice
@@ -51,6 +52,15 @@ FOLDER_NAMES = {
     "trash": "Corbeille",
     "junk": "Indésirables",
 }
+# Vues virtuelles : des filtres de recherche, pas des dossiers JMAP réels.
+# `starred` = messages marqués d'une étoile ; `all-mail` = tout sauf Corbeille et
+# Indésirables. Leurs identifiants publics sont stables et suffisent à router `/threads`.
+VIRTUAL_FOLDERS = {
+    "starred": "Suivis",
+    "all-mail": "Tous les messages",
+}
+# Ordre d'affichage de la navigation : rôles standard et vues virtuelles entrelacés.
+FOLDER_ORDER = ["inbox", "starred", "sent", "drafts", "all-mail", "junk", "trash"]
 SUMMARY_PROPERTIES = [
     "id", "threadId", "receivedAt", "subject", "preview", "from",
     "keywords", "hasAttachment", "mailboxIds",
@@ -70,6 +80,38 @@ def fail(status: int, detail: str) -> HTTPException:
     return HTTPException(status_code=status, detail=detail)
 
 
+# Traduction d'un échec JMAP en réponse HTTP française. Partagée par le
+# gestionnaire de route et par la vue unifiée, qui doit signaler quelle adresse
+# est indisponible sans faire échouer toute la page.
+JMAP_ERRORS = {
+    "notFound": (404, "L’élément demandé est introuvable."),
+    "notDraft": (409, "Ce message n’est plus un brouillon."),
+    "stateMismatch": (409, "La boîte a changé pendant l’opération."),
+    "tooLarge": (413, "Le fichier ou le message est trop volumineux."),
+    "overQuota": (409, "Le quota de la boîte est atteint."),
+    "forbidden": (403, "Cette opération est interdite sur la boîte."),
+    "blobNotFound": (422, "Une pièce jointe a expiré ou est introuvable."),
+    "invalidProperties": (422, "Stalwart a refusé le contenu du message."),
+    "invalidRecipients": (422, "Stalwart a refusé les destinataires."),
+    "noRecipients": (422, "Indique au moins un destinataire."),
+    "unsupportedFilter": (422, "Ce filtre de recherche est indisponible."),
+    "rateLimit": (503, "Le serveur de messagerie est temporairement occupé."),
+    "timeout": (504, "Le serveur de messagerie a mis trop de temps à répondre."),
+    "submissionUncertain": (
+        502,
+        "L’envoi n’a pas pu être confirmé. Vérifie les messages envoyés "
+        "avant de réessayer.",
+    ),
+    "identityMissing": (502, "L’identité d’envoi de cette boîte est introuvable."),
+}
+
+
+def jmap_error_status(kind: str) -> tuple[int, str]:
+    return JMAP_ERRORS.get(
+        kind, (502, "Le serveur de messagerie n’a pas pu traiter la demande.")
+    )
+
+
 class MailRoute(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
@@ -83,30 +125,7 @@ class MailRoute(APIRoute):
                 logger.warning("Erreur PostgreSQL pour la messagerie (%s)", exc.pgcode)
                 raise fail(503, "La messagerie est temporairement indisponible.") from exc
             except JMAPError as exc:
-                errors = {
-                    "notFound": (404, "L’élément demandé est introuvable."),
-                    "notDraft": (409, "Ce message n’est plus un brouillon."),
-                    "stateMismatch": (409, "La boîte a changé pendant l’opération."),
-                    "tooLarge": (413, "Le fichier ou le message est trop volumineux."),
-                    "overQuota": (409, "Le quota de la boîte est atteint."),
-                    "forbidden": (403, "Cette opération est interdite sur la boîte."),
-                    "blobNotFound": (422, "Une pièce jointe a expiré ou est introuvable."),
-                    "invalidProperties": (422, "Stalwart a refusé le contenu du message."),
-                    "invalidRecipients": (422, "Stalwart a refusé les destinataires."),
-                    "noRecipients": (422, "Indique au moins un destinataire."),
-                    "unsupportedFilter": (422, "Ce filtre de recherche est indisponible."),
-                    "rateLimit": (503, "Le serveur de messagerie est temporairement occupé."),
-                    "timeout": (504, "Le serveur de messagerie a mis trop de temps à répondre."),
-                    "submissionUncertain": (
-                        502,
-                        "L’envoi n’a pas pu être confirmé. Vérifie les messages envoyés "
-                        "avant de réessayer.",
-                    ),
-                    "identityMissing": (502, "L’identité d’envoi de cette boîte est introuvable."),
-                }
-                status, detail = errors.get(
-                    exc.kind, (502, "Le serveur de messagerie n’a pas pu traiter la demande.")
-                )
+                status, detail = jmap_error_status(exc.kind)
                 raise fail(status, detail) from exc
 
         return route
@@ -440,7 +459,18 @@ async def accounts(mail: MailContext = Depends(get_mail)):
 async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
     selector = mailbox_selector(request)
     if selector != "all":
-        return [folder_json(folder, folder["id"]) for folder in await mail.folders(selector)]
+        folders = await mail.folders(selector)
+        by_role = {
+            folder["role"]: folder_json(folder, folder["id"])
+            for folder in folders
+            if folder.get("role") in FOLDER_NAMES
+        }
+        custom = [
+            folder_json(folder, folder["id"])
+            for folder in folders
+            if folder.get("role") not in FOLDER_NAMES
+        ]
+        return ordered_folders(by_role) + custom
 
     rows = await mail.rows()
     folder_lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
@@ -461,55 +491,143 @@ async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
                 item["total_count"] += folder["totalEmails"]
             else:
                 custom.append(folder_json(folder, f"{mailbox_id}:{folder['id']}"))
-    return [standard[role] for role in FOLDER_NAMES if role in standard] + custom
+    return ordered_folders(standard) + custom
+
+
+def ordered_folders(by_role: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Navigation ordonnée : vues virtuelles (Suivis, Tous les messages) intercalées."""
+    result = []
+    for role in FOLDER_ORDER:
+        if role in VIRTUAL_FOLDERS:
+            result.append({
+                "id": role,
+                "name": VIRTUAL_FOLDERS[role],
+                "role": role,
+                "unread_count": None,
+                "total_count": None,
+            })
+        elif role in by_role:
+            result.append(by_role[role])
+    return result
+
+
+def folder_source(mailbox_id: int, folder_id: str) -> "ThreadSource":
+    return ThreadSource(
+        mailbox_id=mailbox_id,
+        query_filter={"inMailbox": folder_id},
+        matches=lambda message, fid=folder_id: bool(
+            (message.get("mailboxIds") or {}).get(fid)
+        ),
+    )
+
+
+def virtual_source(
+    mailbox_id: int, folders: list[dict[str, Any]], view: str
+) -> "ThreadSource":
+    """Construit la source d'une vue virtuelle (`starred`, `all-mail`)."""
+    if view == "starred":
+        return ThreadSource(
+            mailbox_id=mailbox_id,
+            query_filter={"hasKeyword": "$flagged"},
+            matches=lambda message: bool((message.get("keywords") or {}).get("$flagged")),
+        )
+
+    excluded = frozenset(
+        folder["id"]
+        for role in ("trash", "junk")
+        if (folder := role_folder(folders, role)) is not None
+    )
+    conditions = [
+        {"operator": "NOT", "conditions": [{"inMailbox": folder_id}]}
+        for folder_id in sorted(excluded)
+    ]
+    if not conditions:
+        query_filter: dict[str, Any] = {}
+    elif len(conditions) == 1:
+        query_filter = conditions[0]
+    else:
+        query_filter = {"operator": "AND", "conditions": conditions}
+    return ThreadSource(
+        mailbox_id=mailbox_id,
+        query_filter=query_filter,
+        matches=lambda message, ids=excluded: not any(
+            (message.get("mailboxIds") or {}).get(folder_id) for folder_id in ids
+        ),
+    )
+
+
+def build_source(
+    mailbox_id: int, folders: list[dict[str, Any]], target: str
+) -> "ThreadSource | None":
+    """Source pour un rôle standard ou une vue virtuelle ; `None` si le rôle manque."""
+    if target in VIRTUAL_FOLDERS:
+        return virtual_source(mailbox_id, folders, target)
+    folder = role_folder(folders, target)
+    return None if folder is None else folder_source(mailbox_id, folder["id"])
 
 
 async def thread_sources(
     mail: MailContext, selector: int | str, folder_id: str | None
-) -> list[tuple[int, str]]:
+) -> tuple[list["ThreadSource"], list[dict[str, Any]]]:
+    """Sources de fils de la sélection, avec les boîtes momentanément indisponibles.
+
+    En vue unifiée, l'échec de lecture des dossiers d'une adresse ne doit pas
+    faire tomber toute la page : elle est signalée et les autres adresses
+    alimentent la liste. Une sélection mono-boîte, elle, échoue franchement.
+    """
     if selector != "all":
         folders = await mail.folders(selector)
+        if folder_id in VIRTUAL_FOLDERS:
+            return [virtual_source(selector, folders, folder_id)], []
         folder = select_folder(folders, folder_id) if folder_id else role_folder(folders, "inbox")
         if folder is None:
             raise fail(404, "Le dossier demandé est introuvable.")
-        return [(selector, folder["id"])]
+        return [folder_source(selector, folder["id"])], []
 
     if folder_id and ":" in folder_id:
         account, local_id = folder_id.split(":", 1)
         mailbox_id = positive_integer(account, "folder_id", MAX_MAILBOX_ID)
         folders = await mail.folders(mailbox_id)
-        if select_folder(folders, jmap_id(local_id)) is None:
+        local_id = jmap_id(local_id)
+        if select_folder(folders, local_id) is None:
             raise fail(404, "Le dossier demandé est introuvable.")
-        return [(mailbox_id, local_id)]
+        return [folder_source(mailbox_id, local_id)], []
 
-    role = folder_id or "inbox"
-    if role not in FOLDER_NAMES:
+    target = folder_id or "inbox"
+    if target not in FOLDER_NAMES and target not in VIRTUAL_FOLDERS:
         raise fail(404, "Le dossier demandé est introuvable.")
     rows = await mail.rows()
-    lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
+    attempts = await asyncio.gather(*(
+        mail.folders(mailbox_id) for mailbox_id in rows
+    ), return_exceptions=True)
     sources = []
-    for mailbox_id, folders in zip(rows, lists):
-        folder = role_folder(folders, role)
-        if folder is not None:
-            sources.append((mailbox_id, folder["id"]))
-    return sources
+    unavailable: list[dict[str, Any]] = []
+    for mailbox_id, attempt in zip(rows, attempts):
+        if isinstance(attempt, BaseException):
+            if not isinstance(attempt, JMAPError):
+                raise attempt
+            unavailable.append(unavailable_entry(mailbox_id, attempt.kind))
+            continue
+        source = build_source(mailbox_id, attempt, target)
+        if source is not None:
+            sources.append(source)
+    return sources, unavailable
 
 
 async def thread_candidates(
     mail: MailContext,
-    mailbox_id: int,
-    folder_id: str,
+    source: "ThreadSource",
     search: str,
     position: int,
     count: int,
 ) -> tuple[int, list[tuple[int, dict[str, Any]]]]:
-    client = await mail.client(mailbox_id)
+    client = await mail.client(source.mailbox_id)
     total = None
     query_state = None
     ids: list[str] = []
     while len(ids) < count:
         result = await client.email_query(
-            folder_id,
+            source.query_filter,
             search,
             position + len(ids),
             min(200, count - len(ids)),
@@ -531,7 +649,21 @@ async def thread_candidates(
     messages = await client.emails(ids, SUMMARY_PROPERTIES)
     if len(messages) != len(ids):
         raise JMAPError("stateMismatch")
-    return total, [(mailbox_id, messages[message_id]) for message_id in ids]
+    return total, [(source.mailbox_id, messages[message_id]) for message_id in ids]
+
+
+@dataclass(frozen=True)
+class ThreadSource:
+    """Une source de fils : une boîte, un filtre JMAP et un test d'appartenance.
+
+    Un dossier réel s'exprime par `{inMailbox: <dossier>}` et l'appartenance d'un
+    message à ce dossier ; une vue virtuelle (`Suivis`, `Tous les messages`) par
+    un filtre d'opérateurs et un prédicat sur le message.
+    """
+
+    mailbox_id: int
+    query_filter: dict[str, Any]
+    matches: Callable[[dict[str, Any]], bool]
 
 
 def candidate_order(entry: tuple[int, dict[str, Any]]) -> tuple[float, int]:
@@ -542,12 +674,12 @@ def candidate_order(entry: tuple[int, dict[str, Any]]) -> tuple[float, int]:
 
 async def summaries(
     mail: MailContext,
-    mailbox_id: int,
-    folder_id: str,
+    source: "ThreadSource",
     heads: list[dict[str, Any]],
     *,
     unified: bool,
 ) -> dict[str, dict[str, Any]]:
+    mailbox_id = source.mailbox_id
     client = await mail.client(mailbox_id)
     threads = await client.threads([head["threadId"] for head in heads])
     if len(threads) != len(heads):
@@ -569,10 +701,7 @@ async def summaries(
         if head["id"] not in message_ids or any(mid not in members for mid in message_ids):
             raise JMAPError("stateMismatch")
         messages = [members[message_id] for message_id in message_ids]
-        in_folder = [
-            message for message in messages
-            if (message.get("mailboxIds") or {}).get(folder_id)
-        ]
+        in_folder = [message for message in messages if source.matches(message)]
         if not in_folder:
             raise JMAPError("stateMismatch")
 
@@ -621,38 +750,75 @@ async def list_threads(
     if offset + page_size > MAX_JMAP_INT:
         raise fail(422, "La page demandée dépasse la plage de pagination.")
 
-    sources = await thread_sources(mail, selector, folder_id)
+    sources, unavailable = await thread_sources(mail, selector, folder_id)
+    if not sources:
+        return {"total": 0, "items": [], "unavailable": unavailable}
     merge_accounts = len(sources) > 1
     position = 0 if merge_accounts else offset
     count = offset + page_size if merge_accounts else page_size
-    batches = await parallel(*(
-        thread_candidates(mail, mailbox_id, local_id, q.strip(), position, count)
-        for mailbox_id, local_id in sources
-    ))
+
+    # En vue unifiée, l'indisponibilité d'une adresse ne doit pas faire échouer
+    # toute la page : on collecte les échecs pour les signaler précisément.
+    attempts = await asyncio.gather(*(
+        thread_candidates(mail, source, q.strip(), position, count)
+        for source in sources
+    ), return_exceptions=True)
+
+    batches = []
+    for source, attempt in zip(sources, attempts):
+        if isinstance(attempt, BaseException):
+            if not isinstance(attempt, JMAPError):
+                raise attempt
+            unavailable.append(unavailable_entry(source.mailbox_id, attempt.kind))
+        else:
+            batches.append(attempt)
+    if not merge_accounts and not batches:
+        # Une boîte unique indisponible fait échouer la page (aucun repli possible).
+        raise next(attempt for attempt in attempts if isinstance(attempt, BaseException))
+
     total = sum(batch_total for batch_total, _ in batches)
     if merge_accounts:
         merged = heapq.merge(*(entries for _, entries in batches), key=candidate_order)
         chosen = list(islice(merged, offset, offset + page_size))
     else:
-        chosen = batches[0][1] if batches else []
+        chosen = batches[0][1]
 
     by_account = defaultdict(list)
     for mailbox_id, head in chosen:
         by_account[mailbox_id].append(head)
 
-    source_ids = dict(sources)
-    values = await parallel(*(
-        summaries(
-            mail, mailbox_id, source_ids[mailbox_id], heads, unified=selector == "all"
-        )
+    source_by_mailbox = {source.mailbox_id: source for source in sources}
+    summaries_attempts = await asyncio.gather(*(
+        summaries(mail, source_by_mailbox[mailbox_id], heads, unified=selector == "all")
         for mailbox_id, heads in by_account.items()
-    ))
-    grouped = dict(zip(by_account, values))
+    ), return_exceptions=True)
+
+    grouped: dict[int, dict[str, Any]] = {}
+    for mailbox_id, attempt in zip(by_account, summaries_attempts):
+        if isinstance(attempt, BaseException):
+            if not isinstance(attempt, JMAPError):
+                raise attempt
+            if not any(entry["mailbox_id"] == mailbox_id for entry in unavailable):
+                unavailable.append(unavailable_entry(mailbox_id, attempt.kind))
+        else:
+            grouped[mailbox_id] = attempt
+
     return {
         "total": total,
         "items": [
-            grouped[mailbox_id][head["threadId"]] for mailbox_id, head in chosen
+            grouped[mailbox_id][head["threadId"]]
+            for mailbox_id, head in chosen
+            if mailbox_id in grouped
         ],
+        "unavailable": unavailable,
+    }
+
+
+def unavailable_entry(mailbox_id: int, kind: str) -> dict[str, Any]:
+    return {
+        "mailbox_id": mailbox_id,
+        "kind": kind,
+        "reason": jmap_error_status(kind)[1],
     }
 
 

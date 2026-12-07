@@ -3,8 +3,10 @@ import { useMail } from "./MailProvider.jsx";
 
 const ROLE_ICON = {
   inbox: Icon.Inbox,
+  starred: Icon.Star,
   sent: Icon.Send,
   drafts: Icon.Draft,
+  "all-mail": Icon.AllMail,
   trash: Icon.Trash,
   junk: Icon.Archive,
   archive: Icon.Archive,

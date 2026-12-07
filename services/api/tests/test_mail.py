@@ -7,9 +7,12 @@ PostgreSQL, aucun serveur JMAP externe.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 import httpx
 import pytest
@@ -41,6 +44,8 @@ FOLDERS = [
     {"id": "f-inbox", "name": "Boîte de réception", "role": "inbox", "unreadEmails": 2, "totalEmails": 5},
     {"id": "f-sent", "name": "Envoyés", "role": "sent", "unreadEmails": 0, "totalEmails": 3},
     {"id": "f-drafts", "name": "Brouillons", "role": "drafts", "unreadEmails": 0, "totalEmails": 1},
+    {"id": "f-junk", "name": "Indésirables", "role": "junk", "unreadEmails": 1, "totalEmails": 2},
+    {"id": "f-trash", "name": "Corbeille", "role": "trash", "unreadEmails": 0, "totalEmails": 1},
     {"id": "f-archive", "name": "Archive", "role": None, "unreadEmails": 0, "totalEmails": 4},
 ]
 
@@ -116,18 +121,217 @@ def jmap_transport(records: list | None = None):
     return httpx.MockTransport(handler)
 
 
+# --- T06 : simulation JMAP complète (Email/query, Thread/get, Email/get, Email/set) ---
+
+def basic_principal(request: httpx.Request) -> str:
+    """Adresse (principal Stalwart) portée par l'en-tête Basic : identifie la boîte."""
+    _, _, token = request.headers.get("authorization", "").partition(" ")
+    return base64.b64decode(token).decode("utf-8").split(":", 1)[0]
+
+
+def jmap_timestamp(value: str) -> float:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def message_row(
+    message_id: str,
+    thread_id: str,
+    folder: str,
+    received_at: str,
+    *,
+    subject: str | None = None,
+    preview: str | None = None,
+    keywords: dict | None = None,
+    has_attachment: bool = False,
+    sender: list | None = None,
+) -> dict:
+    return {
+        "id": message_id,
+        "threadId": thread_id,
+        "receivedAt": received_at,
+        "subject": subject if subject is not None else f"Sujet {message_id}",
+        "preview": preview if preview is not None else f"Aperçu {message_id}",
+        "from": sender or [{"name": "Alice", "email": "alice@example.com"}],
+        "keywords": {"$seen": True} if keywords is None else keywords,
+        "hasAttachment": has_attachment,
+        "mailboxIds": {folder: True},
+    }
+
+
+def matches_filter(message: dict, condition: dict) -> bool:
+    """Évalue un filtre JMAP sur un message (sous-ensemble utilisé par le routeur)."""
+    if not condition:
+        return True
+    operator = condition.get("operator")
+    if operator:
+        conditions = condition.get("conditions") or []
+        if operator == "AND":
+            return all(matches_filter(message, item) for item in conditions)
+        if operator == "OR":
+            return any(matches_filter(message, item) for item in conditions)
+        if operator == "NOT":
+            return not any(matches_filter(message, item) for item in conditions)
+        raise AssertionError(f"opérateur non simulé : {operator}")
+    if "inMailbox" in condition:
+        return condition["inMailbox"] in (message.get("mailboxIds") or {})
+    if "hasKeyword" in condition:
+        return bool((message.get("keywords") or {}).get(condition["hasKeyword"]))
+    if "text" in condition:
+        haystack = " ".join((
+            message.get("subject", ""),
+            message.get("preview", ""),
+            " ".join(part.get("email", "") for part in message.get("from") or []),
+        )).casefold()
+        return condition["text"].casefold() in haystack
+    raise AssertionError(f"filtre non simulé : {condition}")
+
+
+def mailbox_list(messages: list[dict]) -> list[dict]:
+    """Compteurs recalculés depuis les messages : les actions les font bouger."""
+    result = []
+    for folder in FOLDERS:
+        members = [m for m in messages if folder["id"] in (m.get("mailboxIds") or {})]
+        unread = sum(1 for m in members if not (m.get("keywords") or {}).get("$seen"))
+        result.append({**folder, "unreadEmails": unread, "totalEmails": len(members)})
+    return result
+
+
+def query_result(messages: list[dict], arguments: dict) -> dict:
+    matched = [m for m in messages if matches_filter(m, arguments.get("filter") or {})]
+    matched.sort(key=lambda m: (-jmap_timestamp(m["receivedAt"]), m["id"]))
+    if arguments.get("collapseThreads"):
+        seen: set[str] = set()
+        collapsed = []
+        for message in matched:
+            if message["threadId"] in seen:
+                continue
+            seen.add(message["threadId"])
+            collapsed.append(message)
+        matched = collapsed
+    total = len(matched)
+    position = arguments.get("position") or 0
+    limit = arguments.get("limit")
+    window = matched[position:] if limit is None else matched[position:position + limit]
+    return {"ids": [m["id"] for m in window], "total": total, "queryState": "q1"}
+
+
+def thread_list(messages: list[dict], arguments: dict) -> list[dict]:
+    by_thread: dict[str, list[str]] = defaultdict(list)
+    for message in sorted(messages, key=lambda m: (jmap_timestamp(m["receivedAt"]), m["id"])):
+        by_thread[message["threadId"]].append(message["id"])
+    return [
+        {"id": thread_id, "emailIds": by_thread[thread_id]}
+        for thread_id in arguments.get("ids") or []
+        if thread_id in by_thread
+    ]
+
+
+def email_list(messages: list[dict], arguments: dict) -> list[dict]:
+    index = {m["id"]: m for m in messages}
+    properties = arguments.get("properties")
+    result = []
+    for message_id in arguments.get("ids") or []:
+        message = index.get(message_id)
+        if message is None:
+            continue
+        result.append({key: message[key] for key in properties} if properties else dict(message))
+    return result
+
+
+def apply_patch(message: dict, patch: dict) -> None:
+    for key, value in patch.items():
+        if key.startswith("keywords/"):
+            keyword = key.split("/", 1)[1]
+            keywords = message.setdefault("keywords", {})
+            if value is None:
+                keywords.pop(keyword, None)
+            else:
+                keywords[keyword] = value
+        elif key == "mailboxIds":
+            message["mailboxIds"] = dict(value)
+        else:
+            raise AssertionError(f"champ non simulé : {key}")
+
+
+def set_result(messages: list[dict], arguments: dict) -> dict:
+    index = {m["id"]: m for m in messages}
+    updated = {}
+    for message_id, patch in (arguments.get("update") or {}).items():
+        message = index.get(message_id)
+        if message is None:
+            continue
+        apply_patch(message, patch)
+        updated[message_id] = {}
+    return updated
+
+
+def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = None,
+                   records: list | None = None) -> httpx.MockTransport:
+    """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
+
+    `failing` nomme les adresses injoignables : leurs requêtes lèvent une erreur
+    de connexion, ce qui permet d'éprouver l'indisponibilité partielle.
+    """
+    log = records if records is not None else []
+    failing = failing or set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        log.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=SESSION)
+        principal = basic_principal(request)
+        if principal in failing:
+            raise httpx.ConnectError("boîte injoignable", request=request)
+        payload = json.loads(request.content)
+        method, arguments, _ = payload["methodCalls"][0]
+        messages = store.get(principal, [])
+        if method == "Mailbox/get":
+            return jmap_ok("Mailbox/get", {"accountId": "c", "list": mailbox_list(messages)})
+        if method == "Email/query":
+            return jmap_ok("Email/query", {"accountId": "c", **query_result(messages, arguments)})
+        if method == "Thread/get":
+            return jmap_ok("Thread/get", {
+                "accountId": "c", "list": thread_list(messages, arguments), "state": "t1",
+            })
+        if method == "Email/get":
+            return jmap_ok("Email/get", {
+                "accountId": "c", "list": email_list(messages, arguments), "state": "e1",
+            })
+        if method == "Email/set":
+            return jmap_ok("Email/set", {
+                "accountId": "c", "updated": set_result(messages, arguments),
+            })
+        return httpx.Response(500)
+
+    return httpx.MockTransport(handler)
+
+
 class MailHarness:
     def __init__(self, repository):
         self.repository = repository
         self._clients = []
 
-    def install(self, transport: httpx.MockTransport) -> TestClient:
+    def _context(self, transport: httpx.MockTransport) -> MailContext:
         http = httpx.AsyncClient(transport=transport)
         self._clients.append(http)
-        context = MailContext(self.repository, http)
+        return MailContext(self.repository, http)
+
+    def install(self, transport: httpx.MockTransport) -> TestClient:
+        context = self._context(transport)
         fastapi_app.dependency_overrides[mail_router.get_mail] = lambda: context
         fastapi_app.dependency_overrides[mail_router.get_repository] = lambda: self.repository
         return TestClient(fastapi_app)
+
+    def install_per_request(self, transport: httpx.MockTransport) -> TestClient:
+        """Comme `install`, mais un `MailContext` neuf par requête (caches vidés)."""
+
+        def override():
+            yield self._context(transport)
+
+        fastapi_app.dependency_overrides[mail_router.get_mail] = override
+        fastapi_app.dependency_overrides[mail_router.get_repository] = lambda: self.repository
+        return TestClient(fastapi_app)
+
 
 
 @pytest.fixture()
@@ -394,3 +598,165 @@ def test_mail_routes_never_log_credentials(mail_app, caplog):
         assert client.get("/api/mail/accounts").status_code == 200
     assert MAIL_PASSWORD not in caplog.text
     assert ENCRYPTED_PASSWORD not in caplog.text
+
+
+# --- T06 : listes, vues, compteurs -------------------------------------------
+
+CONTACT = "contact@hotel-a.localhost"
+RESERVATIONS = "reservations@hotel-a.localhost"
+DIRECTION = "direction@hotel-a.localhost"
+
+
+def test_folders_expose_virtual_views_in_order(mail_app):
+    """La navigation intercale « Suivis » et « Tous les messages » entre les dossiers."""
+    client = mail_app.install(jmap_transport())
+    folders = client.get("/api/mail/folders", params={"mailbox_id": 1}).json()
+    assert [folder["role"] for folder in folders] == [
+        "inbox", "starred", "sent", "drafts", "all-mail", "junk", "trash", "custom",
+    ]
+    starred = next(folder for folder in folders if folder["role"] == "starred")
+    assert starred == {
+        "id": "starred",
+        "name": "Suivis",
+        "role": "starred",
+        "unread_count": None,
+        "total_count": None,
+    }
+
+
+def test_all_mail_view_excludes_trash_and_junk(mail_app):
+    store = {
+        CONTACT: [
+            message_row("m-inbox", "t-inbox", "f-inbox", "2026-12-07T10:00:00Z"),
+            message_row("m-sent", "t-sent", "f-sent", "2026-12-07T09:00:00Z"),
+            message_row("m-junk", "t-junk", "f-junk", "2026-12-07T08:00:00Z"),
+            message_row("m-trash", "t-trash", "f-trash", "2026-12-07T07:00:00Z"),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": "all-mail"}
+    ).json()
+    assert body["total"] == 2
+    assert [item["thread_id"] for item in body["items"]] == ["t-inbox", "t-sent"]
+
+
+def test_starred_view_keeps_only_flagged_messages(mail_app):
+    store = {
+        CONTACT: [
+            message_row(
+                "m-star", "t-star", "f-inbox", "2026-12-07T10:00:00Z",
+                keywords={"$seen": True, "$flagged": True},
+            ),
+            message_row("m-plain", "t-plain", "f-inbox", "2026-12-07T09:00:00Z"),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": "starred"}
+    ).json()
+    assert body["total"] == 1
+    assert [item["thread_id"] for item in body["items"]] == ["t-star"]
+    assert body["items"][0]["is_starred"] is True
+
+
+def test_total_counts_threads_not_messages(mail_app):
+    """`total` compte des fils ; `message_count` expose le nombre de messages."""
+    store = {
+        CONTACT: [
+            message_row("h-1", "thread-h", "f-inbox", "2026-12-07T09:00:00Z"),
+            message_row("h-2", "thread-h", "f-inbox", "2026-12-07T10:00:00Z"),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert body["total"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["message_count"] == 2
+
+
+def test_unified_order_is_stable_on_equal_dates(mail_app):
+    """À date égale, le départage par boîte garde un ordre unifié déterministe."""
+    store = {
+        CONTACT: [message_row("m-1", "t-1", "f-inbox", "2026-12-07T10:00:00Z")],
+        RESERVATIONS: [message_row("m-2", "t-2", "f-inbox", "2026-12-07T10:00:00Z")],
+        DIRECTION: [message_row("m-3", "t-3", "f-inbox", "2026-12-07T10:00:00Z")],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads", params={"mailbox_id": "all"}).json()
+    assert [item["mailbox_id"] for item in body["items"]] == [1, 2, 3]
+    assert [item["thread_id"] for item in body["items"]] == ["1:t-1", "2:t-2", "3:t-3"]
+
+
+def test_unified_pagination_spans_accounts(mail_app):
+    store = {
+        CONTACT: [
+            message_row("a-1", "ta-1", "f-inbox", "2026-12-07T10:00:00Z"),
+            message_row("a-2", "ta-2", "f-inbox", "2026-12-07T08:00:00Z"),
+        ],
+        RESERVATIONS: [
+            message_row("b-1", "tb-1", "f-inbox", "2026-12-07T09:00:00Z"),
+            message_row("b-2", "tb-2", "f-inbox", "2026-12-07T07:00:00Z"),
+        ],
+        DIRECTION: [
+            message_row("c-1", "tc-1", "f-inbox", "2026-12-07T06:00:00Z"),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+
+    def page(number):
+        return client.get(
+            "/api/mail/threads",
+            params={"mailbox_id": "all", "page": number, "limit": 2},
+        ).json()
+
+    first, second, third = page(1), page(2), page(3)
+    assert first["total"] == second["total"] == third["total"] == 5
+    merged = [item["thread_id"] for item in first["items"] + second["items"] + third["items"]]
+    assert merged == ["1:ta-1", "2:tb-1", "1:ta-2", "2:tb-2", "3:tc-1"]
+
+
+def test_read_action_updates_folder_counters(mail_app):
+    store = {
+        CONTACT: [
+            message_row("u-1", "tu-1", "f-inbox", "2026-12-07T10:00:00Z", keywords={}),
+        ],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+
+    def inbox_unread():
+        folders = client.get("/api/mail/folders", params={"mailbox_id": 1}).json()
+        return next(folder["unread_count"] for folder in folders if folder["role"] == "inbox")
+
+    assert inbox_unread() == 1
+    read = client.patch(
+        "/api/mail/messages/u-1", json={"mailbox_id": 1, "is_unread": False}
+    )
+    assert read.status_code == 204
+    assert inbox_unread() == 0
+
+
+def test_unified_reports_unavailable_mailbox(mail_app):
+    store = {
+        CONTACT: [message_row("x-1", "tx-1", "f-inbox", "2026-12-07T10:00:00Z")],
+        RESERVATIONS: [message_row("y-1", "ty-1", "f-inbox", "2026-12-07T09:00:00Z")],
+    }
+    client = mail_app.install(
+        mail_transport(store, failing={DIRECTION})
+    )
+    body = client.get("/api/mail/threads", params={"mailbox_id": "all"}).json()
+    assert body["total"] == 2
+    assert [item["mailbox_id"] for item in body["items"]] == [1, 2]
+    assert body["unavailable"] == [{
+        "mailbox_id": 3,
+        "kind": "unavailable",
+        "reason": "Le serveur de messagerie n’a pas pu traiter la demande.",
+    }]
+
+
+def test_single_mailbox_unavailable_fails_the_page(mail_app):
+    store = {CONTACT: [message_row("x-1", "tx-1", "f-inbox", "2026-12-07T10:00:00Z")]}
+    client = mail_app.install(mail_transport(store, failing={CONTACT}))
+    response = client.get("/api/mail/threads", params={"mailbox_id": 1})
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Le serveur de messagerie n’a pas pu traiter la demande."
