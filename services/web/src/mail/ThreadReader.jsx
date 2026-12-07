@@ -3,11 +3,11 @@ import { useEffect, useMemo, useState } from "react";
 import Avatar from "../components/Avatar.jsx";
 import Icon from "../components/Icon.jsx";
 import { displayName, fullDate, formatSize, listDate, recipientsLabel } from "../lib/format.js";
-import { collapseQuotes, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
+import { collapseQuotes, countRemoteImages, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
 import { useMail } from "./MailProvider.jsx";
 
 const BODY_CLASS =
-  "px-4 pb-3 text-sm leading-relaxed text-ink [&_a]:text-forest [&_a]:underline [&_img]:max-w-full";
+  "px-4 pb-3 text-sm leading-relaxed text-ink [&_a]:text-forest [&_a]:underline [&_img]:max-w-full [&_img[data-blocked-remote]]:hidden";
 
 function Attachment({ file, mailboxId }) {
   const href = `/api/mail/attachments/${encodeURIComponent(file.blob_id)}?mailbox_id=${mailboxId}`;
@@ -26,9 +26,14 @@ function Attachment({ file, mailboxId }) {
 
 /** Message déplié : en-têtes détaillés, corps HTML assaini (citations repliées) ou texte. */
 function MessageCard({ message, mailboxId, showText, onToggle, onReply }) {
-  const body = useMemo(
-    () => collapseQuotes(sanitizeHtml(message.html_body || "<p></p>")),
+  const [imagesShown, setImagesShown] = useState(false);
+  const remoteImages = useMemo(
+    () => countRemoteImages(message.html_body),
     [message.html_body]
+  );
+  const body = useMemo(
+    () => collapseQuotes(sanitizeHtml(message.html_body || "<p></p>", { allowRemoteImages: imagesShown })),
+    [message.html_body, imagesShown]
   );
   const text = message.text_body?.trim() || htmlToText(message.html_body);
 
@@ -57,6 +62,22 @@ function MessageCard({ message, mailboxId, showText, onToggle, onReply }) {
           <Icon.Chevron size={16} className="rotate-180" />
         </button>
       </header>
+
+      {remoteImages > 0 && !imagesShown ? (
+        <div className="mx-4 mt-3 flex flex-wrap items-center gap-2 rounded-input border border-line bg-cream px-3 py-2 text-xs text-muted">
+          <Icon.Image size={15} className="flex-none text-muted" />
+          <span className="min-w-0 flex-1">
+            Les images distantes de ce message sont bloquées pour protéger ta confidentialité.
+          </span>
+          <button
+            type="button"
+            onClick={() => setImagesShown(true)}
+            className="flex-none font-bold text-forest transition hover:underline"
+          >
+            Afficher les images
+          </button>
+        </div>
+      ) : null}
 
       <div className={BODY_CLASS}>
         {showText ? (

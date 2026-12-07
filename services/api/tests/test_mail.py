@@ -158,6 +158,44 @@ def message_row(
     }
 
 
+def detail_row(
+    message_id: str,
+    thread_id: str,
+    folder: str,
+    received_at: str,
+    *,
+    subject: str = "Sujet",
+    text: str | None = None,
+    html: str | None = None,
+    to: list | None = None,
+    cc: list | None = None,
+    message_id_header: list | None = None,
+    references: list | None = None,
+    attachments: list | None = None,
+) -> dict:
+    """Message enrichi des propriétés de détail (corps, en-têtes RFC, pièces jointes).
+
+    `message_id_header` alimente la construction des réponses (`inReplyTo` /
+    `references`) ; `html` sert à éprouver l'assainissement côté lecture.
+    """
+    row = message_row(message_id, thread_id, folder, received_at, subject=subject)
+    row["sentAt"] = received_at
+    row["to"] = to if to is not None else [{"name": "Bob", "email": "bob@example.com"}]
+    row["cc"] = cc or []
+    row["htmlBody"] = [{"partId": "h", "type": "text/html"}]
+    row["textBody"] = [{"partId": "t", "type": "text/plain"}]
+    row["bodyValues"] = {
+        "h": {"value": html if html is not None else f"<p>{subject}</p>"},
+        "t": {"value": text if text is not None else subject},
+    }
+    row["attachments"] = attachments or []
+    if message_id_header is not None:
+        row["messageId"] = message_id_header
+    if references is not None:
+        row["references"] = references
+    return row
+
+
 def matches_filter(message: dict, condition: dict) -> bool:
     """Évalue un filtre JMAP sur un message (sous-ensemble utilisé par le routeur)."""
     if not condition:
@@ -234,7 +272,10 @@ def email_list(messages: list[dict], arguments: dict) -> list[dict]:
         message = index.get(message_id)
         if message is None:
             continue
-        result.append({key: message[key] for key in properties} if properties else dict(message))
+        if properties:
+            result.append({key: message[key] for key in properties if key in message})
+        else:
+            result.append(dict(message))
     return result
 
 
@@ -263,6 +304,24 @@ def set_result(messages: list[dict], arguments: dict) -> dict:
         apply_patch(message, patch)
         updated[message_id] = {}
     return updated
+
+
+def create_result(store: dict[str, list[dict]], principal: str, arguments: dict) -> dict:
+    created = {}
+    for key, payload in (arguments.get("create") or {}).items():
+        new_id = f"created-{key}"
+        entry = {**payload, "id": new_id}
+        store.setdefault(principal, []).append(entry)
+        created[key] = {"id": new_id}
+    return created
+
+
+def destroy_result(store: dict[str, list[dict]], principal: str, arguments: dict) -> list:
+    targets = set(arguments.get("destroy") or [])
+    store[principal] = [
+        message for message in store.get(principal, []) if message["id"] not in targets
+    ]
+    return sorted(targets)
 
 
 def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = None,
@@ -298,9 +357,12 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
                 "accountId": "c", "list": email_list(messages, arguments), "state": "e1",
             })
         if method == "Email/set":
-            return jmap_ok("Email/set", {
-                "accountId": "c", "updated": set_result(messages, arguments),
-            })
+            result = {"accountId": "c", "updated": set_result(messages, arguments)}
+            if arguments.get("create"):
+                result["created"] = create_result(store, principal, arguments)
+            if arguments.get("destroy"):
+                result["destroyed"] = destroy_result(store, principal, arguments)
+            return jmap_ok("Email/set", result)
         return httpx.Response(500)
 
     return httpx.MockTransport(handler)
@@ -760,3 +822,93 @@ def test_single_mailbox_unavailable_fails_the_page(mail_app):
     response = client.get("/api/mail/threads", params={"mailbox_id": 1})
     assert response.status_code == 502
     assert response.json()["detail"] == "Le serveur de messagerie n’a pas pu traiter la demande."
+
+
+# --- T07 : lire un fil et agir sur le bon message ----------------------------
+
+def test_thread_detail_returns_messages_oldest_first(mail_app):
+    store = {
+        CONTACT: [
+            detail_row("m-late", "th-1", "f-inbox", "2026-12-07T11:00:00Z",
+                       subject="Réservation", html="<p>récent</p>", text="récent"),
+            detail_row("m-early", "th-1", "f-inbox", "2026-12-07T09:00:00Z",
+                       subject="Réservation", html="<p>ancien</p>", text="ancien"),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads/th-1", params={"mailbox_id": 1}).json()
+    assert body["thread_id"] == "th-1"
+    assert body["subject"] == "Réservation"
+    assert [message["id"] for message in body["messages"]] == ["m-early", "m-late"]
+    assert body["messages"][0]["html_body"] == "<p>ancien</p>"
+    assert body["messages"][0]["text_body"] == "ancien"
+    assert body["messages"][0]["to"] == [{"name": "Bob", "email": "bob@example.com"}]
+
+
+def test_thread_detail_keeps_accents_and_malformed_html_for_the_reader(mail_app):
+    """Le backend ne réécrit pas le corps : accents et HTML mal formé arrivent tels quels."""
+    store = {
+        CONTACT: [
+            detail_row(
+                "m-accent", "th-2", "f-inbox", "2026-12-07T10:00:00Z",
+                subject="Félicitations",
+                text="Réponse accentuée, s'il vous plaît : été, à, ç",
+                html='<p>Bonjour <b>gras <i>cassé</p>été<img src="cid:absent">',
+            ),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads/th-2", params={"mailbox_id": 1}).json()
+    message = body["messages"][0]
+    assert message["text_body"] == "Réponse accentuée, s'il vous plaît : été, à, ç"
+    assert message["html_body"] == '<p>Bonjour <b>gras <i>cassé</p>été<img src="cid:absent">'
+
+
+def test_reply_uses_the_selected_message_reference(mail_app):
+    """Répondre au premier message d'un fil en utilise les destinataires et la référence."""
+    store = {
+        CONTACT: [
+            detail_row("first", "th-3", "f-inbox", "2026-12-07T09:00:00Z",
+                       message_id_header=["<first@ex.fr>"], references=[]),
+            detail_row("second", "th-3", "f-inbox", "2026-12-07T11:00:00Z",
+                       message_id_header=["<second@ex.fr>"], references=["<first@ex.fr>"]),
+        ],
+    }
+    records: list = []
+    client = mail_app.install(mail_transport(store, records=records))
+
+    def created_for(message_id):
+        response = client.post("/api/mail/drafts", json={
+            "mailbox_id": 1,
+            "to": ["alice@example.com"],
+            "subject": "Re: Réservation",
+            "html_body": "<p>merci</p>",
+            "in_reply_to": message_id,
+        })
+        assert response.status_code == 200
+        for request in reversed(records):
+            method, arguments, _ = json.loads(request.content)["methodCalls"][0]
+            if method == "Email/set" and "create" in arguments:
+                return arguments["create"]["draft"]
+        raise AssertionError("aucun brouillon créé")
+
+    first = created_for("first")
+    assert first["inReplyTo"] == ["<first@ex.fr>"]
+    assert first["references"] == ["<first@ex.fr>"]
+
+    second = created_for("second")
+    assert second["inReplyTo"] == ["<second@ex.fr>"]
+    assert second["references"] == ["<first@ex.fr>", "<second@ex.fr>"]
+
+
+def test_same_subject_without_thread_link_stays_separate(mail_app):
+    store = {
+        CONTACT: [
+            detail_row("a", "thread-a", "f-inbox", "2026-12-07T10:00:00Z", subject="Facture"),
+            detail_row("b", "thread-b", "f-inbox", "2026-12-07T09:00:00Z", subject="Facture"),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert body["total"] == 2
+    assert [item["thread_id"] for item in body["items"]] == ["thread-a", "thread-b"]

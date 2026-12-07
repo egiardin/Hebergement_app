@@ -354,6 +354,39 @@ Vérification : `services/api/tests/test_mail.py` — transport JMAP simulé ét
 pagination unifiée 3 comptes, compteur après action, `unavailable`, mono-boîte en échec).
 `python3 -m pytest services/api/tests/test_mail.py` : 25 passés.
 
+### 5.6 Lecture d'un fil et action sur le bon message (T07 — livré)
+
+Backend (`app/routers/mail.py`) :
+
+- `GET /mail/threads/{id}` renvoie les messages **du plus ancien au plus récent**
+  (ordre `Thread/get.emailIds`), avec en-têtes détaillés (`from`/`to`/`cc`/`date`),
+  corps `html_body`/`text_body` et pièces jointes. Le backend **ne réécrit pas** le
+  corps : accents et HTML mal formé traversent tels quels, l'assainissement est côté lecture.
+- **Répondre au bon message** : `POST /mail/drafts|send` avec `in_reply_to = <id JMAP du
+  message visé>` résout, côté serveur, le `Message-ID` et les `references` **de ce
+  message** (`inReplyTo = [messageId]`, `references = références + messageId`, dédupliqué).
+  Le frontend transmet l'identifiant du message cliqué : répondre au **premier** message
+  d'un fil long utilise donc ses propres destinataires et sa référence.
+- **Fils vs objet** : deux messages au même objet **sans** lien de référence restent
+  deux fils distincts (`threadId` fourni par Stalwart, pas de regroupement par objet).
+
+Frontend (`lib/sanitize.js`, `mail/ThreadReader.jsx`) — politique de contenu :
+
+- **Images distantes bloquées par défaut** (pas de fuite de lecture vers l'expéditeur) :
+  le `src` distant est retiré et l'image marquée `data-blocked-remote` jusqu'à action
+  explicite « Afficher les images » du bandeau de message.
+- **Images incorporées** `cid:` non résolues supprimées (pas d'icône brisée) ;
+- **Liens** ouverts dans un nouvel onglet avec `rel="noopener noreferrer"` ;
+- **Contenu intégré** (`iframe`, `object`, `embed`, formulaires, `script`) retiré ;
+  HTML mal formé toléré par le parseur DOM.
+- Affichage **message par message** déjà assuré par le volet de lecture (cartes
+  dépliables) ; le mode conversation activable/désactivable relève des préférences (T16).
+
+Vérification : 4 tests T07 dans `test_mail.py` (ordre ancien→récent, accents + HTML mal
+formé conservés, réponse au 1ᵉʳ/2ᵈ message utilisant sa référence, même objet sans lien =
+2 fils). `python3 -m pytest services/api/tests/test_mail.py` : 29 passés ; `npm run build`
+vert (51 modules).
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -367,7 +400,8 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Fils vs messages | contrat §5 | `total` = fils ; `message_count` = messages du fil | `GET /mail/threads` | T06 | livré | distinction exposée au contrat §5 |
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
 | Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
-| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | dernier message ouvert, citations repliées, texte brut, impression (6b) |
+| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | image distante bloquée par défaut, `cid:` absent supprimé, liens `noopener`, contenu intégré retiré, accents/HTML mal formé lisibles ; répondre au bon message (référence résolue serveur) |
+| Répondre au bon message | [1] | La réponse au 1ᵉʳ message d'un fil utilise ses destinataires et sa référence | `in_reply_to` → `Email/get`(messageId/references) | T07 | livré | `Reply-To` (en-tête) sera pris en compte en T10 |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | partiel | vue « Tous les messages » livrée (T06) ; action Archiver (déplacement) en T08 |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
 | Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `move_to_folder_id` | T08 | à faire | rétention réelle Stalwart à vérifier (T15) |

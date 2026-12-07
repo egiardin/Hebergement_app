@@ -1,8 +1,17 @@
 /**
- * Assainissement minimal du HTML entrant (corps de message fourni par le serveur).
+ * Assainissement du HTML entrant (corps de message fourni par le serveur).
  *
- * On retire les nœuds exécutables et les attributs d'événement ainsi que les URL
- * `javascript:`. Le contenu est ensuite rendu dans le flux normal de l'application.
+ * Politique de sécurité :
+ * - on retire les nœuds exécutables (script, iframe, object, embed…) et les
+ *   attributs d'événement, ainsi que les URL `javascript:` / `data:text/html` ;
+ * - les liens s'ouvrent dans un nouvel onglet sans fuite de référent ;
+ * - **images distantes** bloquées par défaut (pas de fuite de lecture vers
+ *   l'expéditeur) : leur `src` est retiré et elles sont marquées
+ *   `data-blocked-remote` jusqu'à accord explicite (`allowRemoteImages`) ;
+ * - **images incorporées** (`cid:`) non résolues supprimées : sans pièce jointe
+ *   correspondante elles n'afficheraient qu'une icône brisée.
+ *
+ * Le contenu est ensuite rendu dans le flux normal de l'application.
  */
 const BLOCKED_TAGS = new Set([
   "script",
@@ -20,6 +29,8 @@ const BLOCKED_TAGS = new Set([
 ]);
 
 const URL_ATTRIBUTES = ["href", "src", "xlink:href", "action", "formaction"];
+const REMOTE_IMAGE = /^\s*https?:\/\//i;
+const CID_IMAGE = /^\s*cid:/i;
 
 function isUnsafeUrl(value) {
   const normalized = value.replace(/\s+/g, "").toLowerCase();
@@ -49,18 +60,43 @@ function clean(node) {
   }
 }
 
-export function sanitizeHtml(html) {
+function applyImagePolicy(doc, allowRemoteImages) {
+  doc.querySelectorAll("img").forEach((image) => {
+    const src = image.getAttribute("src") || "";
+    if (CID_IMAGE.test(src)) {
+      image.remove();
+      return;
+    }
+    if (REMOTE_IMAGE.test(src) && !allowRemoteImages) {
+      image.removeAttribute("src");
+      image.setAttribute("data-blocked-remote", "true");
+      if (!image.getAttribute("alt")) image.setAttribute("alt", "Image distante bloquée");
+    }
+  });
+}
+
+export function sanitizeHtml(html, { allowRemoteImages = false } = {}) {
   if (!html) return "";
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, "text/html");
   clean(doc.body);
-  // Les liens de messages s'ouvrent dans un nouvel onglet sans fuite de référent.
+  applyImagePolicy(doc, allowRemoteImages);
   doc.querySelectorAll("a[href]").forEach((link) => {
     link.setAttribute("target", "_blank");
     link.setAttribute("rel", "noopener noreferrer");
   });
   return doc.body.innerHTML;
 }
+
+/** Compte les images distantes d'un HTML brut (pour proposer « Afficher les images »). */
+export function countRemoteImages(html) {
+  if (!html) return 0;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  return Array.from(doc.querySelectorAll("img[src]")).filter((image) =>
+    REMOTE_IMAGE.test(image.getAttribute("src") || "")
+  ).length;
+}
+
 
 /** Convertit un HTML assaini en texte brut lisible (aperçu, repli). */
 export function htmlToText(html) {
