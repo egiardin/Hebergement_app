@@ -1,0 +1,222 @@
+# Messagerie Pierre Workspace — référence, contrat et suivi
+
+Document de travail du chantier webmail (ordre de mission TRAE). Il porte la matrice de
+suivi demandée, la référence fonctionnelle Gmail, l'état du contrat API v1 et les écarts
+constatés. Les détails de mise en œuvre restent dans le code et les tests.
+
+- Branche : `feat/lots-3-4-jmap-pdf`
+- Dernière mise à jour : 2026-12-08
+
+## 0. Rattachement aux lots
+
+| Lot | Contenu | État |
+|---|---|---|
+| Lot 2 | Backend core FastAPI (auth, analytics, documents, admin) | livré |
+| Lot 3 | Frontière backend JMAP (`jmap_client.py`, `routers/mail.py`) | livré |
+| Lot 5 | Coquille front Workspace | source perdue, à reconstruire |
+| Lot 6a–6d | Webmail Pierre | à livrer (T05–T20) |
+
+Le lot 3 fournit la frontière backend JMAP ; le lot 6 la consomme. Les travaux Reporter,
+PDF et GEO restent hors du chantier messagerie.
+
+## 1. Versions verrouillées (vérifiées le 2026-12-08)
+
+| Composant | Version | Source de vérité |
+|---|---|---|
+| PostgreSQL | 16-alpine | `docker-compose.yml` |
+| Caddy | 2-alpine | `docker-compose.yml` |
+| Stalwart | **1.2.4** (image `stalwartlabs/stalwart:latest`) | `docker exec hebergeur_stalwart stalwart --version` |
+| FastAPI / uvicorn | non épinglées | `services/api/requirements.txt` |
+| httpx, cryptography, PyJWT, passlib[bcrypt], psycopg2-binary, pytest | non épinglées | `services/api/requirements.txt` |
+| Python (hôte) | 3.15.2 | `python3 --version` |
+| Node / npm (hôte) | v26.10.0 / 11.19.1 | `node --version` |
+| React | 18.3.1 | `services/web/package-lock.json` |
+| react-router-dom | 6.26.2 | `services/web/package-lock.json` |
+| Vite | 5.4.8 | `services/web/package-lock.json` |
+| Tailwind CSS | 3.4.13 | `services/web/package-lock.json` |
+
+JavaScript (pas de TypeScript) : la vérification stricte TS ne s'applique donc pas.
+
+## 2. Capacités réelles de Stalwart 1.2.4
+
+Session lue sur `GET http://stalwart:8080/jmap/session` (et via Caddy `https://localhost:8443/jmap/session`, HTTP 200).
+
+| Capacité annoncée | Usage prévu | Tâche |
+|---|---|---|
+| `urn:ietf:params:jmap:core` | requêtes, upload, limites | socle |
+| `urn:ietf:params:jmap:mail` | Email, Mailbox, Thread | T05–T09 |
+| `urn:ietf:params:jmap:submission` | `Identity/get`, `EmailSubmission/set` | T13 |
+| `urn:ietf:params:jmap:sieve` (impl. Stalwart v1.0.0) | règles serveur | T17 |
+| `urn:ietf:params:jmap:vacationresponse` | répondeur d'absence | T17 |
+| `urn:ietf:params:jmap:mdn` | accusés de lecture | T20 |
+| `urn:ietf:params:jmap:websocket` (`supportsPush: true`) | push temps réel | T18 |
+| `urn:ietf:params:jmap:emailpush`, `webpush-vapid` | notifications | T20 |
+| `urn:ietf:params:jmap:mail:share` | boîtes partagées / délégation | T20 |
+| `urn:ietf:params:jmap:builtin:quota`, `blob`, `principals`, `calendars`, `contacts`, `filenode`, `metadata` | quota, blobs, annuaire | T12, T20 |
+
+Limites `core` réellement annoncées :
+
+- `maxSizeUpload` = 50 000 000 octets (50 Mo) → borne des pièces jointes (T12).
+- `maxObjectsInGet` = 500, `maxObjectsInSet` = 500 → pagination interne déjà gérée par `JMAPClient._get`.
+- `maxCallsInRequest` = 16, `maxConcurrentRequests` = 4, `maxConcurrentUpload` = 4.
+- Collations : `i;ascii-numeric`, `i;ascii-casemap`, `i;unicode-casemap`.
+
+**Écart à noter.** Aucune capacité « envoi programmé » n'apparaît séparément dans la session :
+la mise en attente native devra être recherchée dans `EmailSubmission` (propriété de type
+`holdUntil`) et vérifiée sur l'instance avant toute activation d'interface (T14).
+
+## 3. T01 — Référence fonctionnelle Gmail
+
+### 3.1 Conditions de recensement
+
+- Aide officielle Gmail, **langue `hl=fr`**, **interface ordinateur** (plateforme Desktop).
+- Type de compte : Gmail standard ; les fonctions propres à Google Workspace sont signalées.
+- Date de consultation : **2026-12-08**.
+- Les comportements dépendants d'une édition ou d'un service Google restent marqués « dépendance ouverte » (§6).
+
+### 3.2 Parcours de référence
+
+| # | Parcours | Geste initial | État visible | Effet persistant | Annulation | Cas d'erreur | Source |
+|---|---|---|---|---|---|---|---|
+| 1 | Lire une conversation | Ouvrir une ligne de la liste | Réponses groupées, **le plus récent en bas** | Fil conservé ; un nouvel objet crée une nouvelle conversation ; regroupement stoppé au-delà de 100 messages | Retour à la liste | Deux messages d'objet identique mais sans en-tête de référence lié **restent séparés** | [1] |
+| 2 | Densité de la liste | Paramètres → Configuration rapide → Densité | Lignes plus ou moins hautes | Préférence persistante par utilisateur | Rechoisir une densité | — | [1] |
+| 3 | Mode Conversation | Paramètres → Général | Messages séparés ou groupés | Change la lecture et la portée des libellés | Réactivation | Libellé appliqué seulement aux messages existants en mode conversation | [1][2] |
+| 4 | Créer un libellé | Libellés → Nouveau libellé | Libellé dans la colonne gauche | Persistant, **imbrication possible**, jusqu'à 5 000 libellés | Renommer / supprimer | Supprimer un message le retire **de tous les libellés** | [2] |
+| 5 | Archiver | Cocher puis **Archiver** (raccourci `E`) | Disparaît de la réception | Retrouvable dans **Tous les messages** ; **réapparaît en réception si on y répond** | « Placer dans la boîte de réception » | Recherche `in:archive` | [2] |
+| 6 | Supprimer / restaurer | Cocher puis **Supprimer** | Déplacé vers **Corbeille** | Restaurable **jusqu'à 30 jours**, puis suppression définitive | Restaurer depuis la corbeille | **Un brouillon supprimé n'est pas récupérable depuis la corbeille** ; « Vider la corbeille » | [3] |
+| 7 | Rechercher | Barre de recherche | Liste filtrée | Aucun (requête) | Effacer la requête | Opérateur inconnu → traité comme texte libre ou sans résultat selon le cas | [4] |
+| 8 | Envoyer | Nouveau message → **Envoyer** | Bandeau « Message envoyé » + **Annuler** | Message dans Envoyés | **Annuler** pendant le délai configurable | Destinataire invalide refusé | [5] |
+| 9 | Programmer un envoi | Flèche à côté d'Envoyer → **Programmer l'envoi** | Message dans **Envois programmés** | Remise à l'échéance, fuseau explicite, **100 envois programmés max** | Annuler l'envoi → **redevient un brouillon** | Envoi possible quelques minutes après l'heure prévue | [6] |
+| 10 | Mettre en attente | Action de mise en attente sur un fil | Disparaît jusqu'à l'échéance | Retour en réception à l'échéance ; répondre avant échéance peut le réactiver | Annuler la mise en attente | Recherche `in:snoozed` | [7] |
+| 11 | Types de boîte de réception | Paramètres → Boîte de réception | Sections par défaut, non lus d'abord, suivis d'abord, importants d'abord, priorité | Préférence persistante | Revenir à « Par défaut » | Critères de classement propres à Gmail | [8] |
+| 12 | Paramètres personnels | Paramètres | Densité, panneau de lecture, signature, raccourcis, délai d'annulation | Persistant par utilisateur | — | — | [8] |
+| 13 | Règles et filtres | Paramètres → Filtres | Critères + actions | Classement à l'arrivée, y compris navigateur fermé | Désactiver la règle | Conflit entre règles | [11] |
+| 14 | Raccourcis clavier | Paramètres → Raccourcis → Activer | `?` ouvre la boîte des raccourcis | Préférence persistante ; **désactivés par défaut** ; personnalisables | Désactiver | Non compatibles avec tous les claviers/langues ; une touche = une action | [12] |
+
+Opérateurs de recherche relevés pour T09 (source [4]) : `from:`, `to:`, `cc:`, `bcc:`,
+`subject:`, `after:`, `before:`, `older:`, `newer:`, `older_than:`, `newer_than:`, `OR`,
+`{ }`, `AND`/`ET`, `-`, `AROUND`, `label:`, `category:`, `has:attachment`, `has:youtube`,
+`has:drive`, `has:document`, `has:spreadsheet`, `has:presentation`, `list:`, `filename:`,
+`"expression exacte"`, `( )`, `in:anywhere`, `in:archive`, `in:snoozed`, `is:muted`,
+`is:important`, `is:starred`, `is:unread`, `is:read`, `has:*-star`, `has:*-bang`,
+`deliveredto:`, `size:`, `larger:`, `smaller:`, `+mot`, `rfc822msgid`, `has:userlabels`,
+`has:nouserlabels`, `header:`.
+
+### 3.3 Sources
+
+Consultées le 2026-12-08 (aide Google, `hl=fr`) :
+
+1. Conversations et ordre des réponses — https://support.google.com/mail/answer/5900?hl=fr
+2. Libellés — https://support.google.com/mail/answer/118708?hl=fr · Archiver — https://support.google.com/mail/answer/6576?hl=fr
+3. Suppression et restauration — https://support.google.com/mail/answer/7401?hl=fr
+4. Opérateurs de recherche — https://support.google.com/mail/answer/7190?hl=fr
+5. Destinataires, envoi et délai d'annulation — https://support.google.com/mail/answer/2819488?hl=fr
+6. Programmation d'un envoi (Desktop) — https://support.google.com/mail/answer/9214606?hl=fr&co=GENIE.Platform%3DDesktop
+12. Raccourcis clavier (Desktop) — https://support.google.com/mail/answer/6594?hl=fr&co=GENIE.Platform%3DDesktop
+
+Reste à consulter pour compléter la matrice : [7] mise en attente
+(https://support.google.com/a/users/answer/9259770), [8] types de boîte et paramètres
+(https://support.google.com/mail/answer/18522, `/6562`), [11] règles et filtres
+(https://support.google.com/mail/answer/6579), [13] WCAG 2.2, [15] assertions Playwright.
+
+## 4. T02 — Jeu de données et circuit de test (plan)
+
+À livrer : une commande reproductible de préparation et une commande de scénario.
+
+Cible du cahier :
+
+- **Deux organisations** : Hôtel A (domaine `hotel-a.localhost`) et Hôtel B.
+- **Trois adresses dans l'hôtel A**, **une adresse dans l'hôtel B**.
+- Corpus : boîte vide, sujets identiques sans lien, fil à plusieurs réponses, mail texte,
+  HTML avec accents et citation, deux libellés, un brouillon, une image intégrée, un PDF.
+- Un **destinataire local de capture** et un lot volumineux généré à la demande.
+- Réexécutions isolées (données synthétiques, pas de doublon).
+
+État actuel :
+
+- `services/api/seed.py` crée **1 admin** + **Hôtel A** avec **3 boîtes**
+  (`contact@`, `reservations@`, `direction@`). Idempotent.
+- **Écart** : aucune adresse sur la seconde organisation ; le destinataire de capture et le
+  corpus de messages n'existent pas encore.
+
+## 5. T03 — Comparaison du contrat v1
+
+Comparaison `docs/API_CONTRACT.md` §5 ↔ `services/api/app/routers/mail.py` ↔ attendu du cahier.
+
+| Route | Contrat | Routeur | Verdict |
+|---|---|---|---|
+| `GET /mail/accounts` | `id, address, display_name, color_tag, unread_count, signature_html, is_default` | conforme | ✅ |
+| `GET /mail/folders?mailbox_id=` | `id, name, role, unread_count, total_count` | conforme | ✅ |
+| `GET /mail/threads` | `{total, items}` + champs ligne | `{total, items}` conforme | ✅ |
+| `GET /mail/threads/{id}` | `thread_id, subject, messages[]` | conforme | ✅ |
+| `POST /mail/send` | 201 `{message_id, status:"sent"}` | `status_code=201`, `{"message_id":…,"status":"sent"}` | ✅ |
+| `POST /mail/drafts` | autosauvegarde 10 s | renvoie `{"draft_id":…,"status":"saved"}` ; le client réutilise `draft_id` | ✅ (à documenter côté client) |
+| `PATCH /mail/messages/{id}` | 204, préserve les autres propriétés | `status_code=204` | ✅ |
+| `POST /mail/attachments` | multipart → `{blob_id,name,size}` | conforme, refuse un content-type non multipart (415) | ✅ |
+| `GET /mail/attachments/{blob_id}` | flux pour la boîte autorisée | conforme | ✅ |
+| `PATCH /mail/accounts/{id}/settings` | 204 | `status_code=204` | ✅ |
+| Portée | `?mailbox_id=` ou `all`, ou header | lit **query et header** `mailbox_id`, refuse une contradiction (422) | ✅ |
+| Vue unifiée | paire `(mailbox_id, thread_id)` | `thread_id` préfixé `mailbox_id:thread_id` en mode unifié | ✅ |
+
+Écarts et points à figer :
+
+- `labels` proviennent des mots-clés JMAP et sont triés par `casefold` : à confirmer contre
+  la sémantique Gmail des libellés (T09).
+- Aucune route de libellés (créer/renommer/couleur/imbriquer) n'existe : **extension à
+  spécifier** avant T09 (droits, états, tests de compatibilité).
+- Aucune route pour les opérations groupées, la mise en attente ou l'envoi programmé :
+  extensions à spécifier en T08/T14/T15.
+
+## 6. Matrice de suivi
+
+Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
+
+| Fonction | Source | Comportement observable attendu | Action serveur | Test | Statut | Écart |
+|---|---|---|---|---|---|---|
+| Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | à faire | — |
+| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | partiel | backend prêt, UI absente |
+| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | à faire | UI absente |
+| Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | à faire | route de vue « Tous » à définir |
+| Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
+| Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `move_to_folder_id` | T08 | à faire | rétention réelle Stalwart à vérifier (T15) |
+| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | seul `text` est branché |
+| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | à faire | UI absente |
+| Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | backend prêt, UI absente |
+| Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | backend prêt, UI absente |
+| Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
+| Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
+| Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
+| Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | — |
+| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` | T17 | dépendance ouverte | capacité disponible, UI à concevoir |
+| Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
+| Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
+
+## 7. Commandes
+
+```bash
+# Lancer la pile
+docker compose up -d
+
+# État des services
+docker compose ps
+
+# Seed de développement (1 admin + Hôtel A, 3 boîtes) — idempotent
+cd services/api && DATABASE_URL=postgresql://admin:supersecret_local@localhost:5432/hebergeur_ia python seed.py
+
+# Tests API (hors réseau, JMAP simulé)
+pytest services/api/tests
+
+# Vérification projet complète
+./scripts/verify.sh
+```
+
+Comptes de test du seed : `admin@pierre-ai.fr` / `admin1234` (admin),
+`direction@hotel-a.localhost` / `hotel1234` (client).
+
+## 8. Journal
+
+- **2026-12-08** : référence T01 établie (versions, capacités Stalwart 1.2.4, parcours Gmail) ;
+  contrat v1 §5 comparé au routeur et validé ; point de départ des tests relevé (35 verts) ;
+  documentation créée dans `docs/MAIL.md`. Écarts consignés : adresse manquante sur la
+  seconde organisation, corpus et destinataire de capture absents, extensions API libellés /
+  opérations groupées / envoi différé à spécifier, `holdUntil` à vérifier.

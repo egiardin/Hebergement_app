@@ -12,4 +12,6 @@
 - [ ] Lot 7 : Automatisation MCP `onboard_client` + Packaging Prod VPS [Gemini]
 
 ## Journal des passages de relais (du plus récent au plus ancien)
+- **2026-12-08 [TRAE]** : Chantier webmail ouvert (T01–T03). Référence Gmail recensée (aide fr, desktop, 2026-12-08), capacités Stalwart 1.2.4 relevées (upload 50 Mo, `submission`, `sieve`, `vacationresponse`, `mdn`, websocket push), contrat v1 §5 comparé au routeur (conforme). Nouveau `docs/MAIL.md` : matrice de suivi et écarts. Point de départ : 35 tests verts, `./scripts/verify.sh` OK.
+- **2026-12-08 [TRAE]** : Incident à connaître : les sources non commitées du lot 5 (`services/web/src`, configs Vite/Tailwind) ont été perdues ; seuls `dist/`, `node_modules/` et `package-lock.json` subsistent. Backend, routeur mail, tests et migration récupérés depuis git et l'image api puis commités (`8399a83`) ; le frontend sera reconstruit en lot 6a–6d.
 - **2026-12-07 [Gemini]** : Mise en place du Mini-Harness Git (`AGENTS.md`, `docs/PROGRESS.md`, `scripts/verify.sh`, `scripts/brief.sh`). Prochaine étape : figer le Lot 0 (`db/init.sql`, `API_CONTRACT.md`, `DESIGN_TOKENS.css`).
