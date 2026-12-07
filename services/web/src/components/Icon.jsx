@@ -1,0 +1,134 @@
+/** Jeu d'icônes SVG en ligne, sans dépendance externe. */
+
+const base = {
+  width: 20,
+  height: 20,
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.7,
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+};
+
+function Svg({ children, size = 20, ...rest }) {
+  return (
+    <svg {...base} width={size} height={size} aria-hidden="true" {...rest}>
+      {children}
+    </svg>
+  );
+}
+
+export const Icon = {
+  Inbox: (props) => (
+    <Svg {...props}>
+      <path d="M3 12h4l2 3h6l2-3h4" />
+      <path d="M5 5h14l2 7v7H3v-7z" />
+    </Svg>
+  ),
+  Send: (props) => (
+    <Svg {...props}>
+      <path d="M22 2 11 13" />
+      <path d="M22 2 15 22l-4-9-9-4z" />
+    </Svg>
+  ),
+  Draft: (props) => (
+    <Svg {...props}>
+      <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+      <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z" />
+    </Svg>
+  ),
+  Star: ({ filled, ...props }) => (
+    <Svg {...props} fill={filled ? "#f2b705" : "none"} stroke={filled ? "#f2b705" : "currentColor"}>
+      <path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z" />
+    </Svg>
+  ),
+  Archive: (props) => (
+    <Svg {...props}>
+      <rect x="3" y="4" width="18" height="4" rx="1" />
+      <path d="M5 8v12h14V8" />
+      <path d="M10 12h4" />
+    </Svg>
+  ),
+  Trash: (props) => (
+    <Svg {...props}>
+      <path d="M3 6h18" />
+      <path d="M8 6V4h8v2" />
+      <path d="M6 6l1 14h10l1-14" />
+    </Svg>
+  ),
+  Search: (props) => (
+    <Svg {...props}>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m21 21-4.3-4.3" />
+    </Svg>
+  ),
+  Compose: (props) => (
+    <Svg {...props}>
+      <path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6" />
+      <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z" />
+    </Svg>
+  ),
+  Reply: (props) => (
+    <Svg {...props}>
+      <path d="M9 17H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-4" />
+      <path d="m9 13-4 4 4 4" />
+    </Svg>
+  ),
+  Chevron: (props) => (
+    <Svg {...props}>
+      <path d="m6 9 6 6 6-6" />
+    </Svg>
+  ),
+  Back: (props) => (
+    <Svg {...props}>
+      <path d="M19 12H5" />
+      <path d="m12 19-7-7 7-7" />
+    </Svg>
+  ),
+  Attach: (props) => (
+    <Svg {...props}>
+      <path d="M21.4 11.05 12.25 20.2a5 5 0 0 1-7.07-7.07l9.2-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a2 2 0 0 1-2.82-2.82l8.48-8.49" />
+    </Svg>
+  ),
+  Close: (props) => (
+    <Svg {...props}>
+      <path d="M18 6 6 18" />
+      <path d="m6 6 12 12" />
+    </Svg>
+  ),
+  Minimize: (props) => (
+    <Svg {...props}>
+      <path d="M5 12h14" />
+    </Svg>
+  ),
+  Maximize: (props) => (
+    <Svg {...props}>
+      <path d="M15 3h6v6" />
+      <path d="M9 21H3v-6" />
+      <path d="M21 3l-7 7" />
+      <path d="M3 21l7-7" />
+    </Svg>
+  ),
+  User: (props) => (
+    <Svg {...props}>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21c0-4 3.6-6 8-6s8 2 8 6" />
+    </Svg>
+  ),
+  Refresh: (props) => (
+    <Svg {...props}>
+      <path d="M21 12a9 9 0 1 1-2.6-6.4" />
+      <path d="M21 3v6h-6" />
+    </Svg>
+  ),
+  Alert: (props) => (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 8v4" />
+      <path d="M12 16h.01" />
+    </Svg>
+  ),
+};
+
+export default Icon;

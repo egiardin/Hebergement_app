@@ -1,0 +1,115 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Jetons de design Pierre (sync avec docs/DESIGN_TOKENS.css). */
+:root {
+  --forest: #568b47;
+  --forest-dark: #103d2c;
+  --ink: #252722;
+  --muted: #656e65;
+  --cream: #f6faf7;
+  --soft: #eaf3ed;
+  --line: #eaeae5;
+  --font: "DM Sans", Arial, sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  color: var(--ink);
+  background: #ffffff;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: #d5e7dd;
+  color: #1e4831;
+}
+
+/* Wordmark et mascotte Pierre (repris de docs/DESIGN_TOKENS.css). */
+.pierre-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 850;
+  font-size: 24px;
+  letter-spacing: -1.6px;
+  color: var(--ink);
+}
+.pierre-logo-dot {
+  color: var(--forest);
+  margin-left: -6px;
+}
+.pierre-mascot {
+  --size: 30px;
+  width: var(--size);
+  height: calc(var(--size) * 0.84);
+  background: var(--forest);
+  border-radius: 43% 43% 43% 13%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--size) * 0.12);
+  position: relative;
+  flex-shrink: 0;
+  transform: rotate(-5deg);
+}
+.pierre-mascot::after {
+  content: "";
+  position: absolute;
+  width: calc(var(--size) * 0.21);
+  height: calc(var(--size) * 0.2);
+  background: inherit;
+  left: calc(var(--size) * 0.03);
+  bottom: calc(var(--size) * -0.08);
+  border-radius: 0 0 80% 10%;
+  transform: skewY(-22deg);
+}
+.pierre-mascot i {
+  width: calc(var(--size) * 0.105);
+  height: calc(var(--size) * 0.25);
+  background: #fff;
+  border-radius: 99px;
+  transform: rotate(5deg);
+  animation: pierre-blink 6s infinite;
+}
+@keyframes pierre-blink {
+  0%,
+  42%,
+  46%,
+  100% {
+    transform: rotate(5deg) scaleY(1);
+  }
+  44% {
+    transform: rotate(5deg) scaleY(0.08);
+  }
+}
+
+.pierre-eyebrow {
+  font-size: 10px;
+  letter-spacing: 1.8px;
+  font-weight: 750;
+  text-transform: uppercase;
+  color: var(--forest-dark);
+}
+
+/* Défilement discret des listes. */
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #d7ddd8 transparent;
+}
+.scroll-thin::-webkit-scrollbar {
+  width: 9px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: #d7ddd8;
+  border-radius: 99px;
+  border: 2px solid #fff;
+}

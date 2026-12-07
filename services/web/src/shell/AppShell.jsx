@@ -1,0 +1,79 @@
+import { NavLink, Outlet, useNavigate } from "react-router-dom";
+
+import { useAuth } from "../auth/AuthProvider.jsx";
+import Icon from "../components/Icon.jsx";
+import Logo from "../components/Logo.jsx";
+import Avatar from "../components/Avatar.jsx";
+
+const NAV = [{ to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox }];
+
+function SidebarLink({ to, label, Icon: Component }) {
+  return (
+    <NavLink
+      to={to}
+      className={({ isActive }) =>
+        `flex items-center gap-3 rounded-input px-3 py-2.5 text-sm font-bold transition ${
+          isActive
+            ? "bg-soft text-forest-dark"
+            : "text-muted hover:bg-cream hover:text-ink"
+        }`
+      }
+    >
+      <Component />
+      {label}
+    </NavLink>
+  );
+}
+
+/** Cadre applicatif : navigation Workspace à gauche, contenu à droite. */
+export default function AppShell() {
+  const { user, logout, isAdmin } = useAuth();
+  const navigate = useNavigate();
+
+  const onLogout = () => {
+    logout();
+    navigate("/connexion", { replace: true });
+  };
+
+  return (
+    <div className="flex h-full bg-white">
+      <aside className="flex w-[248px] flex-none flex-col border-r border-line bg-cream">
+        <div className="px-5 py-6">
+          <Logo size={26} tagline={user?.org_name || "Workspace"} />
+        </div>
+
+        <nav className="flex flex-col gap-1 px-3">
+          {NAV.map((item) => (
+            <SidebarLink key={item.to} {...item} />
+          ))}
+          {isAdmin ? (
+            <div className="mt-2 px-3 py-2 text-[11px] font-bold uppercase tracking-[1.8px] text-muted">
+              Administration
+            </div>
+          ) : null}
+        </nav>
+
+        <div className="mt-auto border-t border-line p-4">
+          <div className="flex items-center gap-3">
+            <Avatar person={{ name: user?.full_name, email: user?.email }} color="#252722" size="md" />
+            <div className="min-w-0">
+              <p className="truncate text-sm font-bold text-ink">{user?.full_name}</p>
+              <p className="truncate text-xs text-muted">{user?.email}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="mt-3 w-full rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark"
+          >
+            Se déconnecter
+          </button>
+        </div>
+      </aside>
+
+      <main className="flex min-w-0 flex-1 flex-col">
+        <Outlet />
+      </main>
+    </div>
+  );
+}

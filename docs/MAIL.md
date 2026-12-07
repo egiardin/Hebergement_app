@@ -13,8 +13,8 @@ constatés. Les détails de mise en œuvre restent dans le code et les tests.
 |---|---|---|
 | Lot 2 | Backend core FastAPI (auth, analytics, documents, admin) | livré |
 | Lot 3 | Frontière backend JMAP (`jmap_client.py`, `routers/mail.py`) | livré |
-| Lot 5 | Coquille front Workspace | source perdue, à reconstruire |
-| Lot 6a–6d | Webmail Pierre | à livrer (T05–T20) |
+| Lot 5 | Coquille front Workspace | coquille reconstruite (T05) |
+| Lot 6a–6d | Webmail Pierre | 6a livré (T05) ; 6b–6d à venir |
 
 Le lot 3 fournit la frontière backend JMAP ; le lot 6 la consomme. Les travaux Reporter,
 PDF et GEO restent hors du chantier messagerie.
@@ -236,24 +236,57 @@ donc placé **dans le corps** pour que l'objet demeure une vraie réponse `Re: �
 remise rejoigne le fil d'origine. Le test navigateur React sera branché en T05, lorsque le
 frontend aura été reconstruit.
 
+### 5.3 Frontend webmail — lot 6a (T05 — livré)
+
+Le frontend `services/web/` (source perdue) est reconstruit en React + Vite + Tailwind,
+**prêt par module**. Aucune copie du design Gmail : identité visuelle Pierre
+(`docs/DESIGN_TOKENS.css` — DM Sans, vert `#568B47`), comportement inspiré de Gmail Web.
+
+Structure modulaire :
+
+| Module | Rôle |
+|---|---|
+| `src/lib/api.js` | client HTTP unique (`/api`), jeton JWT, normalisation `{detail}` |
+| `src/lib/format.js` | dates, initiales, tailles, destinataires |
+| `src/lib/sanitize.js` | assainissement du HTML de message (retrait scripts/`on*`/`javascript:`) |
+| `src/auth/AuthProvider.jsx` | session : jeton + `/auth/me`, connexion/déconnexion |
+| `src/shell/AppShell.jsx` | cadre Workspace (navigation, bloc utilisateur) |
+| `src/pages/LoginPage.jsx` | connexion (identité Pierre) |
+| `src/mail/MailProvider.jsx` | état du webmail : comptes, dossiers, conversations, rédaction |
+| `src/mail/AccountSwitcher.jsx` | sélection de boîte + vue unifiée « Toutes les boîtes » |
+| `src/mail/FolderList.jsx` | dossiers par rôle (Réception, Envoyés, Brouillons, Corbeille…) |
+| `src/mail/ThreadList.jsx` | liste pleine largeur (non-lu, étoile, pièces jointes, libellés, pagination, recherche) |
+| `src/mail/ThreadReader.jsx` | lecture du fil, citations, pièces jointes, répondre, marquer non lu |
+| `src/mail/ComposeWindow.jsx` | rédaction **flottante** bas-droite, autosauvegarde 10 s, pièces jointes |
+
+Périmètre 6a livré : coquille + navigation, liste pleine largeur, lecture, rédaction
+flottante (nouvelle réponse et brouillon). Écarts conscients : étoile de la liste en
+**indicateur** (le contrat n'expose pas de mutation au niveau du fil) ; mise en attente,
+archives, libellés éditables, envoi programmé et raccourcis restent en 6b–6d.
+
+Vérification : `npm run build` (Vite) vert ; parcours réel via le proxy de développement
+(`vite` → API 8001) — connexion `200`, `/auth/me`, `/mail/accounts` (3 adresses de l'Hôtel A),
+`/mail/accounts` sans jeton → `401`. `./scripts/verify.sh` inclut désormais la construction
+du web.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 
 | Fonction | Source | Comportement observable attendu | Action serveur | Test | Statut | Écart |
 |---|---|---|---|---|---|---|
-| Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | à faire | — |
-| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | partiel | backend prêt, UI absente |
+| Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | partiel | liste livrée (T05) ; tri/indicateurs complets en 6b |
+| Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | partiel | UI livrée (T05) ; tri global à affiner en 6b |
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
-| Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test live opt-in ; test navigateur en T05 |
-| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | à faire | UI absente |
+| Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
+| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | partiel | lecture livrée (T05, HTML assaini) ; repli des citations en 6b |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | à faire | route de vue « Tous » à définir |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
 | Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `move_to_folder_id` | T08 | à faire | rétention réelle Stalwart à vérifier (T15) |
-| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | seul `text` est branché |
-| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | à faire | UI absente |
-| Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | backend prêt, UI absente |
-| Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | backend prêt, UI absente |
+| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | champ `q` branché (T05) ; opérateurs en 6b |
+| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | partiel | rédaction flottante livrée (T05) ; signature et identité en 6b |
+| Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement en 6b |
+| Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression en 6b |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
 | Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
@@ -284,6 +317,11 @@ pytest services/api/tests
 
 # Tranche verticale live (T04) — pile démarrée + fixtures chargées
 MAIL_E2E=1 python3 -m pytest services/api/tests/test_e2e_mail.py -q
+
+# Webmail (frontend) — développement et construction
+cd services/web && npm install
+npm run dev            # http://localhost:5173, proxy /api → http://localhost:8001
+npm run build          # construction de production (utilisée par verify.sh)
 
 # Vérification projet complète
 ./scripts/verify.sh
@@ -320,4 +358,12 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   `boite@capture.localhost`. Découverte : Stalwart regroupe les fils par objet normalisé
   (`Re:`/`Fwd:` retiré). `./scripts/verify.sh` vert (54 passés, 1 ignoré). Test navigateur
   reporté à T05 (frontend à reconstruire).
+- **2026-12-08 (T05)** : frontend webmail reconstruit (lot 6a) dans `services/web/` — React +
+  Vite + Tailwind, code découpé par module (client API, session, coquille Workspace,
+  connexion, état du webmail, sélecteur de boîte + vue unifiée, dossiers, liste pleine
+  largeur, lecture avec HTML assaini, rédaction flottante avec autosauvegarde 10 s et
+  pièces jointes). Identité visuelle Pierre, aucun copiage du design Gmail. `npm run build`
+  vert ; parcours réel via le proxy de développement confirmé (login 200, `/auth/me`,
+  `/mail/accounts` 3 adresses, 401 sans jeton) ; `./scripts/verify.sh` vert (54 passés,
+  1 ignoré, build web inclus).
 
