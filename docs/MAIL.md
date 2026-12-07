@@ -211,6 +211,31 @@ sélectionnée. Les garanties sont vérifiées hors réseau par 9 tests ajoutés
 | Bout en bout HTTP | dépôt réel construit depuis le jeton (org A) ; boîte de l'org B → `404` | `test_routes_bind_the_repository_to_the_token_organization` |
 | Aucun secret journalisé | aucun mot de passe (clair ou chiffré) dans les journaux | `test_mail_routes_never_log_credentials` |
 
+### 5.2 Tranche verticale (T04 — livré)
+
+Circuit réel prouvé de bout en bout : React (T05) → FastAPI → Stalwart → destinataire de
+capture, avec données persistées. Le test est **live** et opt-in (`MAIL_E2E=1`) pour garder
+`./scripts/verify.sh` entièrement hors réseau ; il exige la pile démarrée et le jeu de
+données chargé.
+
+`services/api/tests/test_e2e_mail.py` (`test_vertical_slice_reception_to_sent_with_capture`)
+déroule, chaque étape relue via l'API :
+
+| Étape | Geste | Vérification |
+|---|---|---|
+| 1 | Ouvrir Réception, lire le fil « Confirmation de réservation — Chambre 12 » | expéditeur réel `claire.dubois@example.com` relu dans le détail du fil |
+| 2 | Répondre depuis l'adresse d'origine, enregistrer le brouillon | `POST /mail/drafts` → `{draft_id, status:"saved"}` |
+| 3 | Envoyer à une adresse invalide | `POST /mail/send` → `422` ; le brouillon reste dans Brouillons (retrouvé par marqueur `q=`) |
+| 4 | Envoyer au destinataire local | `POST /mail/send` → `201 {status:"sent"}` |
+| 5 | Recharger les Envoyés | 1 seule copie, `from.email` = adresse d'origine, fil regroupant l'original et la réponse (`message_count >= 2`) ; brouillon consommé |
+| 6 | Lire la boîte de capture | `boite@capture.localhost` reçoit 1 message du bon expéditeur (via JMAP direct) |
+
+Note de mise en œuvre : Stalwart regroupe les fils par **objet normalisé** (retrait de
+`Re:`/`Fwd:`), pas uniquement par `references`/`inReplyTo`. Le marqueur unique du test est
+donc placé **dans le corps** pour que l'objet demeure une vraie réponse `Re: …` et que la
+remise rejoigne le fil d'origine. Le test navigateur React sera branché en T05, lorsque le
+frontend aura été reconstruit.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -220,6 +245,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | à faire | — |
 | Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable | `?mailbox_id=all` | T06 | partiel | backend prêt, UI absente |
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
+| Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test live opt-in ; test navigateur en T05 |
 | Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | à faire | UI absente |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | à faire | route de vue « Tous » à définir |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
@@ -256,6 +282,9 @@ docker compose run --rm \
 # Tests API (hors réseau, JMAP simulé)
 pytest services/api/tests
 
+# Tranche verticale live (T04) — pile démarrée + fixtures chargées
+MAIL_E2E=1 python3 -m pytest services/api/tests/test_e2e_mail.py -q
+
 # Vérification projet complète
 ./scripts/verify.sh
 ```
@@ -284,4 +313,11 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   obligatoire (403), boîte hors organisation introuvable (404), portée query/header cohérente
   (422), pièce jointe liée à sa boîte (404), bout en bout HTTP sur dépôt réel, absence de
   secret dans les journaux. `./scripts/verify.sh` vert (54 tests).
+- **2026-12-08 (T04)** : tranche verticale prouvée de bout en bout sur pile réelle —
+  `services/api/tests/test_e2e_mail.py` (live, opt-in `MAIL_E2E=1`) traverse Réception →
+  lecture → réponse depuis l'adresse d'origine → brouillon → refus d'envoi (brouillon
+  conservé) → envoi `201` → Envoyés (une seule copie, fil regroupé) → réception chez
+  `boite@capture.localhost`. Découverte : Stalwart regroupe les fils par objet normalisé
+  (`Re:`/`Fwd:` retiré). `./scripts/verify.sh` vert (54 passés, 1 ignoré). Test navigateur
+  reporté à T05 (frontend à reconstruire).
 
