@@ -1,0 +1,413 @@
+"""Client asynchrone JMAP Core et Mail pour un compte Stalwart."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import AsyncIterable
+from typing import Any
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+
+import httpx
+
+DEFAULT_SESSION_URL = "http://stalwart:8080/jmap/session"
+CORE = "urn:ietf:params:jmap:core"
+MAIL = "urn:ietf:params:jmap:mail"
+SUBMISSION = "urn:ietf:params:jmap:submission"
+
+logger = logging.getLogger(__name__)
+
+JMAP_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
+TEMPLATE_VARIABLE = re.compile(r"\{([^{}]+)\}")
+
+FOLDER_PROPERTIES = ["id", "name", "role", "unreadEmails", "totalEmails"]
+
+
+class JMAPError(Exception):
+    def __init__(self, kind: str, *, uncertain: bool = False):
+        super().__init__(kind)
+        self.kind = kind
+        self.uncertain = uncertain
+
+
+class JMAPClient:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        principal: str,
+        password: str,
+        session_url: str = DEFAULT_SESSION_URL,
+        endpoint_origin: str | None = None,
+    ):
+        self.http = http
+        self.auth = httpx.BasicAuth(principal, password)
+        self.session_url = session_url
+        # Sans surcharge explicite, on réécrit les endpoints annoncés par Stalwart
+        # vers l'origine réellement joignable (celle de la session).
+        self.endpoint_origin = endpoint_origin or self._session_origin(session_url)
+        self._session: dict[str, Any] | None = None
+
+    @staticmethod
+    def _session_origin(session_url: str) -> str | None:
+        """Origine par défaut des endpoints JMAP : celle du serveur qui sert la session.
+
+        Stalwart peut annoncer un `apiUrl`/`uploadUrl`/`downloadUrl` sur son URL
+        publique (`STALWART_PUBLIC_URL`), injoignable depuis le conteneur api. On
+        réécrit donc l'origine vers celle de `session_url` (ex. `http://stalwart:8080`),
+        sauf si `JMAP_ENDPOINT_ORIGIN` fournit une origine explicite.
+        """
+        parts = urlsplit(session_url)
+        if parts.scheme in {"http", "https"} and parts.hostname:
+            return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+        return None
+
+    @staticmethod
+    def _checked_url(url: str) -> str:
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.fragment
+        ):
+            raise JMAPError("invalidEndpoint")
+        return url
+
+    def _url(self, template: str, **variables: str) -> str:
+        def expand(match: re.Match[str]) -> str:
+            try:
+                return ",".join(
+                    quote(variables[name], safe="")
+                    for name in match.group(1).split(",")
+                )
+            except KeyError as exc:
+                raise JMAPError("invalidEndpoint") from exc
+
+        path = TEMPLATE_VARIABLE.sub(expand, template)
+        if "{" in path or "}" in path:
+            raise JMAPError("invalidEndpoint")
+
+        url = self._checked_url(urljoin(self.session_url, path))
+        if self.endpoint_origin:
+            origin = urlsplit(self._checked_url(self.endpoint_origin))
+            if origin.path not in {"", "/"} or origin.query:
+                raise JMAPError("invalidEndpoint")
+            parts = urlsplit(url)
+            url = urlunsplit(
+                (origin.scheme, origin.netloc, parts.path, parts.query, "")
+            )
+        return url
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        stream: bool = False,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        try:
+            request = self.http.build_request(method, url, **kwargs)
+            response = await self.http.send(
+                request,
+                auth=self.auth,
+                stream=stream,
+                follow_redirects=False,
+            )
+        except httpx.TimeoutException as exc:
+            raise JMAPError("timeout", uncertain=True) from exc
+        except httpx.RequestError as exc:
+            raise JMAPError("unavailable", uncertain=True) from exc
+
+        if response.is_success:
+            return response
+
+        await response.aclose()
+        kind = {
+            401: "authentication",
+            403: "forbidden",
+            404: "notFound",
+            413: "tooLarge",
+            429: "rateLimit",
+        }.get(response.status_code, "httpError")
+        raise JMAPError(kind, uncertain=response.status_code >= 500)
+
+    @staticmethod
+    def _json(response: httpx.Response) -> dict[str, Any]:
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise JMAPError("invalidResponse", uncertain=True) from exc
+        if not isinstance(data, dict):
+            raise JMAPError("invalidResponse", uncertain=True)
+        return data
+
+    async def session(self) -> dict[str, Any]:
+        if self._session is None:
+            response = await self._request("GET", self._checked_url(self.session_url))
+            data = self._json(response)
+            capabilities = data.get("capabilities") or {}
+            account_id = (data.get("primaryAccounts") or {}).get(MAIL)
+            if CORE not in capabilities or MAIL not in capabilities:
+                raise JMAPError("mailUnavailable")
+            if not isinstance(account_id, str) or not JMAP_ID.fullmatch(account_id):
+                raise JMAPError("authentication")
+            for key in ("apiUrl", "uploadUrl", "downloadUrl"):
+                if not isinstance(data.get(key), str) or not data[key]:
+                    raise JMAPError("invalidResponse")
+            self._session = data
+        return self._session
+
+    async def _call(
+        self,
+        method: str,
+        arguments: dict[str, Any],
+        *,
+        submission: bool = False,
+    ) -> tuple[dict[str, Any], list]:
+        session = await self.session()
+        using = [CORE, MAIL]
+        if submission:
+            if SUBMISSION not in session["capabilities"]:
+                raise JMAPError("submissionUnavailable")
+            using.append(SUBMISSION)
+
+        account_id = session["primaryAccounts"][MAIL]
+        payload = {
+            "using": using,
+            "methodCalls": [[method, {"accountId": account_id, **arguments}, "0"]],
+        }
+        response = await self._request(
+            "POST", self._url(session["apiUrl"]), json=payload
+        )
+        calls = self._json(response).get("methodResponses")
+        if not isinstance(calls, list) or not calls:
+            raise JMAPError("invalidResponse", uncertain=True)
+        first = calls[0]
+        if not isinstance(first, list) or len(first) != 3:
+            raise JMAPError("invalidResponse", uncertain=True)
+        name, result, call_id = first
+        if call_id != "0" or not isinstance(result, dict):
+            raise JMAPError("invalidResponse", uncertain=True)
+        if name == "error":
+            raise JMAPError(result.get("type") or "methodError")
+        if name != method or result.get("accountId") != account_id:
+            raise JMAPError("invalidResponse", uncertain=True)
+        return result, calls[1:]
+
+    async def call(self, method: str, **arguments: Any) -> dict[str, Any]:
+        result, _ = await self._call(method, arguments)
+        return result
+
+    async def _get(
+        self, method: str, ids: list[str], **arguments: Any
+    ) -> dict[str, dict[str, Any]]:
+        if not ids:
+            return {}
+        session = await self.session()
+        maximum = session["capabilities"][CORE].get("maxObjectsInGet", 256)
+        if type(maximum) is not int or maximum < 1:
+            raise JMAPError("invalidResponse")
+
+        objects = {}
+        ids = list(dict.fromkeys(ids))
+        for start in range(0, len(ids), maximum):
+            result = await self.call(
+                method, ids=ids[start : start + maximum], **arguments
+            )
+            objects.update({item["id"]: item for item in result["list"]})
+        return objects
+
+    async def folders(self) -> list[dict[str, Any]]:
+        result = await self.call(
+            "Mailbox/get", ids=None, properties=FOLDER_PROPERTIES
+        )
+        return result["list"]
+
+    async def threads(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        return await self._get("Thread/get", ids, properties=["id", "emailIds"])
+
+    async def emails(
+        self, ids: list[str], properties: list[str], *, bodies: bool = False
+    ) -> dict[str, dict[str, Any]]:
+        arguments: dict[str, Any] = {"properties": properties}
+        if bodies:
+            arguments.update(
+                fetchTextBodyValues=True,
+                fetchHTMLBodyValues=True,
+                bodyProperties=["partId", "blobId", "name", "type", "size"],
+            )
+        return await self._get("Email/get", ids, **arguments)
+
+    async def email_query(
+        self,
+        folder_id: str,
+        search: str,
+        position: int,
+        limit: int,
+        *,
+        calculate_total: bool,
+    ) -> dict[str, Any]:
+        condition = {"inMailbox": folder_id}
+        if search:
+            condition["text"] = search
+        return await self.call(
+            "Email/query",
+            filter=condition,
+            sort=[{"property": "receivedAt", "isAscending": False}],
+            collapseThreads=True,
+            position=position,
+            limit=limit,
+            calculateTotal=calculate_total,
+        )
+
+    @staticmethod
+    def _set_item(
+        result: dict[str, Any], key: str, item_id: str
+    ) -> dict[str, Any]:
+        failure_keys = {
+            "created": "notCreated",
+            "updated": "notUpdated",
+            "destroyed": "notDestroyed",
+        }
+        failed = (result.get(failure_keys[key]) or {}).get(item_id)
+        if failed:
+            raise JMAPError(failed.get("type") or "setError")
+        items = result.get(key) or {}
+        if item_id not in items:
+            raise JMAPError("invalidResponse", uncertain=True)
+        return (items[item_id] or {}) if isinstance(items, dict) else {}
+
+    async def get_draft(self, draft_id: str) -> tuple[dict[str, Any], str]:
+        result = await self.call(
+            "Email/get",
+            ids=[draft_id],
+            properties=["id", "keywords", "attachments"],
+            bodyProperties=["blobId", "name", "type"],
+        )
+        if not result["list"]:
+            raise JMAPError("notFound")
+        message = result["list"][0]
+        if not (message.get("keywords") or {}).get("$draft"):
+            raise JMAPError("notDraft")
+        return message, result["state"]
+
+    async def create_draft(
+        self, message: dict[str, Any], *, if_in_state: str | None = None
+    ) -> str:
+        arguments: dict[str, Any] = {"create": {"draft": message}}
+        if if_in_state is not None:
+            arguments["ifInState"] = if_in_state
+        result = await self.call("Email/set", **arguments)
+        return self._set_item(result, "created", "draft")["id"]
+
+    async def discard_draft(self, draft_id: str) -> None:
+        try:
+            _, state = await self.get_draft(draft_id)
+            result = await self.call(
+                "Email/set", ifInState=state, destroy=[draft_id]
+            )
+            self._set_item(result, "destroyed", draft_id)
+        except JMAPError as exc:
+            if exc.kind not in {"notFound", "notDraft"}:
+                logger.warning("Nettoyage du brouillon JMAP différé (%s)", exc.kind)
+
+    async def patch_email(self, message_id: str, patch: dict[str, Any]) -> None:
+        result = await self.call("Email/set", update={message_id: patch})
+        self._set_item(result, "updated", message_id)
+
+    async def identity_id(self, address: str) -> str:
+        result, _ = await self._call(
+            "Identity/get",
+            {"ids": None, "properties": ["id", "email"]},
+            submission=True,
+        )
+        for identity in result["list"]:
+            if identity["email"].casefold() == address.casefold():
+                return identity["id"]
+        raise JMAPError("identityMissing")
+
+    async def submit(
+        self, message_id: str, identity_id: str, sent_folder_id: str
+    ) -> None:
+        try:
+            result, follow_ups = await self._call(
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "submission": {
+                            "identityId": identity_id,
+                            "emailId": message_id,
+                        },
+                    },
+                    "onSuccessUpdateEmail": {
+                        "#submission": {
+                            "mailboxIds": {sent_folder_id: True},
+                            "keywords/$draft": None,
+                            "keywords/$seen": True,
+                        },
+                    },
+                },
+                submission=True,
+            )
+            self._set_item(result, "created", "submission")
+        except JMAPError as exc:
+            if exc.uncertain:
+                raise JMAPError("submissionUncertain", uncertain=True) from exc
+            raise
+
+        # Une soumission acceptée ne doit pas être rejouée si le rangement échoue.
+        for follow_up in follow_ups:
+            if isinstance(follow_up, list) and len(follow_up) == 3:
+                name, result, _ = follow_up
+                if (
+                    name == "Email/set"
+                    and isinstance(result, dict)
+                    and message_id in (result.get("updated") or {})
+                ):
+                    return
+        logger.warning("Message soumis, rangement dans Envoyés non confirmé")
+
+    async def upload(
+        self, content: AsyncIterable[bytes], media_type: str, size: int | None
+    ) -> dict[str, Any]:
+        session = await self.session()
+        account_id = session["primaryAccounts"][MAIL]
+        maximum = session["capabilities"][CORE].get("maxSizeUpload")
+        if size is not None and type(maximum) is int and size > maximum:
+            raise JMAPError("tooLarge")
+
+        headers = {"Content-Type": media_type}
+        if size is not None:
+            headers["Content-Length"] = str(size)
+        response = await self._request(
+            "POST",
+            self._url(session["uploadUrl"], accountId=account_id),
+            content=content,
+            headers=headers,
+        )
+        result = self._json(response)
+        blob_id = result.get("blobId")
+        if (
+            result.get("accountId") != account_id
+            or not isinstance(blob_id, str)
+            or not JMAP_ID.fullmatch(blob_id)
+            or type(result.get("size")) is not int
+            or result["size"] < 0
+        ):
+            raise JMAPError("invalidResponse")
+        return result
+
+    async def download(self, blob_id: str, name: str) -> httpx.Response:
+        session = await self.session()
+        url = self._url(
+            session["downloadUrl"],
+            accountId=session["primaryAccounts"][MAIL],
+            blobId=blob_id,
+            name=name,
+            type="application/octet-stream",
+        )
+        return await self._request(
+            "GET", url, stream=True, headers={"Accept-Encoding": "identity"}
+        )

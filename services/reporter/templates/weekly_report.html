@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }} · {{ org.name }}</title>
+  <style>
+    @font-face {
+      font-family: "DM Sans";
+      src: url("{{ font_uri }}");
+      font-style: normal;
+      font-weight: 400 800;
+    }
+    :root {
+      --font: "DM Sans", Arial, sans-serif;
+      --forest: #568B47;
+      --orange-dark: #103d2c;
+      --ink: #252722;
+      --muted: #656e65;
+      --cream: #f6faf7;
+      --soft: #eaf3ed;
+      --line: #eaeae5;
+      --bg: #ffffff;
+      --surface-card: #fafcfb;
+      --border-accent: #a9e1c2;
+      --ring: #f6faf8;
+      --status-err: #b91c1c;
+      --status-err-bg: #fee2e2;
+      --radius-card: 22px;
+    }
+    @page {
+      size: A4;
+      margin: 15mm 16mm 17mm;
+      font: 9pt "DM Sans", Arial, sans-serif;
+      color: #656e65;
+      @bottom-left { content: "Pierre Workspace · Bilan GEO"; }
+      @bottom-right { content: counter(page) " / " counter(pages); }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 10pt/1.4 var(--font); }
+    p { margin: 0; }
+    .pierre-logo { font-size: 19.5pt; font-weight: 850; letter-spacing: -1.6px; }
+    .pierre-logo-dot { color: var(--forest); }
+
+    /* Géométrie des tokens Pierre pour une largeur de 30 px. */
+    .pierre-mascot {
+      display: inline-block; vertical-align: middle; position: relative; margin-right: 9px;
+      width: 30px; height: 25.2px; background: var(--forest); border-radius: 43% 43% 43% 13%;
+      transform: rotate(-5deg);
+    }
+    .pierre-mascot::after {
+      content: ""; position: absolute; width: 6.3px; height: 6px; background: inherit;
+      left: .9px; bottom: -2.4px; border-radius: 0 0 80% 10%; transform: skewY(-22deg);
+    }
+    .pierre-mascot i {
+      position: absolute; top: 8.85px; width: 3.15px; height: 7.5px;
+      background: #fff; border-radius: 99px; transform: rotate(5deg);
+    }
+    .pierre-mascot i:first-child { left: 10.05px; }
+    .pierre-mascot i:last-child { left: 16.8px; }
+
+    h1, h2 { font-weight: 800; line-height: 1.09; letter-spacing: -.045em; }
+    h1 { margin: 4px 0 9px; font-size: 29pt; }
+    h1 span, .metric strong, .score { color: var(--forest); }
+    h2 { margin: 14px 0 6px; font-size: 14pt; break-after: avoid; }
+    .eyebrow {
+      font-size: 10px; letter-spacing: 1.8px; font-weight: 750;
+      text-transform: uppercase; color: var(--orange-dark);
+    }
+    .muted { color: var(--muted); }
+    header { margin-bottom: 12px; }
+    .ring { background: var(--ring); border-radius: 26px; padding: 4px; break-inside: avoid; }
+    .featured {
+      display: table; width: 100%; padding: 15px 18px; border-radius: var(--radius-card);
+      background: var(--surface-card); border: 1px solid var(--border-accent);
+    }
+    .featured-main, .score-panel { display: table-cell; vertical-align: middle; }
+    .score-panel { width: 145px; padding-left: 12px; text-align: right; }
+    .score, .metric strong { display: block; font-weight: 800; letter-spacing: -.05em; }
+    .score { font-size: 27pt; line-height: 1.05; white-space: nowrap; }
+    .score small { font-size: .56em; }
+    .metrics { display: table; width: 100%; table-layout: fixed; border-spacing: 5px 5px; }
+    .metric {
+      display: table-cell; width: 25%; padding: 8px 10px; background: var(--bg);
+      border: 1px solid var(--line); border-radius: var(--radius-card);
+      vertical-align: top; font-size: 8.5pt;
+    }
+    .metric strong { font-size: 15pt; line-height: 1.15; }
+    .metrics, .files { break-inside: avoid; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 9pt; }
+    thead { display: table-header-group; }
+    tr { break-inside: avoid; }
+    th, td { padding: 5px 7px; border-bottom: 1px solid var(--line); text-align: left; }
+    th { background: var(--cream); color: var(--orange-dark); }
+    th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .wrap { overflow-wrap: anywhere; }
+    .files {
+      background: var(--soft); border-radius: var(--radius-card);
+      padding: 9px 13px; color: var(--orange-dark);
+    }
+    .alert { color: var(--status-err); background: var(--status-err-bg); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="pierre-logo"><span class="pierre-mascot" aria-hidden="true"><i></i><i></i></span>Pierre<span class="pierre-logo-dot">.</span></div>
+  </header>
+
+  <div class="ring">
+    <div class="featured">
+      <div class="featured-main">
+        <p class="eyebrow">Bilan du lundi · Semaine {{ week }}</p>
+        <h1>Bilan <span>GEO</span> hebdomadaire</h1>
+        <p class="wrap"><strong>{{ org.name }}</strong> · {{ org.domain }}</p>
+        <p class="muted">Du {{ period_start|fr_date }} au {{ period_end|fr_date }}</p>
+      </div>
+      <div class="score-panel">
+        <p class="eyebrow">Score santé GEO</p>
+        {% if analytics.kpi.geo_score is none %}
+        <p class="muted">Indisponible</p>
+        {% else %}
+        <strong class="score">{{ analytics.kpi.geo_score }}<small> / 100</small></strong>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  {% set kpi = analytics.kpi %}
+  <div class="metrics">
+    <div class="metric"><strong>{{ kpi.ai_visits|fr_number }}</strong>Visites IA</div>
+    <div class="metric"><strong>{{ kpi.crawls|fr_number }}</strong>Explorations</div>
+    <div class="metric"><strong>{{ kpi.live_fetches|fr_number }}</strong>Consultations en direct</div>
+    <div class="metric"><strong>{{ kpi.human_referrals|fr_number }}</strong>Clics humains</div>
+  </div>
+  <div class="metrics">
+    <div class="metric"><strong>{{ kpi.blocked_scrapers|fr_number }}</strong>Robots bloqués</div>
+    <div class="metric"><strong>{{ kpi.errors_404|fr_number }}</strong>Erreurs 404</div>
+    <div class="metric"><strong>{{ kpi.avg_latency_ms|fr_number }}{% if kpi.avg_latency_ms is not none %} ms{% endif %}</strong>Latence moyenne</div>
+    <div class="metric"><strong>{{ kpi.bytes_ai|fr_number }}</strong>Octets servis à l’IA</div>
+  </div>
+
+  <h2>Activité quotidienne</h2>
+  <table>
+    <thead><tr><th>Jour</th><th class="num">Explorations</th><th class="num">En direct</th><th class="num">Clics humains</th></tr></thead>
+    <tbody>
+      {% for row in analytics.timeline %}
+      <tr><td>{{ row.day|fr_date }}</td><td class="num">{{ row.crawls|fr_number }}</td><td class="num">{{ row.live_fetches|fr_number }}</td><td class="num">{{ row.referrals|fr_number }}</td></tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">Aucune activité quotidienne enregistrée.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Robots IA</h2>
+  <table>
+    <thead><tr><th style="width: 75%">Robot</th><th class="num">Requêtes</th></tr></thead>
+    <tbody>
+      {% for row in analytics.by_bot %}
+      <tr><td class="wrap">{{ row.bot_name }}</td><td class="num">{{ row.hits|fr_number }}</td></tr>
+      {% else %}
+      <tr><td colspan="2" class="muted">Aucun robot recensé.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Pages les plus consultées</h2>
+  <table>
+    <thead><tr><th style="width: 49%">Page</th><th class="num">Requêtes</th><th class="num">En direct</th><th class="num">Clics</th></tr></thead>
+    <tbody>
+      {% for row in analytics.top_pages %}
+      <tr><td class="wrap">{{ row.path }}</td><td class="num">{{ row.hits|fr_number }}</td><td class="num">{{ row.live_hits|fr_number }}</td><td class="num">{{ row.human_clicks|fr_number }}</td></tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">Aucune page recensée.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Erreurs 404</h2>
+  {% if analytics.alerts_404 %}
+  <table>
+    <thead><tr><th class="alert" style="width: 52%">Page</th><th class="alert">Robot</th><th class="num alert">Erreurs</th></tr></thead>
+    <tbody>
+      {% for row in analytics.alerts_404 %}
+      <tr><td class="wrap">{{ row.path }}</td><td class="wrap">{{ row.bot_name }}</td><td class="num">{{ row.hits|fr_number }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% elif kpi.errors_404 %}
+  <p class="muted">Détail des erreurs indisponible.</p>
+  {% else %}
+  <p class="muted">Aucune erreur 404 relevée.</p>
+  {% endif %}
+
+  <h2>Accès aux fichiers GEO</h2>
+  <p class="files">
+    /llms.txt · {{ analytics.geo_files["/llms.txt"]|fr_number }}<br>
+    /robots.txt · {{ analytics.geo_files["/robots.txt"]|fr_number }}<br>
+    /sitemap.xml · {{ analytics.geo_files["/sitemap.xml"]|fr_number }}
+  </p>
+</body>
+</html>

@@ -3,3 +3,4 @@ logs/
 mcp_server/.venv/
 __pycache__/
 .DS_Storedata/
+*.DS_Store

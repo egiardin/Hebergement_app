@@ -48,6 +48,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-dev-pierre-jwt-secret-change-in-prod-32bytes}
       DOCUMENTS_DIR: /data/documents
       STALWART_JMAP_URL: http://stalwart:8080/jmap/session
+      MAIL_CREDENTIALS_KEY: ${MAIL_CREDENTIALS_KEY}
+      JMAP_SESSION_URL: http://stalwart:8080/jmap/session
     volumes:
       - ./data/documents:/data/documents
 

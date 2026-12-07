@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }}</title>
+  <style>
+    @font-face {
+      font-family: "DM Sans";
+      src: url("{{ font_uri }}");
+      font-style: normal;
+      font-weight: 400 800;
+    }
+    :root {
+      --font: "DM Sans", Arial, sans-serif;
+      --forest: #568B47;
+      --orange-dark: #103d2c;
+      --ink: #252722;
+      --muted: #656e65;
+      --cream: #f6faf7;
+      --line: #eaeae5;
+      --bg: #ffffff;
+      --surface-card: #fafcfb;
+      --border-accent: #a9e1c2;
+      --radius-card: 22px;
+    }
+    @page {
+      size: A4;
+      margin: 15mm 16mm 17mm;
+      font: 9pt "DM Sans", Arial, sans-serif;
+      color: #656e65;
+      @bottom-left { content: "Pierre Workspace · Facture"; }
+      @bottom-right { content: counter(page) " / " counter(pages); }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 10pt/1.4 var(--font); }
+    p { margin: 0; }
+    header { margin-bottom: 15px; break-inside: avoid; }
+    .pierre-logo { font-size: 19.5pt; font-weight: 850; letter-spacing: -1.6px; }
+    .pierre-logo-dot { color: var(--forest); }
+
+    /* Géométrie des tokens Pierre pour une largeur de 30 px. */
+    .pierre-mascot {
+      display: inline-block; vertical-align: middle; position: relative; margin-right: 9px;
+      width: 30px; height: 25.2px; background: var(--forest); border-radius: 43% 43% 43% 13%;
+      transform: rotate(-5deg);
+    }
+    .pierre-mascot::after {
+      content: ""; position: absolute; width: 6.3px; height: 6px; background: inherit;
+      left: .9px; bottom: -2.4px; border-radius: 0 0 80% 10%; transform: skewY(-22deg);
+    }
+    .pierre-mascot i {
+      position: absolute; top: 8.85px; width: 3.15px; height: 7.5px;
+      background: #fff; border-radius: 99px; transform: rotate(5deg);
+    }
+    .pierre-mascot i:first-child { left: 10.05px; }
+    .pierre-mascot i:last-child { left: 16.8px; }
+
+    h1, h2 { font-weight: 800; line-height: 1.09; letter-spacing: -.045em; }
+    h1 { margin: 9px 0; font-size: 29pt; }
+    h1 span { color: var(--forest); }
+    h2 { margin: 0 0 7px; font-size: 13pt; break-after: avoid; }
+    .eyebrow {
+      font-size: 10px; letter-spacing: 1.8px; font-weight: 750;
+      text-transform: uppercase; color: var(--orange-dark);
+    }
+    .muted { color: var(--muted); }
+    .wrap { overflow-wrap: anywhere; }
+    .address { white-space: pre-line; }
+    .parties { display: table; width: 100%; table-layout: fixed; margin-bottom: 17px; }
+    .party {
+      display: table-cell; width: 49%; padding: 13px; vertical-align: top;
+      border: 1px solid var(--line); border-radius: var(--radius-card);
+      background: var(--bg);
+    }
+    .gutter { display: table-cell; width: 2%; }
+    .party p { margin-top: 5px; }
+    .parties, .payment, .totals { break-inside: avoid; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 9pt; }
+    thead { display: table-header-group; }
+    tr { break-inside: avoid; }
+    th, td { padding: 8px 6px; border-bottom: 1px solid var(--line); text-align: left; }
+    th { color: var(--orange-dark); background: var(--cream); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .totals {
+      width: 61%; margin: 14px 0 14px auto; padding: 7px 13px;
+      border: 1px solid var(--border-accent); border-radius: var(--radius-card);
+      background: var(--surface-card);
+    }
+    .totals tr:last-child td { border-bottom: 0; font-size: 12pt; font-weight: 800; color: var(--orange-dark); }
+    .payment {
+      padding: 13px; border: 1px solid var(--line); border-radius: var(--radius-card);
+      background: var(--cream);
+    }
+    .payment p + p { margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="pierre-logo"><span class="pierre-mascot" aria-hidden="true"><i></i><i></i></span>Pierre<span class="pierre-logo-dot">.</span></div>
+    <h1 class="wrap">Facture <span>{{ number }}</span></h1>
+    <p class="eyebrow">Prestations de services · Abonnement mensuel</p>
+    <p>Émise le {{ issued_on|fr_date }} · Échéance le {{ due_on|fr_date }}</p>
+    {% if purchase_order %}<p class="wrap">Bon de commande · {{ purchase_order }}</p>{% endif %}
+  </header>
+
+  <div class="parties">
+    {% for label, party in [("Prestataire", seller), ("Client", customer)] %}
+    {% if not loop.first %}<div class="gutter"></div>{% endif %}
+    <section class="party wrap">
+      <h2>{{ label }}</h2>
+      <p><strong>{{ party.name }}{% if party.get("legal_form") == "EI" %} · EI{% endif %}</strong></p>
+      <p class="address">{{ party.address }}</p>
+      {% if party.get("billing_address") %}<p>Adresse de facturation<br><span class="address">{{ party.billing_address }}</span></p>{% endif %}
+      <p>SIREN {{ party.siren }}</p>
+      {% if party.get("vat_number") %}<p>TVA intracommunautaire · {{ party.vat_number }}</p>{% endif %}
+      {% if loop.first and party.legal_form != "EI" %}
+      <p>{{ party.legal_form }} · Capital de {{ party.capital_cents|eur }}</p>
+      {% endif %}
+      {% if party.get("registry") %}<p>{{ party.registry }}</p>{% endif %}
+    </section>
+    {% endfor %}
+  </div>
+
+  <h2>Prestation facturée</h2>
+  <table>
+    <colgroup><col style="width: 43%"><col style="width: 9%"><col style="width: 17%"><col style="width: 12%"><col style="width: 19%"></colgroup>
+    <thead><tr><th>Désignation</th><th class="num">Qté</th><th class="num">Prix unit. HT</th><th class="num">TVA</th><th class="num">Montant HT</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>{{ plan_label }}</strong><br>
+          <span class="muted">Du {{ period_start|fr_date }} au {{ period_end|fr_date }}<br>
+          Date de prestation · {{ service_on|fr_date }}</span>
+        </td>
+        <td class="num">1</td><td class="num">{{ unit_ht_cents|eur }}</td>
+        <td class="num">{% if franchise %}—{% else %}{{ vat_rate_bps|percent }}{% endif %}</td>
+        <td class="num">{{ unit_ht_cents|eur }}</td>
+      </tr>
+      {% if discount_cents %}
+      <tr><td colspan="4">Remise HT</td><td class="num">−{{ discount_cents|eur }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+
+  <div class="totals">
+    <table aria-label="Totaux de la facture">
+      <tbody>
+        <tr><td>Total HT</td><td class="num">{{ total_ht_cents|eur }}</td></tr>
+        {% if not franchise %}
+        <tr><td>TVA à {{ vat_rate_bps|percent }}</td><td class="num">{{ vat_cents|eur }}</td></tr>
+        {% endif %}
+        <tr><td>Total TTC</td><td class="num">{{ amount_cents|eur }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="payment wrap">
+    <h2>Conditions de règlement</h2>
+    <p>Échéance · {{ due_on|fr_date }}</p>
+    <p>{{ payment_instructions }}</p>
+    <p>Escompte pour paiement anticipé · {{ early_payment_discount }}</p>
+    <p>Pénalités de retard exigibles sans rappel dès le lendemain de l’échéance, au taux annuel de {{ late_rate_bps|percent }}.</p>
+    <p>Indemnité forfaitaire pour frais de recouvrement en cas de retard · 40 €.</p>
+    {% if franchise %}<p>TVA non applicable, art. 293 B du CGI.</p>{% endif %}
+    {% if vat_on_debits %}<p>Option pour le paiement de la taxe d’après les débits.</p>{% endif %}
+  </section>
+</body>
+</html>

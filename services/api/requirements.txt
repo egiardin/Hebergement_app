@@ -3,7 +3,8 @@ uvicorn[standard]
 psycopg2-binary
 PyJWT
 passlib[bcrypt]
+cryptography
+httpx
 
 # Dépendances de test (pytest + TestClient FastAPI)
 pytest
-httpx

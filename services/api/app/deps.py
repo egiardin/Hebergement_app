@@ -75,3 +75,11 @@ def require_admin(user: dict = Depends(get_current_user)) -> dict:
             detail="Accès réservé à l'administrateur.",
         )
     return user
+
+def get_db():
+    """Fournit une connexion PostgreSQL brute (cycle de vie par requête)."""
+    conn = get_connection()
+    try:
+        yield conn
+    finally:
+        conn.close()

@@ -1,0 +1,1031 @@
+"""Routes de messagerie du Workspace, limitées à l'organisation du JWT."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import heapq
+import hmac
+import json
+import logging
+import os
+import re
+from collections import defaultdict
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
+from datetime import datetime
+from email.headerregistry import Address
+from itertools import islice
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+import psycopg2
+from anyio import CancelScope
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from psycopg2.extras import RealDictCursor
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr, ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData, UploadFile
+from starlette.responses import Response, StreamingResponse
+
+from app.deps import get_current_user, get_db
+from app.services.jmap_client import (
+    DEFAULT_SESSION_URL,
+    JMAP_ID,
+    JMAPClient,
+    JMAPError,
+)
+
+logger = logging.getLogger(__name__)
+
+FOLDER_NAMES = {
+    "inbox": "Boîte de réception",
+    "sent": "Envoyés",
+    "drafts": "Brouillons",
+    "trash": "Corbeille",
+    "junk": "Indésirables",
+}
+SUMMARY_PROPERTIES = [
+    "id", "threadId", "receivedAt", "subject", "preview", "from",
+    "keywords", "hasAttachment", "mailboxIds",
+]
+DETAIL_PROPERTIES = [
+    "id", "from", "to", "cc", "receivedAt", "sentAt", "subject", "keywords",
+    "htmlBody", "textBody", "bodyValues", "attachments",
+]
+SETTINGS_FIELDS = ("display_name", "signature_html", "color_tag")
+ARRAY_FIELDS = {"to", "cc", "bcc", "attachment_ids"}
+MIME_TYPE = re.compile(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
+MAX_JMAP_INT = (1 << 53) - 1
+MAX_MAILBOX_ID = (1 << 31) - 1
+
+
+def fail(status: int, detail: str) -> HTTPException:
+    return HTTPException(status_code=status, detail=detail)
+
+
+class MailRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def route(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                raise fail(422, "Les paramètres de messagerie sont invalides.") from exc
+            except psycopg2.Error as exc:
+                logger.warning("Erreur PostgreSQL pour la messagerie (%s)", exc.pgcode)
+                raise fail(503, "La messagerie est temporairement indisponible.") from exc
+            except JMAPError as exc:
+                errors = {
+                    "notFound": (404, "L’élément demandé est introuvable."),
+                    "notDraft": (409, "Ce message n’est plus un brouillon."),
+                    "stateMismatch": (409, "La boîte a changé pendant l’opération."),
+                    "tooLarge": (413, "Le fichier ou le message est trop volumineux."),
+                    "overQuota": (409, "Le quota de la boîte est atteint."),
+                    "forbidden": (403, "Cette opération est interdite sur la boîte."),
+                    "blobNotFound": (422, "Une pièce jointe a expiré ou est introuvable."),
+                    "invalidProperties": (422, "Stalwart a refusé le contenu du message."),
+                    "invalidRecipients": (422, "Stalwart a refusé les destinataires."),
+                    "noRecipients": (422, "Indique au moins un destinataire."),
+                    "unsupportedFilter": (422, "Ce filtre de recherche est indisponible."),
+                    "rateLimit": (503, "Le serveur de messagerie est temporairement occupé."),
+                    "timeout": (504, "Le serveur de messagerie a mis trop de temps à répondre."),
+                    "submissionUncertain": (
+                        502,
+                        "L’envoi n’a pas pu être confirmé. Vérifie les messages envoyés "
+                        "avant de réessayer.",
+                    ),
+                    "identityMissing": (502, "L’identité d’envoi de cette boîte est introuvable."),
+                }
+                status, detail = errors.get(
+                    exc.kind, (502, "Le serveur de messagerie n’a pas pu traiter la demande.")
+                )
+                raise fail(status, detail) from exc
+
+        return route
+
+
+router = APIRouter(prefix="/api/mail", tags=["mail"], route_class=MailRoute)
+
+
+class MailRepository:
+    def __init__(self, db, org_id: int):
+        self.db = db
+        self.org_id = org_id
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.db, self.db.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT id, address, display_name, color_tag, signature_html,
+                       stalwart_principal, credentials_encrypted, is_default
+                  FROM mailboxes
+                 WHERE org_id = %s
+                 ORDER BY is_default DESC, id
+                """,
+                (self.org_id,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def update_settings(self, mailbox_id: int, values: dict[str, Any]) -> None:
+        columns = [field for field in SETTINGS_FIELDS if field in values]
+        assignments = ", ".join(f"{column} = %s" for column in columns)
+        params = [values[column] for column in columns]
+        with self.db, self.db.cursor() as cursor:
+            cursor.execute(
+                f"""
+                UPDATE mailboxes
+                   SET {assignments}
+                 WHERE id = %s AND org_id = %s
+                """,
+                (*params, mailbox_id, self.org_id),
+            )
+            if cursor.rowcount != 1:
+                raise fail(404, "Cette boîte de messagerie est introuvable.")
+
+    def _lock_draft(self, mailbox_id: int, draft_id: str) -> None:
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                (mailbox_id, draft_id),
+            )
+
+    @asynccontextmanager
+    async def serialize_draft(self, mailbox_id: int, draft_id: str | None):
+        if draft_id is None:
+            yield
+            return
+        try:
+            await run_in_threadpool(self._lock_draft, mailbox_id, draft_id)
+            yield
+        finally:
+            with CancelScope(shield=True):
+                await run_in_threadpool(self.db.rollback)
+
+
+def get_repository(
+    user=Depends(get_current_user), db=Depends(get_db)
+) -> MailRepository:
+    org_id = user.get("org_id") if isinstance(user, Mapping) else getattr(user, "org_id", None)
+    if org_id is None:
+        raise fail(403, "Sélectionne une organisation pour accéder à sa messagerie.")
+    return MailRepository(db, org_id)
+
+
+def http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=5.0),
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        trust_env=False,
+    )
+
+
+def filename(value: str | None) -> str:
+    name = (value or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(char for char in name if char.isprintable())[:255].strip()
+    return name if name and name not in {".", ".."} else "piece-jointe"
+
+
+def media_type(value: str | None) -> str:
+    value = (value or "").split(";", 1)[0].strip().lower()
+    return value if MIME_TYPE.fullmatch(value) else "application/octet-stream"
+
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def unb64(value: str) -> bytes:
+    return base64.b64decode(value + "=" * (-len(value) % 4), b"-_", validate=True)
+
+
+class MailContext:
+    def __init__(self, repository: MailRepository, http: httpx.AsyncClient):
+        self.repository = repository
+        self.http = http
+        self._rows: dict[int, dict[str, Any]] | None = None
+        self._clients: dict[int, JMAPClient] = {}
+        self._folder_cache: dict[int, list[dict[str, Any]]] = {}
+        self._fernet: Fernet | None = None
+        self._attachment_key: bytes | None = None
+
+    async def rows(self) -> dict[int, dict[str, Any]]:
+        if self._rows is None:
+            rows = await run_in_threadpool(self.repository.list)
+            self._rows = {row["id"]: row for row in rows}
+        return self._rows
+
+    async def row(self, mailbox_id: int) -> dict[str, Any]:
+        row = (await self.rows()).get(mailbox_id)
+        if row is None:
+            raise fail(404, "Cette boîte de messagerie est introuvable.")
+        return row
+
+    def _load_key(self) -> None:
+        if self._fernet is not None:
+            return
+        try:
+            key = os.environ["MAIL_CREDENTIALS_KEY"].encode("ascii")
+            fernet = Fernet(key)
+            attachment_key = hmac.digest(
+                base64.urlsafe_b64decode(key), b"workspace-mail-attachment-v1", "sha256"
+            )
+        except (KeyError, ValueError, UnicodeError, binascii.Error) as exc:
+            raise fail(503, "La clé de chiffrement de la messagerie est indisponible.") from exc
+        self._fernet = fernet
+        self._attachment_key = attachment_key
+
+    async def client(self, mailbox_id: int) -> JMAPClient:
+        if mailbox_id not in self._clients:
+            row = await self.row(mailbox_id)
+            self._load_key()
+            try:
+                encrypted = row["credentials_encrypted"].encode("ascii")
+                password = self._fernet.decrypt(encrypted).decode("utf-8")
+            except (InvalidToken, UnicodeError) as exc:
+                raise fail(503, "Les identifiants de cette boîte sont indisponibles.") from exc
+            self._clients[mailbox_id] = JMAPClient(
+                self.http,
+                row["stalwart_principal"],
+                password,
+                os.getenv("JMAP_SESSION_URL", DEFAULT_SESSION_URL),
+                os.getenv("JMAP_ENDPOINT_ORIGIN") or None,
+            )
+        return self._clients[mailbox_id]
+
+    async def folders(self, mailbox_id: int) -> list[dict[str, Any]]:
+        if mailbox_id not in self._folder_cache:
+            self._folder_cache[mailbox_id] = await (await self.client(mailbox_id)).folders()
+        return self._folder_cache[mailbox_id]
+
+    def attachment_ref(
+        self, mailbox_id: int, blob_id: str, name: str, mime: str
+    ) -> str:
+        self._load_key()
+        payload = json.dumps(
+            [mailbox_id, blob_id, filename(name), media_type(mime)],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        tag = hmac.digest(self._attachment_key, payload, hashlib.sha256)
+        return f"{b64(payload)}.{b64(tag)}"
+
+    def resolve_attachment(
+        self, reference: str, selector: int | str
+    ) -> tuple[int, str, str, str]:
+        if JMAP_ID.fullmatch(reference):
+            if selector == "all":
+                raise fail(422, "Utilise l’identifiant fourni par la boîte unifiée.")
+            return selector, reference, "piece-jointe", "application/octet-stream"
+
+        self._load_key()
+        try:
+            if len(reference) > 4096:
+                raise ValueError
+            encoded, tag = reference.split(".")
+            payload = unb64(encoded)
+            expected = hmac.digest(self._attachment_key, payload, hashlib.sha256)
+            if not hmac.compare_digest(unb64(tag), expected):
+                raise ValueError
+            mailbox_id, blob_id, name, mime = json.loads(payload)
+            if type(mailbox_id) is not int or not JMAP_ID.fullmatch(blob_id):
+                raise ValueError
+        except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
+            raise fail(422, "L’identifiant de la pièce jointe est invalide.") from exc
+        if selector != "all" and mailbox_id != selector:
+            raise fail(404, "Cette pièce jointe est introuvable dans la boîte sélectionnée.")
+        return mailbox_id, blob_id, name, mime
+
+
+async def get_mail(repository: MailRepository = Depends(get_repository)):
+    async with http_client() as http:
+        yield MailContext(repository, http)
+
+
+class StrictBody(BaseModel):
+    class Config:
+        extra = "forbid"
+
+
+class Compose(StrictBody):
+    mailbox_id: StrictInt | StrictStr | None = None
+    to: list[StrictStr] = Field(default_factory=list)
+    cc: list[StrictStr] = Field(default_factory=list)
+    bcc: list[StrictStr] = Field(default_factory=list)
+    subject: StrictStr = ""
+    html_body: StrictStr = ""
+    in_reply_to: StrictStr | None = None
+    draft_id: StrictStr | None = None
+    attachment_ids: list[StrictStr] = Field(default_factory=list)
+
+
+class MessagePatch(StrictBody):
+    mailbox_id: StrictInt | StrictStr | None = None
+    is_unread: StrictBool | None = None
+    is_starred: StrictBool | None = None
+    move_to_folder_id: StrictStr | None = None
+
+
+class SettingsPatch(StrictBody):
+    display_name: StrictStr | None = None
+    signature_html: StrictStr | None = None
+    color_tag: StrictStr | None = None
+
+
+def positive_integer(value: str, field: str, maximum: int) -> int:
+    if (
+        len(value) > len(str(maximum))
+        or not re.fullmatch(r"[1-9][0-9]*", value)
+        or int(value) > maximum
+    ):
+        raise fail(422, f"Le paramètre {field} doit être un entier positif valide.")
+    return int(value)
+
+
+def mailbox_selector(
+    request: Request, supplied: str | int | None = None, *, unified: bool = True
+) -> int | str:
+    candidates = request.query_params.getlist("mailbox_id")
+    candidates.extend(request.headers.getlist("x-mailbox-id"))
+    candidates.extend(request.headers.getlist("mailbox_id"))
+    if supplied is not None:
+        candidates.append(str(supplied))
+    if not candidates or len(set(candidates)) != 1:
+        raise fail(422, "Indique une seule valeur cohérente pour mailbox_id.")
+    value = candidates[0]
+    if value == "all":
+        if not unified:
+            raise fail(422, "Sélectionne une boîte précise pour cette opération.")
+        return value
+    return positive_integer(value, "mailbox_id", MAX_MAILBOX_ID)
+
+
+def jmap_id(value: str) -> str:
+    if not JMAP_ID.fullmatch(value):
+        raise fail(422, "L’identifiant de messagerie est invalide.")
+    return value
+
+
+async def parallel(*operations):
+    results = await asyncio.gather(*operations, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results
+
+
+def folder_json(folder: dict[str, Any], public_id: str) -> dict[str, Any]:
+    role = folder.get("role")
+    return {
+        "id": public_id,
+        "name": folder["name"],
+        "role": role if role in FOLDER_NAMES else "custom",
+        "unread_count": folder["unreadEmails"],
+        "total_count": folder["totalEmails"],
+    }
+
+
+def role_folder(folders: list[dict[str, Any]], role: str) -> dict[str, Any] | None:
+    return next((folder for folder in folders if folder.get("role") == role), None)
+
+
+def select_folder(
+    folders: list[dict[str, Any]], folder_id: str
+) -> dict[str, Any] | None:
+    return next((folder for folder in folders if folder["id"] == folder_id), None)
+
+
+def addresses(values: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    return [
+        {"name": address.get("name") or "", "email": address["email"]}
+        for address in values or []
+    ]
+
+
+def sender(message: dict[str, Any]) -> dict[str, str]:
+    return next(iter(addresses(message.get("from"))), {"name": "", "email": ""})
+
+
+def unread(message: dict[str, Any]) -> bool:
+    return not (message.get("keywords") or {}).get("$seen", False)
+
+
+@router.get("/accounts")
+async def accounts(mail: MailContext = Depends(get_mail)):
+    rows = await mail.rows()
+    folder_lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
+    result = []
+    for row, folders in zip(rows.values(), folder_lists):
+        inbox = role_folder(folders, "inbox")
+        result.append({
+            "id": row["id"],
+            "address": row["address"],
+            "display_name": row["display_name"],
+            "color_tag": row["color_tag"],
+            "unread_count": inbox["unreadEmails"] if inbox else 0,
+            "signature_html": row["signature_html"],
+            "is_default": row["is_default"],
+        })
+    return result
+
+
+@router.get("/folders")
+async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
+    selector = mailbox_selector(request)
+    if selector != "all":
+        return [folder_json(folder, folder["id"]) for folder in await mail.folders(selector)]
+
+    rows = await mail.rows()
+    folder_lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
+    standard: dict[str, dict[str, Any]] = {}
+    custom = []
+    for mailbox_id, folders in zip(rows, folder_lists):
+        for folder in folders:
+            role = folder.get("role")
+            if role in FOLDER_NAMES:
+                item = standard.setdefault(role, {
+                    "id": role,
+                    "name": FOLDER_NAMES[role],
+                    "role": role,
+                    "unread_count": 0,
+                    "total_count": 0,
+                })
+                item["unread_count"] += folder["unreadEmails"]
+                item["total_count"] += folder["totalEmails"]
+            else:
+                custom.append(folder_json(folder, f"{mailbox_id}:{folder['id']}"))
+    return [standard[role] for role in FOLDER_NAMES if role in standard] + custom
+
+
+async def thread_sources(
+    mail: MailContext, selector: int | str, folder_id: str | None
+) -> list[tuple[int, str]]:
+    if selector != "all":
+        folders = await mail.folders(selector)
+        folder = select_folder(folders, folder_id) if folder_id else role_folder(folders, "inbox")
+        if folder is None:
+            raise fail(404, "Le dossier demandé est introuvable.")
+        return [(selector, folder["id"])]
+
+    if folder_id and ":" in folder_id:
+        account, local_id = folder_id.split(":", 1)
+        mailbox_id = positive_integer(account, "folder_id", MAX_MAILBOX_ID)
+        folders = await mail.folders(mailbox_id)
+        if select_folder(folders, jmap_id(local_id)) is None:
+            raise fail(404, "Le dossier demandé est introuvable.")
+        return [(mailbox_id, local_id)]
+
+    role = folder_id or "inbox"
+    if role not in FOLDER_NAMES:
+        raise fail(404, "Le dossier demandé est introuvable.")
+    rows = await mail.rows()
+    lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
+    sources = []
+    for mailbox_id, folders in zip(rows, lists):
+        folder = role_folder(folders, role)
+        if folder is not None:
+            sources.append((mailbox_id, folder["id"]))
+    return sources
+
+
+async def thread_candidates(
+    mail: MailContext,
+    mailbox_id: int,
+    folder_id: str,
+    search: str,
+    position: int,
+    count: int,
+) -> tuple[int, list[tuple[int, dict[str, Any]]]]:
+    client = await mail.client(mailbox_id)
+    total = None
+    query_state = None
+    ids: list[str] = []
+    while len(ids) < count:
+        result = await client.email_query(
+            folder_id,
+            search,
+            position + len(ids),
+            min(200, count - len(ids)),
+            calculate_total=total is None,
+        )
+        if total is None:
+            total = result["total"]
+            query_state = result["queryState"]
+        elif query_state != result["queryState"]:
+            raise JMAPError("stateMismatch")
+
+        batch = result["ids"]
+        if not batch:
+            break
+        ids.extend(batch)
+        if position + len(ids) >= total:
+            break
+
+    messages = await client.emails(ids, SUMMARY_PROPERTIES)
+    if len(messages) != len(ids):
+        raise JMAPError("stateMismatch")
+    return total, [(mailbox_id, messages[message_id]) for message_id in ids]
+
+
+def candidate_order(entry: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+    mailbox_id, message = entry
+    received = datetime.fromisoformat(message["receivedAt"].replace("Z", "+00:00"))
+    return -received.timestamp(), mailbox_id
+
+
+async def summaries(
+    mail: MailContext,
+    mailbox_id: int,
+    folder_id: str,
+    heads: list[dict[str, Any]],
+    *,
+    unified: bool,
+) -> dict[str, dict[str, Any]]:
+    client = await mail.client(mailbox_id)
+    threads = await client.threads([head["threadId"] for head in heads])
+    if len(threads) != len(heads):
+        raise JMAPError("stateMismatch")
+    members = await client.emails(
+        [message_id for thread in threads.values() for message_id in thread["emailIds"]],
+        ["id", "keywords", "hasAttachment", "mailboxIds"],
+    )
+    folder_names = {
+        folder["id"]: folder["name"]
+        for folder in await mail.folders(mailbox_id)
+        if folder.get("role") not in FOLDER_NAMES
+    }
+
+    result = {}
+    for head in heads:
+        thread_id = head["threadId"]
+        message_ids = threads[thread_id]["emailIds"]
+        if head["id"] not in message_ids or any(mid not in members for mid in message_ids):
+            raise JMAPError("stateMismatch")
+        messages = [members[message_id] for message_id in message_ids]
+        in_folder = [
+            message for message in messages
+            if (message.get("mailboxIds") or {}).get(folder_id)
+        ]
+        if not in_folder:
+            raise JMAPError("stateMismatch")
+
+        labels = set()
+        for message in messages:
+            labels.update(
+                folder_names[key] for key in (message.get("mailboxIds") or {})
+                if key in folder_names
+            )
+            labels.update(
+                key for key in (message.get("keywords") or {})
+                if not key.startswith("$")
+            )
+        result[thread_id] = {
+            "thread_id": f"{mailbox_id}:{thread_id}" if unified else thread_id,
+            "mailbox_id": mailbox_id,
+            "subject": head.get("subject") or "",
+            "snippet": head.get("preview") or "",
+            "from": sender(head),
+            "date": head["receivedAt"],
+            "is_unread": any(unread(message) for message in in_folder),
+            "is_starred": any(
+                (message.get("keywords") or {}).get("$flagged", False)
+                for message in in_folder
+            ),
+            "has_attachments": any(message.get("hasAttachment") for message in messages),
+            "message_count": len(message_ids),
+            "labels": sorted(labels, key=str.casefold),
+        }
+    return result
+
+
+@router.get("/threads")
+async def list_threads(
+    request: Request,
+    folder_id: str | None = None,
+    q: str = "",
+    page: str = "1",
+    limit: str = "30",
+    mail: MailContext = Depends(get_mail),
+):
+    selector = mailbox_selector(request)
+    page_number = positive_integer(page, "page", MAX_JMAP_INT)
+    page_size = positive_integer(limit, "limit", MAX_JMAP_INT)
+    offset = (page_number - 1) * page_size
+    if offset + page_size > MAX_JMAP_INT:
+        raise fail(422, "La page demandée dépasse la plage de pagination.")
+
+    sources = await thread_sources(mail, selector, folder_id)
+    merge_accounts = len(sources) > 1
+    position = 0 if merge_accounts else offset
+    count = offset + page_size if merge_accounts else page_size
+    batches = await parallel(*(
+        thread_candidates(mail, mailbox_id, local_id, q.strip(), position, count)
+        for mailbox_id, local_id in sources
+    ))
+    total = sum(batch_total for batch_total, _ in batches)
+    if merge_accounts:
+        merged = heapq.merge(*(entries for _, entries in batches), key=candidate_order)
+        chosen = list(islice(merged, offset, offset + page_size))
+    else:
+        chosen = batches[0][1] if batches else []
+
+    by_account = defaultdict(list)
+    for mailbox_id, head in chosen:
+        by_account[mailbox_id].append(head)
+
+    source_ids = dict(sources)
+    values = await parallel(*(
+        summaries(
+            mail, mailbox_id, source_ids[mailbox_id], heads, unified=selector == "all"
+        )
+        for mailbox_id, heads in by_account.items()
+    ))
+    grouped = dict(zip(by_account, values))
+    return {
+        "total": total,
+        "items": [
+            grouped[mailbox_id][head["threadId"]] for mailbox_id, head in chosen
+        ],
+    }
+
+
+def body_text(message: dict[str, Any], field: str) -> str:
+    values = message.get("bodyValues") or {}
+    return "\n".join(
+        values.get(part.get("partId"), {}).get("value", "")
+        for part in message.get(field) or []
+    )
+
+
+@router.get("/threads/{thread_id}")
+async def get_thread(
+    thread_id: str, request: Request, mail: MailContext = Depends(get_mail)
+):
+    selector = mailbox_selector(request)
+    local_id = thread_id
+    if ":" in thread_id:
+        owner, local_id = thread_id.split(":", 1)
+        mailbox_id = positive_integer(owner, "thread_id", MAX_MAILBOX_ID)
+        if selector != "all" and selector != mailbox_id:
+            raise fail(404, "Cette conversation est introuvable dans la boîte sélectionnée.")
+    elif selector != "all":
+        mailbox_id = selector
+    else:
+        raise fail(422, "Utilise l’identifiant de conversation fourni par la boîte unifiée.")
+
+    local_id = jmap_id(local_id)
+    client = await mail.client(mailbox_id)
+    thread = (await client.threads([local_id])).get(local_id)
+    if thread is None:
+        raise fail(404, "Cette conversation est introuvable.")
+
+    ids = thread["emailIds"]
+    messages = await client.emails(ids, DETAIL_PROPERTIES, bodies=True)
+    if not ids or len(messages) != len(ids):
+        raise JMAPError("stateMismatch")
+
+    items = []
+    for message_id in ids:
+        message = messages[message_id]
+        attachments = []
+        for part in message.get("attachments") or []:
+            if not part.get("blobId"):
+                continue
+            name = filename(part.get("name"))
+            mime = media_type(part.get("type"))
+            attachments.append({
+                "blob_id": mail.attachment_ref(mailbox_id, part["blobId"], name, mime),
+                "name": name,
+                "type": mime,
+                "size": part["size"],
+            })
+        items.append({
+            "id": message_id,
+            "from": sender(message),
+            "to": addresses(message.get("to")),
+            "cc": addresses(message.get("cc")),
+            "date": message.get("sentAt") or message["receivedAt"],
+            "html_body": body_text(message, "htmlBody"),
+            "text_body": body_text(message, "textBody"),
+            "is_unread": unread(message),
+            "attachments": attachments,
+        })
+    public_id = f"{mailbox_id}:{local_id}" if selector == "all" else local_id
+    return {
+        "thread_id": public_id,
+        "subject": messages[ids[0]].get("subject") or "",
+        "messages": items,
+    }
+
+
+def as_recipients(values: list[str], field: str) -> list[dict[str, str]]:
+    recipients = []
+    for value in values:
+        try:
+            address = Address(addr_spec=value.strip())
+            if not address.username or not address.domain:
+                raise ValueError
+        except ValueError as exc:
+            raise fail(422, f"Une adresse du champ {field} est invalide.") from exc
+        recipients.append({"email": address.addr_spec})
+    return recipients
+
+
+def form_compose(form: FormData) -> tuple[dict[str, Any], list[UploadFile]]:
+    payload: dict[str, Any] = {}
+    files = []
+    for field in form:
+        values = form.getlist(field)
+        if field in {"files", "file", "attachments"}:
+            if any(not isinstance(value, UploadFile) for value in values):
+                raise fail(422, "Une pièce jointe multipart est invalide.")
+            files.extend(values)
+            continue
+        if any(not isinstance(value, str) for value in values):
+            raise fail(422, f"Le champ {field} est invalide.")
+        if field in ARRAY_FIELDS:
+            if len(values) == 1 and values[0].lstrip().startswith("["):
+                try:
+                    values = json.loads(values[0])
+                except ValueError as exc:
+                    raise fail(422, f"Le champ {field} doit contenir une liste JSON valide.") from exc
+            payload[field] = values
+        elif len(values) != 1:
+            raise fail(422, f"Le champ {field} doit être fourni une seule fois.")
+        elif field in {"draft_id", "in_reply_to"} and values[0] in {"", "null"}:
+            payload[field] = None
+        else:
+            payload[field] = values[0]
+    return payload, files
+
+
+def parse_compose(payload: Any) -> Compose:
+    try:
+        if not isinstance(payload, dict):
+            raise ValueError
+        return Compose(**payload)
+    except (ValidationError, ValueError) as exc:
+        raise fail(422, "Le contenu du message est invalide.") from exc
+
+
+async def upload_file(
+    client: JMAPClient, file: UploadFile
+) -> tuple[dict[str, Any], str, str]:
+    async def chunks():
+        while chunk := await file.read(64 * 1024):
+            yield chunk
+
+    name = filename(file.filename)
+    mime = media_type(file.content_type)
+    result = await client.upload(chunks(), mime, file.size)
+    return result, name, mime
+
+
+def mime_part(blob_id: str, name: str, mime: str) -> dict[str, str]:
+    return {
+        "blobId": blob_id,
+        "name": name,
+        "type": mime,
+        "disposition": "attachment",
+    }
+
+
+async def prepare_message(
+    client: JMAPClient,
+    row: dict[str, Any],
+    body: Compose,
+    draft_folder: str,
+    attachments: list[dict[str, str]],
+    previous: dict[str, Any],
+) -> dict[str, Any]:
+    recipients = {field: as_recipients(getattr(body, field), field) for field in ("to", "cc", "bcc")}
+    message = {
+        "mailboxIds": {draft_folder: True},
+        "keywords": {"$draft": True, "$seen": True},
+        "from": [{"name": row["display_name"], "email": row["address"]}],
+        "subject": body.subject,
+        "htmlBody": [{"partId": "html", "type": "text/html"}],
+        "bodyValues": {"html": {"value": body.html_body}},
+        "attachments": attachments,
+    }
+    message.update({field: value for field, value in recipients.items() if value})
+    if body.in_reply_to is not None:
+        message_id = jmap_id(body.in_reply_to)
+        parent = (await client.emails([message_id], ["id", "messageId", "references"])).get(message_id)
+        if parent is None:
+            raise fail(404, "Le message auquel tu réponds est introuvable.")
+        parent_ids = parent.get("messageId") or []
+        if not parent_ids:
+            raise fail(422, "Le message d’origine ne contient pas d’identifiant de réponse.")
+        message["inReplyTo"] = [parent_ids[0]]
+        message["references"] = list(dict.fromkeys([*(parent.get("references") or []), parent_ids[0]]))
+    return message
+
+
+async def write_message(
+    request: Request,
+    mail: MailContext,
+    body: Compose,
+    files: list[UploadFile],
+    *,
+    send: bool,
+) -> dict[str, str]:
+    mailbox_id = mailbox_selector(request, body.mailbox_id, unified=False)
+    if send and not (body.to or body.cc or body.bcc):
+        raise fail(422, "Indique au moins un destinataire.")
+    if body.draft_id is not None:
+        jmap_id(body.draft_id)
+    if body.in_reply_to is not None:
+        jmap_id(body.in_reply_to)
+    for field in ("to", "cc", "bcc"):
+        as_recipients(getattr(body, field), field)
+
+    row = await mail.row(mailbox_id)
+    client = await mail.client(mailbox_id)
+    folders = await mail.folders(mailbox_id)
+    drafts = role_folder(folders, "drafts")
+    sent = role_folder(folders, "sent")
+    if drafts is None or (send and sent is None):
+        raise fail(502, "Stalwart doit fournir les dossiers Brouillons et Envoyés pour cette opération.")
+    identity_id = await client.identity_id(row["address"]) if send else None
+
+    async with mail.repository.serialize_draft(mailbox_id, body.draft_id):
+        previous, state = await client.get_draft(body.draft_id) if body.draft_id else ({}, None)
+        existing = {
+            part["blobId"]: part for part in previous.get("attachments") or []
+            if part.get("blobId")
+        }
+        attachments = []
+        for reference in body.attachment_ids:
+            _, blob_id, name, mime = mail.resolve_attachment(reference, mailbox_id)
+            if JMAP_ID.fullmatch(reference) and blob_id in existing:
+                name = filename(existing[blob_id].get("name"))
+                mime = media_type(existing[blob_id].get("type"))
+            attachments.append(mime_part(blob_id, name, mime))
+        for file in files:
+            uploaded, name, mime = await upload_file(client, file)
+            attachments.append(mime_part(uploaded["blobId"], name, mime))
+
+        message = await prepare_message(
+            client, row, body, drafts["id"], attachments, previous
+        )
+        new_id = await client.create_draft(message, if_in_state=state)
+
+        if send:
+            try:
+                await client.submit(new_id, identity_id, sent["id"])
+            except JMAPError as exc:
+                if not exc.uncertain:
+                    await client.discard_draft(new_id)
+                raise
+
+        if body.draft_id is not None:
+            await client.discard_draft(body.draft_id)
+
+    if send:
+        return {"message_id": new_id, "status": "sent"}
+    return {"draft_id": new_id, "status": "saved"}
+
+
+async def compose_request(request: Request, mail: MailContext, *, send: bool):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "application/json":
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise fail(422, "Le corps JSON est invalide.") from exc
+        return await write_message(request, mail, parse_compose(payload), [], send=send)
+
+    if content_type == "multipart/form-data":
+        async with request.form() as form:
+            payload, files = form_compose(form)
+            return await write_message(request, mail, parse_compose(payload), files, send=send)
+
+    raise fail(415, "Utilise application/json ou multipart/form-data.")
+
+
+@router.post("/send", status_code=201)
+async def send_message(request: Request, mail: MailContext = Depends(get_mail)):
+    return await compose_request(request, mail, send=True)
+
+
+@router.post("/drafts")
+async def save_draft(request: Request, mail: MailContext = Depends(get_mail)):
+    return await compose_request(request, mail, send=False)
+
+
+@router.patch("/messages/{message_id}", status_code=204)
+async def patch_message(
+    message_id: str,
+    body: MessagePatch,
+    request: Request,
+    mail: MailContext = Depends(get_mail),
+):
+    mailbox_id = mailbox_selector(request, body.mailbox_id, unified=False)
+    client = await mail.client(mailbox_id)
+    message_id = jmap_id(message_id)
+    patch: dict[str, Any] = {}
+    if body.is_unread is not None:
+        patch["keywords/$seen"] = None if body.is_unread else True
+    if body.is_starred is not None:
+        patch["keywords/$flagged"] = True if body.is_starred else None
+    if body.move_to_folder_id is not None:
+        folder_id = jmap_id(body.move_to_folder_id)
+        if select_folder(await mail.folders(mailbox_id), folder_id) is None:
+            raise fail(404, "Le dossier de destination est introuvable.")
+        patch["mailboxIds"] = {folder_id: True}
+    if not patch:
+        raise fail(422, "Indique au moins une modification du message.")
+    await client.patch_email(message_id, patch)
+    return Response(status_code=204)
+
+
+@router.post("/attachments")
+async def upload_attachment(request: Request, mail: MailContext = Depends(get_mail)):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise fail(415, "Utilise multipart/form-data pour déposer un fichier.")
+    async with request.form() as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile) or len(form.getlist("file")) != 1:
+            raise fail(422, "Ajoute un seul fichier au champ file.")
+        ids = form.getlist("mailbox_id")
+        if len(ids) > 1 or (ids and not isinstance(ids[0], str)):
+            raise fail(422, "Le champ mailbox_id est invalide.")
+        mailbox_id = mailbox_selector(request, ids[0] if ids else None, unified=False)
+        uploaded, name, mime = await upload_file(await mail.client(mailbox_id), file)
+        return {
+            "blob_id": mail.attachment_ref(mailbox_id, uploaded["blobId"], name, mime),
+            "name": name,
+            "size": uploaded["size"],
+        }
+
+
+class AttachmentResponse(StreamingResponse):
+    def __init__(self, upstream: httpx.Response, http: httpx.AsyncClient, name: str):
+        self.upstream = upstream
+        self.http = http
+        super().__init__(
+            upstream.aiter_bytes(),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
+            },
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await self.upstream.aclose()
+                finally:
+                    await self.http.aclose()
+
+
+@router.get("/attachments/{blob_id}")
+async def download_attachment(
+    blob_id: str, request: Request, repository: MailRepository = Depends(get_repository)
+):
+    selector = mailbox_selector(request)
+    http = http_client()
+    mail = MailContext(repository, http)
+    try:
+        mailbox_id, local_id, name, _ = mail.resolve_attachment(blob_id, selector)
+        client = await mail.client(mailbox_id)
+        upstream = await client.download(local_id, name)
+        return AttachmentResponse(upstream, http, name)
+    except BaseException:
+        with CancelScope(shield=True):
+            await http.aclose()
+        raise
+
+
+@router.patch("/accounts/{mailbox_id}/settings", status_code=204)
+async def patch_settings(
+    mailbox_id: str,
+    body: SettingsPatch,
+    repository: MailRepository = Depends(get_repository),
+):
+    account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
+    values = body.dict(exclude_unset=True)
+    if not values or any(value is None for value in values.values()):
+        raise fail(422, "Indique au moins un réglage avec une valeur non nulle.")
+    if "display_name" in values:
+        name = values["display_name"].strip()
+        if not name or not name.isprintable():
+            raise fail(422, "Le nom d’affichage est invalide.")
+        values["display_name"] = name
+    if "color_tag" in values and not re.fullmatch(r"#[0-9A-Fa-f]{6}", values["color_tag"]):
+        raise fail(422, "La couleur doit être au format #RRGGBB.")
+    await run_in_threadpool(repository.update_settings, account_id, values)
+    return Response(status_code=204)
