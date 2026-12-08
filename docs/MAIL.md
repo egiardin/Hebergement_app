@@ -567,6 +567,54 @@ Vérification : 5 tests d'intégration T10 dans `test_mail.py` (`reply_to` expos
 plusieurs destinataires et copies (À/Cc/Cci) transmis au `Email/set`, adresse invalide → 422,
 la pièce jointe d'origine rejoint le brouillon de transfert). `npm run build` vert.
 
+### 5.10 Sauvegarde et reprise des brouillons (T11 — livré)
+
+Aucune route nouvelle : la garantie serveur du lot 3 (`ifInState` + verrou
+`pg_advisory_xact_lock` par brouillon) reste la **référence de version** ; T11 apporte ce qui
+manquait côté client — reprise, sérialisation et états honnêtes.
+
+#### Identifiant stable et copie locale
+
+- **Identifiant d'application stable** (`compose-<n>`, `emptyCompose`) : une composition garde la
+  même clé tant qu'elle vit, même si l'identifiant JMAP du brouillon (`draftId`) change à chaque
+  enregistrement.
+- **Copie locale récupérable** (`lib/drafts.js`, `localStorage` `pierre.workspace.drafts`) :
+  écrite **avant** chaque aller-retour réseau, sous la clé d'application. Elle est **séparée de
+  la version confirmée par le serveur** (`draftId`) et survit au rechargement.
+- **Durée et purge** : `LOCAL_DRAFT_TTL_MS` = **7 jours**, purge **à la lecture**
+  (`listLocalDrafts`) des copies périmées ; purge immédiate après un **envoi réussi**
+  (`clearLocalDraft`).
+
+#### Sérialisation et réponses dans le désordre
+
+- Les enregistrements d'une **même composition** sont **sérialisés** : une édition pendant une
+  requête en vol déclenche un **nouvel enregistrement à la fin du premier**, jamais une requête
+  doublée (aucun brouillon résiduel).
+- Chaque requête porte un **jeton d'ordre** ; une réponse **tardive** est **ignorée** au lieu
+  d'écraser un état plus récent.
+- Un **409** (une autre sauvegarde a remplacé le brouillon — conflit, par exemple entre deux
+  onglets) passe la composition en état **« à reprendre »** : la copie locale est conservée, un
+  bouton **Reprendre** relance l'enregistrement.
+
+#### Rythme, fermeture et envoi
+
+- **Rythme du contrat** : autosauvegarde toutes les 10 s (`AUTOSAVE_MS`).
+- **Tentative immédiate** à la **réduction** et à la **fermeture** : `closeCompose` écrit la copie
+  locale avant de retirer la fenêtre.
+- **États visibles** : « Enregistrement… » (saving), « Enregistré » (saved), « à reprendre »
+  (conflict) ; toute édition de contenu après une confirmation repasse « à sauvegarder ».
+- **Envoi pendant une sauvegarde** : `sendCompose` **attend** l'enregistrement en vol, envoie avec
+  le `draftId` confirmé (le brouillon intermédiaire est bien remplacé), puis **purge la copie
+  locale** — une sauvegarde ancienne ne peut plus faire réapparaître le brouillon.
+- **Reprise au chargement** : les copies locales encore valides réapparaissent avec leur
+  identifiant stable, pour repartir de la dernière version écrite.
+
+Vérification : 2 tests d'intégration T11 dans `test_mail.py` (un envoi avec `draft_id` retire le
+brouillon confirmé et range une seule copie dans Envoyés ; deux enregistrements successifs
+remplacent le brouillon précédent — transport JMAP simulé étendu à `Identity/get` et
+`EmailSubmission/set` avec `onSuccessUpdateEmail`, identifiants de création uniques).
+`npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -590,7 +638,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | livré | éditeur multi-fenêtres (réduction, agrandissement, brouillon conservé à la fermeture), mise en forme (gras/italique/souligné/lien/listes, annuler/rétablir), texte simple ↔ HTML, collage de plusieurs destinataires (virgule/point-virgule/retour ligne), signature appliquée une seule fois à l'ouverture ; édition de la signature par adresse = T16 |
 | Répondre / répondre à tous | [1] | Réponse au bon message, `Reply-To` prioritaire, à tous = To+Cc dédupliqué sans adresses propres | `in_reply_to` → `Email/get`, `POST /mail/send` | T10 | livré | `Reply-To` exposé dans le détail de fil (`reply_to`) ; répondre à tous retire les identités de l'organisation et dédoublonne |
 | Transférer | [1] | Objet `Fwd:`, citation de l'original et pièces jointes d'origine repréparées | `POST /mail/send` (`attachment_ids`) | T10 | livré | la référence signée HMAC du fil est réutilisée telle quelle ; préfixe `Fwd:` ajouté une seule fois |
-| Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement (T11) |
+| Brouillons | contrat §5 | Identifiant stable, sauvegarde au rythme du contrat, états « enregistrement/enregistré/à reprendre », reprise après rechargement | `POST /mail/drafts` | T11 | livré | copie locale récupérable séparée de la version serveur (`localStorage`, TTL 7 j, purge à l'envoi), enregistrements sérialisés + jeton d'ordre, tentative immédiate à la réduction/fermeture, envoi qui attend la sauvegarde en vol ; conflit (409) → « à reprendre » |
 | Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression (T12) |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
@@ -711,4 +759,18 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   propres), `replySubject`, `textToHtml`, `quoteReply`, `quoteForward`. `ThreadReader.jsx` :
   boutons Répondre / Répondre à tous / Transférer (en-tête et carte). Tests : 5 intégration T10
   dans `test_mail.py` (58 passés) ; `npm run build` vert (54 modules).
+- **2026-12-08 (T11)** : sauvegarde et reprise des brouillons. Sans route nouvelle : la garantie
+  serveur (`ifInState` + verrou `pg_advisory_xact_lock` par brouillon, lot 3) reste la référence
+  de version ; T11 complète le client. `lib/drafts.js` (nouveau) : copie locale récupérable dans
+  `localStorage` (`pierre.workspace.drafts`), clé = identifiant d'application stable
+  (`compose-<n>`), **séparée de la version confirmée** (`draftId`), TTL 7 j, purge à la lecture
+  et après envoi réussi. `MailProvider.jsx` : référence synchrone des compositions,
+  enregistrements **sérialisés** par brouillon (jeton d'ordre → réponse tardive ignorée, édition
+  pendant une requête ⇒ reprise en fin de cycle), copie locale écrite avant chaque aller-retour,
+  **tentative immédiate à la réduction/fermeture**, **envoi qui attend la sauvegarde en vol** puis
+  purge la copie locale, **reprise au chargement**, conflit 409 → « à reprendre ».
+  `ComposeWindow.jsx` : états visibles « Enregistrement… / Enregistré / à reprendre » + bouton
+  Reprendre. Transport JMAP simulé étendu (`Identity/get`, `EmailSubmission/set` +
+  `onSuccessUpdateEmail`, identifiants de création uniques). Tests : 2 intégration T11 dans
+  `test_mail.py` (60 passés) ; `npm run build` vert (55 modules).
 

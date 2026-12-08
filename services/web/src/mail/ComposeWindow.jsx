@@ -159,7 +159,11 @@ export default function ComposeWindow({ compose }) {
         <button
           type="button"
           aria-label="Réduire la fenêtre"
-          onClick={() => updateCompose(compose.id, { minimized: true })}
+          onClick={() => {
+            updateCompose(compose.id, { htmlBody: readBody() });
+            saveCompose(compose.id);
+            updateCompose(compose.id, { minimized: true });
+          }}
           className="flex h-6 w-6 items-center justify-center rounded transition hover:bg-white/15"
         >
           <Icon.Chevron size={15} className="rotate-180" />
@@ -167,7 +171,10 @@ export default function ComposeWindow({ compose }) {
         <button
           type="button"
           aria-label="Fermer"
-          onClick={() => closeCompose(compose.id)}
+          onClick={() => {
+            updateCompose(compose.id, { htmlBody: readBody() });
+            closeCompose(compose.id);
+          }}
           className="flex h-6 w-6 items-center justify-center rounded transition hover:bg-white/15"
         >
           <Icon.Close size={15} />
@@ -338,9 +345,20 @@ export default function ComposeWindow({ compose }) {
           Enregistrer le brouillon
         </button>
 
-        <span className="ml-auto text-[11px] text-muted">
-          {compose.status === "saving" ? "Enregistrement…" : ""}
-          {compose.status === "error" ? compose.error : ""}
+        <span className="ml-auto flex items-center gap-2 text-[11px] text-muted">
+          {compose.status === "saving" ? <span>Enregistrement…</span> : null}
+          {compose.status === "saved" ? <span>Enregistré</span> : null}
+          {compose.status === "conflict" ? <span>{compose.error}</span> : null}
+          {compose.status === "conflict" ? (
+            <button
+              type="button"
+              onClick={onSave}
+              className="font-bold text-forest hover:underline"
+            >
+              Reprendre
+            </button>
+          ) : null}
+          {compose.status === "error" ? <span>{compose.error}</span> : null}
         </span>
       </footer>
     </div>

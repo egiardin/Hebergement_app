@@ -11,11 +11,19 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 
 import { api } from "../lib/api.js";
 import { parseRecipients } from "../lib/compose.js";
+import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
 
 const MailContext = createContext(null);
 
 const PAGE_SIZE = 30;
 let composeSeed = 0;
+
+/** Champs dont une modification marque la composition « à sauvegarder ». */
+const CONTENT_FIELDS = new Set(["to", "cc", "bcc", "subject", "htmlBody", "attachments"]);
+
+/** Message d'état « à reprendre » : une autre sauvegarde a remplacé ce brouillon. */
+const CONFLICT_MESSAGE =
+  "Ce brouillon a été modifié ailleurs — ta copie locale est conservée.";
 
 /**
  * Commandes métier uniques de la sélection, du menu de ligne, du menu clavier et
@@ -72,6 +80,17 @@ function signatureBlock(account) {
   return html ? `<p></p><div class="pw-signature">${html}</div>` : "";
 }
 
+/** Une composition a du contenu à sauvegarder si son corps, son objet ou ses
+ * destinataires ne sont pas vides (ou qu'une pièce jointe est présente). */
+function hasContent(compose) {
+  return Boolean(
+    (compose.htmlBody || "").trim() ||
+      (compose.subject || "").trim() ||
+      (compose.to || "").trim() ||
+      (compose.attachments || []).length
+  );
+}
+
 /** Décode un paramètre d'URL sans jamais lever d'exception. */
 function decodeParam(value) {
   if (!value) return null;
@@ -108,6 +127,10 @@ export function MailProvider({ children }) {
   const [loadingThread, setLoadingThread] = useState(false);
   const [error, setError] = useState("");
   const [composes, setComposes] = useState([]);
+  // Source de vérité synchrone des compositions (l'état React peut retarder
+  // d'un rendu) et suivi, par composition, des enregistrements en vol.
+  const composesRef = useRef([]);
+  const saveTrackers = useRef(new Map());
   const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState([]);
   const [undo, setUndo] = useState(null);
@@ -548,6 +571,12 @@ export function MailProvider({ children }) {
     }
   }, [undo]);
 
+  /** Remplace la liste des compositions en gardant la référence synchrone à jour. */
+  const replaceComposes = useCallback((next) => {
+    composesRef.current = next;
+    setComposes(next);
+  }, []);
+
   const openCompose = useCallback(
     (partial = {}) => {
       const mailboxId =
@@ -558,21 +587,40 @@ export function MailProvider({ children }) {
         ...partial,
         htmlBody: `${partial.htmlBody || ""}${signatureBlock(account)}`,
       };
-      setComposes((current) => [...current, compose]);
+      replaceComposes([...composesRef.current, compose]);
       return compose.id;
     },
-    [accounts, activeMailboxId]
+    [accounts, activeMailboxId, replaceComposes]
   );
 
-  const updateCompose = useCallback((id, patch) => {
-    setComposes((current) =>
-      current.map((compose) => (compose.id === id ? { ...compose, ...patch } : compose))
-    );
-  }, []);
+  const updateCompose = useCallback(
+    (id, patch) => {
+      replaceComposes(
+        composesRef.current.map((compose) => {
+          if (compose.id !== id) return compose;
+          const next = { ...compose, ...patch };
+          // Une édition de contenu après une confirmation repasse « à
+          // sauvegarder » : l'indicateur « Enregistré » ne doit pas mentir.
+          if (
+            compose.status === "saved" &&
+            Object.keys(patch).some((key) => CONTENT_FIELDS.has(key))
+          ) {
+            next.status = "idle";
+          }
+          return next;
+        })
+      );
+    },
+    [replaceComposes]
+  );
 
-  const closeCompose = useCallback((id) => {
-    setComposes((current) => current.filter((compose) => compose.id !== id));
-  }, []);
+  const removeCompose = useCallback(
+    (id) => {
+      saveTrackers.current.delete(id);
+      replaceComposes(composesRef.current.filter((compose) => compose.id !== id));
+    },
+    [replaceComposes]
+  );
 
   const composePayload = (compose) => ({
     mailbox_id: compose.mailboxId,
@@ -588,36 +636,97 @@ export function MailProvider({ children }) {
     attachment_ids: compose.attachments.map((item) => item.blobId ?? item.blob_id),
   });
 
-  /** Enregistre le brouillon (autosauvegarde et avant envoi). */
+  /**
+   * Enregistre le brouillon. Les enregistrements d'une même composition sont
+   * **sérialisés** : une édition survenue pendant une requête en vol déclenche
+   * un second enregistrement à la fin du premier, jamais une requête doublée.
+   * Chaque requête porte un **jeton d'ordre** : une réponse tardive est ignorée
+   * au lieu d'écraser un état plus récent (réponses réseau dans le désordre).
+   */
   const saveCompose = useCallback(
     async (id) => {
-      const compose = composes.find((item) => item.id === id);
-      if (!compose) return null;
-      updateCompose(id, { status: "saving", error: "" });
-      try {
-        const result = await api.post("/mail/drafts", composePayload(compose));
-        updateCompose(id, { status: "idle", draftId: result.draft_id });
-        return result.draft_id;
-      } catch (failure) {
-        updateCompose(id, {
-          status: "error",
-          error: failure?.detail || "Le brouillon n'a pas pu être enregistré.",
-        });
-        return null;
+      let tracker = saveTrackers.current.get(id);
+      if (!tracker) {
+        tracker = { inflight: null, pending: false, token: 0 };
+        saveTrackers.current.set(id, tracker);
       }
+      if (tracker.inflight) {
+        tracker.pending = true;
+        return tracker.inflight;
+      }
+
+      const run = async () => {
+        const compose = composesRef.current.find((item) => item.id === id);
+        if (!compose || !hasContent(compose)) return null;
+        // Copie locale récupérable écrite *avant* tout aller-retour : le texte
+        // survit à un échec réseau, à une réponse devancée ou à une fermeture.
+        saveLocalDraft(compose);
+        tracker.pending = false;
+        const token = (tracker.token += 1);
+        updateCompose(id, { status: "saving", error: "" });
+        try {
+          const result = await api.post("/mail/drafts", composePayload(compose));
+          if (tracker.token !== token) return result.draft_id; // réponse dépassée
+          updateCompose(id, { draftId: result.draft_id });
+          if (!composesRef.current.some((item) => item.id === id)) return result.draft_id;
+          if (tracker.pending) return run(); // édition pendant l'enregistrement
+          updateCompose(id, { status: "saved" });
+          return result.draft_id;
+        } catch (failure) {
+          if (tracker.token !== token) return null;
+          // Un 409 signale qu'une autre sauvegarde a remplacé ce brouillon :
+          // la copie locale est conservée et reste « à reprendre ».
+          const conflict = failure?.status === 409;
+          updateCompose(id, {
+            status: conflict ? "conflict" : "error",
+            error: conflict
+              ? CONFLICT_MESSAGE
+              : failure?.detail || "Le brouillon n'a pas pu être enregistré.",
+          });
+          return null;
+        }
+      };
+
+      tracker.inflight = run().finally(() => {
+        tracker.inflight = null;
+      });
+      return tracker.inflight;
     },
-    [composes, updateCompose]
+    [updateCompose]
   );
 
-  /** Envoie puis ferme la fenêtre ; en cas d'échec, le travail reste visible. */
+  /** Ferme la fenêtre après une tentative immédiate d'enregistrement. */
+  const closeCompose = useCallback(
+    (id) => {
+      saveCompose(id);
+      removeCompose(id);
+    },
+    [saveCompose, removeCompose]
+  );
+
+  /**
+   * Envoie puis ferme. Si un enregistrement est en vol, on l'attend d'abord pour
+   * envoyer avec le `draftId` confirmé : le brouillon intermédiaire est bien
+   * remplacé, et une réponse tardive ne peut plus le faire réapparaître.
+   */
   const sendCompose = useCallback(
     async (id) => {
-      const compose = composes.find((item) => item.id === id);
+      const tracker = saveTrackers.current.get(id);
+      if (tracker?.inflight) {
+        try {
+          await tracker.inflight;
+        } catch {
+          /* un échec de sauvegarde ne bloque pas l'envoi */
+        }
+      }
+      const compose = composesRef.current.find((item) => item.id === id);
       if (!compose) return false;
       updateCompose(id, { status: "sending", error: "" });
       try {
         await api.post("/mail/send", composePayload(compose));
-        closeCompose(id);
+        // Envoi réussi : la copie locale n'a plus rien à reprendre.
+        clearLocalDraft(id);
+        removeCompose(id);
         setReloadToken((token) => token + 1);
         return true;
       } catch (failure) {
@@ -628,20 +737,20 @@ export function MailProvider({ children }) {
         return false;
       }
     },
-    [composes, closeCompose, updateCompose]
+    [updateCompose, removeCompose]
   );
 
   const uploadAttachment = useCallback(
     async (id, file) => {
-      const compose = composes.find((item) => item.id === id);
+      const compose = composesRef.current.find((item) => item.id === id);
       if (!compose) return;
       const form = new FormData();
       form.append("file", file);
       form.append("mailbox_id", String(compose.mailboxId));
       try {
         const result = await api.postForm("/mail/attachments", form);
-        setComposes((current) =>
-          current.map((item) =>
+        replaceComposes(
+          composesRef.current.map((item) =>
             item.id === id
               ? { ...item, attachments: [...item.attachments, result] }
               : item
@@ -653,8 +762,44 @@ export function MailProvider({ children }) {
         });
       }
     },
-    [composes, updateCompose]
+    [replaceComposes, updateCompose]
   );
+
+  // Reprise au chargement : les copies locales encore valides réapparaissent,
+  // avec leur identifiant d'application stable, pour repartir de la dernière
+  // version écrite — confirmée par le serveur ou non.
+  const resumeRequested = useRef(false);
+  useEffect(() => {
+    if (resumeRequested.current) return;
+    resumeRequested.current = true;
+    const known = new Set(composesRef.current.map((item) => item.id));
+    const restored = listLocalDrafts()
+      .filter((entry) => !known.has(entry.id) && hasContent(entry))
+      .map((entry) => {
+        const match = /^compose-(\d+)$/.exec(entry.id);
+        if (match) composeSeed = Math.max(composeSeed, Number(match[1]));
+        return {
+          id: entry.id,
+          mailboxId: entry.mailboxId,
+          mode: entry.mode || "new",
+          to: entry.to || "",
+          cc: entry.cc || "",
+          bcc: entry.bcc || "",
+          showCc: Boolean(entry.showCc),
+          subject: entry.subject || "",
+          htmlBody: entry.htmlBody || "",
+          inReplyTo: entry.inReplyTo ?? null,
+          draftId: entry.draftId ?? null,
+          attachments: entry.attachments || [],
+          status: "idle",
+          error: "",
+          minimized: false,
+          maximized: false,
+          textMode: Boolean(entry.textMode),
+        };
+      });
+    if (restored.length) replaceComposes([...composesRef.current, ...restored]);
+  }, [replaceComposes]);
 
   const activeMailbox = useMemo(
     () => (activeMailboxId === "all" ? null : accounts.find((box) => box.id === activeMailboxId)),

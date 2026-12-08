@@ -69,6 +69,9 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "attachment_ids": [] }`
   - Réponse 201 : `{ "message_id": "m2", "status": "sent" }`
 - `POST /api/mail/drafts` -> sauvegarde ou met à jour un brouillon (auto-save 10s).
+  - Même body que `POST /api/mail/send`. `draft_id` (facultatif) remplace le brouillon précédent : l'identifiant d'application reste stable, le serveur en crée un nouveau et détruit l'ancien sous verrou (`ifInState`).
+  - Réponse 200 : `{ "draft_id": "m1", "status": "saved" }`
+  - **409** si une autre sauvegarde a remplacé le brouillon entre-temps (« La boîte a changé pendant l’opération. ») : le client conserve sa copie locale et repasse en « à reprendre ».
 - `PATCH /api/mail/messages/{message_id}`
   - Body : `{ "mailbox_id": 1, "is_unread": false, "is_starred": true, "move_to_folder_id": null }`
 - `POST /api/mail/messages/actions` — commande métier unique de la sélection, des menus et du fil (T08).

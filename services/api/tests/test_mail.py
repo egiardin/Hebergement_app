@@ -33,6 +33,7 @@ SESSION = {
     "capabilities": {
         "urn:ietf:params:jmap:core": {"maxObjectsInGet": 500, "maxSizeUpload": 50000000},
         "urn:ietf:params:jmap:mail": {},
+        "urn:ietf:params:jmap:submission": {},
     },
     "primaryAccounts": {"urn:ietf:params:jmap:mail": "c"},
     "apiUrl": "https://localhost:8443/jmap/",
@@ -337,14 +338,43 @@ def set_result(messages: list[dict], arguments: dict) -> dict:
     return updated
 
 
-def create_result(store: dict[str, list[dict]], principal: str, arguments: dict) -> dict:
+def create_result(store: dict[str, list[dict]], principal: str, arguments: dict,
+                  seq: list[int]) -> dict:
+    """Crée les messages (`Email/set create`) avec des identifiants uniques.
+
+    Un compteur partagé par principal évite deux créations successives — par
+    exemple deux enregistrements de brouillon — ne reçoivent le même identifiant.
+    """
     created = {}
     for key, payload in (arguments.get("create") or {}).items():
-        new_id = f"created-{key}"
+        seq[0] += 1
+        new_id = f"created-{seq[0]}"
         entry = {**payload, "id": new_id}
         store.setdefault(principal, []).append(entry)
         created[key] = {"id": new_id}
     return created
+
+
+def submission_set_result(store: dict[str, list[dict]], principal: str, arguments: dict,
+                          seq: list[int]) -> dict:
+    """Simule `EmailSubmission/set` : accepte la soumission et applique le rangement.
+
+    `onSuccessUpdateEmail` référence la soumission créée (`#submission`) ; le
+    correctif (dossier Envoyés, retrait du `$draft`, ajout de `$seen`) est appliqué
+    au message soumis, comme le ferait Stalwart.
+    """
+    created = {}
+    for key, payload in (arguments.get("create") or {}).items():
+        seq[0] += 1
+        created[key] = {"id": f"submission-{seq[0]}"}
+        patch = (arguments.get("onSuccessUpdateEmail") or {}).get(f"#{key}")
+        email_id = payload.get("emailId")
+        if not email_id or not patch:
+            continue
+        for message in store.get(principal, []):
+            if message.get("id") == email_id:
+                apply_patch(message, patch)
+    return {"created": created}
 
 
 def destroy_result(store: dict[str, list[dict]], principal: str, arguments: dict) -> list:
@@ -433,6 +463,8 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     failing = failing or set()
     labels = labels if labels is not None else {}
     seq = [0]
+    email_seq = [0]
+    submission_seq = [0]
 
     def handler(request: httpx.Request) -> httpx.Response:
         log.append(request)
@@ -444,6 +476,10 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
         payload = json.loads(request.content)
         method, arguments, _ = payload["methodCalls"][0]
         messages = store.get(principal, [])
+        if method == "Identity/get":
+            return jmap_ok("Identity/get", {
+                "accountId": "c", "list": [{"id": "identity-1", "email": principal}],
+            })
         if method == "Mailbox/get":
             listing = mailbox_list(messages) + labels.get(principal, [])
             return jmap_ok("Mailbox/get", {"accountId": "c", "list": listing})
@@ -465,10 +501,15 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
         if method == "Email/set":
             result = {"accountId": "c", "updated": set_result(messages, arguments)}
             if arguments.get("create"):
-                result["created"] = create_result(store, principal, arguments)
+                result["created"] = create_result(store, principal, arguments, email_seq)
             if arguments.get("destroy"):
                 result["destroyed"] = destroy_result(store, principal, arguments)
             return jmap_ok("Email/set", result)
+        if method == "EmailSubmission/set":
+            return jmap_ok("EmailSubmission/set", {
+                "accountId": "c",
+                **submission_set_result(store, principal, arguments, submission_seq),
+            })
         return httpx.Response(500)
 
     return httpx.MockTransport(handler)
@@ -1569,3 +1610,76 @@ def test_forward_carries_the_original_attachment(mail_app):
         {"blobId": "blob-1", "name": "devis.pdf", "type": "application/pdf",
          "disposition": "attachment"}
     ]
+
+
+# --- T11 : sauvegarde et reprise des brouillons ------------------------------
+
+def draft_ids(store: dict[str, list[dict]], principal: str) -> list[str]:
+    """Identifiants des messages encore marqués `$draft` pour une boîte."""
+    return [
+        message["id"]
+        for message in store.get(principal, [])
+        if (message.get("keywords") or {}).get("$draft")
+    ]
+
+
+def test_sending_a_draft_discards_the_saved_copy(mail_app):
+    """Après un envoi réussi, le brouillon confirmé est retiré : une sauvegarde
+    ancienne (ici déjà enregistrée) ne fait pas réapparaître le brouillon."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+
+    saved = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Brouillon",
+        "html_body": "<p>premier jet</p>",
+    })
+    assert saved.status_code == 200
+    draft_id = saved.json()["draft_id"]
+    assert draft_ids(store, CONTACT) == [draft_id]
+
+    sent = client.post("/api/mail/send", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Brouillon",
+        "html_body": "<p>version finale</p>",
+        "draft_id": draft_id,
+    })
+    assert sent.status_code == 201
+    assert sent.json()["status"] == "sent"
+
+    # Plus aucun brouillon, et un seul message rangé dans les Envoyés.
+    assert draft_ids(store, CONTACT) == []
+    sent_box = [
+        message
+        for message in store[CONTACT]
+        if "f-sent" in (message.get("mailboxIds") or {})
+    ]
+    assert len(sent_box) == 1
+    assert sent_box[0]["id"] == sent.json()["message_id"]
+
+
+def test_each_draft_save_replaces_the_previous_one(mail_app):
+    """L'identifiant d'application reste stable : chaque enregistrement remplace
+    le brouillon précédent, qui ne s'accumule pas côté serveur."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+
+    first = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "to": ["bob@ex.fr"],
+        "subject": "Note",
+        "html_body": "<p>v1</p>",
+    }).json()["draft_id"]
+    second = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "to": ["bob@ex.fr"],
+        "subject": "Note",
+        "html_body": "<p>v2</p>",
+        "draft_id": first,
+    }).json()["draft_id"]
+
+    assert first != second
+    assert draft_ids(store, CONTACT) == [second]
+
