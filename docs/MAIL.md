@@ -676,6 +676,45 @@ téléchargement, nom accentué, fichier vide, 413 fichier, 413 Stalwart, 502 in
 autre boîte, `inline` sélectif, deux noms identiques, 413 total, image incorporée `cid`,
 exposition `cid`/`inline`/`size`). `npm run build` vert.
 
+### 5.12 Envoi unique et état honnête (T13 — livré)
+
+#### Clé d'idempotence et trace durable
+
+- Un envoi porte une `client_key` **stable par intention**, fournie par le client. Le serveur en
+  dérive un `Message-ID` déterministe `<client_key@domaine>`, posé sur le message à la création
+  (`header:Message-ID:asMessageIds`, RFC 8621 §4.6 — la propriété `messageId` est immuable). C'est la
+  **trace durable** de la soumission.
+- Avant **toute** nouvelle soumission, le serveur **réconcilie** : `Email/query` (filtre
+  `header:Message-ID`) retrouve un message portant cette trace. Encore `$draft` ⇒ la soumission
+  précédente n'a pas abouti et est reprise sur **ce** message ; déjà rangé dans Envoyés ⇒ l'envoi est
+  confirmé (`accepted`). Jamais de seconde remise aveugle.
+- Les envois d'une même intention sont **sérialisés** (verrou `pg_advisory_xact_lock` sur la trace) :
+  double clic et double onglet ne créent pas deux messages. Le client ajoute une garde (`sendTrackers`)
+  qui ne relance pas un envoi déjà en vol.
+
+#### États et validation serveur
+
+- États distincts : brouillon (`saved`), en cours (`sending`), **accepté par le serveur** (`accepted`,
+  201), échec (`error`), **incertain** (`uncertain`, 202).
+- Validation serveur : destinataires (**422** si une adresse est invalide) et identité d'envoi
+  (**422** si aucune `Identity` ne correspond à l'adresse de la boîte — identité absente, non panne
+  passagère).
+- **202 incertain** : réponse perdue, timeout ou 5xx alors que l'acceptation est possible. Le message
+  et sa trace restent en place ; l'interface l'annonce honnêtement (« a peut-être été accepté ») avec
+  l'action « Revérifier l'envoi » qui rejoue la **même** intention (réconciliation).
+
+#### Rejet ultérieur par le relais (DSN)
+
+- Un rejet par le relais **après** acceptation (rebond asynchrone, DSN) **n'est pas** traité dans ce
+  lot : à ce stade la remise est engagée au niveau SMTP ; le rejet arrive ensuite dans la boîte de
+  l'expéditeur (message de rebond), pas dans la réponse HTTP. La réponse `accepted` ne concerne donc
+  que l'acceptation par le serveur, jamais la livraison finale. Le suivi des DSN (état « rejeté ») est
+  reporté (T20).
+
+Vérification : 6 tests d'intégration T13 dans `test_mail.py` (clé manquante ⇒ 422, une seule remise
+par intention, incertain 202 sans rejeu, réconciliation après incertain, identité absente ⇒ 422,
+destinataire invalide ⇒ 422) ; filtre `header` simulé dans le transport de test. `npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -701,7 +740,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Transférer | [1] | Objet `Fwd:`, citation de l'original et pièces jointes d'origine repréparées | `POST /mail/send` (`attachment_ids`) | T10 | livré | la référence signée HMAC du fil est réutilisée telle quelle ; préfixe `Fwd:` ajouté une seule fois |
 | Brouillons | contrat §5 | Identifiant stable, sauvegarde au rythme du contrat, états « enregistrement/enregistré/à reprendre », reprise après rechargement | `POST /mail/drafts` | T11 | livré | copie locale récupérable séparée de la version serveur (`localStorage`, TTL 7 j, purge à l'envoi), enregistrements sérialisés + jeton d'ordre, tentative immédiate à la réduction/fermeture, envoi qui attend la sauvegarde en vol ; conflit (409) → « à reprendre » |
 | Pièces jointes | contrat §5 | Upload (multi-fichiers, glisser-déposer), retrait, progression, annulation/reprise, aperçu (image/PDF/texte), téléchargement, images incorporées, limites fichier/total | `POST/GET /mail/attachments`, `inline_ids` | T12 | livré | dépôt asynchrone (progression réelle, annulation/reprise), aperçu sûr en surcouche, téléchargement authentifié, `cid:` résolu au fil, 413 nommant la limite, envoi qui attend les dépôts |
-| Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
+| Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | livré | `client_key` + trace `Message-ID`, réconciliation avant resoumission ; DSN reporté (T20) |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
 | Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
 | Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | — |

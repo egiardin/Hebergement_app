@@ -67,12 +67,15 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - `reply_to` : en-tête `Reply-To` du message résolu côté serveur (`[]` s'il est absent). Le client l'utilise en priorité sur `from` pour adresser une réponse.
   - `cid` + `inline` : une pièce jointe incorporée porte son `cid` (identifiant `Content-ID`) et `inline: true` ; le client résout alors les `src="cid:<cid>"` du corps vers cette pièce (T12). `inline` vaut `false` pour une pièce jointe classique.
 - `POST /api/mail/send`
-  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "attachment_ids": [], "inline_ids": [] }`
+  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "client_key": "uuid", "attachment_ids": [], "inline_ids": [] }`
   - `inline_ids` : sous-ensemble de `attachment_ids` inséré dans le corps (`disposition: inline`, référencé par `cid:` dans le HTML) plutôt qu'en pièce jointe classique (T12).
   - Limites de transport : **413** si un fichier dépasse `MAIL_MAX_ATTACHMENT_BYTES` ou si le total dépasse `MAIL_MAX_ATTACHMENTS_BYTES` (défaut 50 Mo). Le message d'erreur nomme la limite (« Le message dépasse 50 Mo… »).
-  - Réponse 201 : `{ "message_id": "m2", "status": "sent" }`
+  - `client_key` : clé d'idempotence **stable par intention d'envoi**, fournie par le client (obligatoire pour un envoi ; laisser vide ou invalide → **422**). Le serveur en dérive un `Message-ID` déterministe, trace durable de la soumission : deux envois portant la **même** clé ne produisent qu'**une seule remise** — un rejeu retrouve le message au lieu d'en créer un second.
+  - Validation serveur : destinataires (**422** si une adresse est invalide) et identité d'envoi (**422** si aucune `Identity` ne correspond à l'adresse de la boîte — identité absente, et non panne passagère).
+  - Réponse 201 : `{ "message_id": "m2", "status": "accepted" }` — accepté par le serveur (remise engagée, dossier Envoyés renseigné).
+  - **202** `{ "message_id": "m2", "status": "uncertain", "detail": "L’envoi n’a pas pu être confirmé…" }` : issue **incertaine** (réponse perdue après acceptation, timeout, 5xx). Le message et sa trace sont **conservés**. Un nouvel envoi de la **même** `client_key` est **réconcilié** avant toute soumission (jamais de seconde remise aveugle) : il resoumet le message en attente ou confirme l'acceptation.
 - `POST /api/mail/drafts` -> sauvegarde ou met à jour un brouillon (auto-save 10s).
-  - Même body que `POST /api/mail/send`. `draft_id` (facultatif) remplace le brouillon précédent : l'identifiant d'application reste stable, le serveur en crée un nouveau et détruit l'ancien sous verrou (`ifInState`).
+  - Même body que `POST /api/mail/send` (`client_key` accepté mais ignoré pour un brouillon). `draft_id` (facultatif) remplace le brouillon précédent : l'identifiant d'application reste stable, le serveur en crée un nouveau et détruit l'ancien sous verrou (`ifInState`).
   - Réponse 200 : `{ "draft_id": "m1", "status": "saved" }`
   - **409** si une autre sauvegarde a remplacé le brouillon entre-temps (« La boîte a changé pendant l’opération. ») : le client conserve sa copie locale et repasse en « à reprendre ».
 - `PATCH /api/mail/messages/{message_id}`

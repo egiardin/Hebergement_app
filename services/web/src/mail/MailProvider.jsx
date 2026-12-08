@@ -22,9 +22,25 @@ let attachmentSeed = 0;
 /** Champs dont une modification marque la composition « à sauvegarder ». */
 const CONTENT_FIELDS = new Set(["to", "cc", "bcc", "subject", "htmlBody", "attachments"]);
 
+/**
+ * Clé d'idempotence d'envoi, propre à une intention. Le serveur en dérive un
+ * `Message-ID` déterministe : une même clé rejouée ne produit qu'une remise.
+ */
+function newClientKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `send-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 /** Message d'état « à reprendre » : une autre sauvegarde a remplacé ce brouillon. */
 const CONFLICT_MESSAGE =
   "Ce brouillon a été modifié ailleurs — ta copie locale est conservée.";
+
+/** Message d'état **incertain** : l'envoi a peut-être abouti (réponse perdue). */
+const UNCERTAIN_MESSAGE =
+  "L’envoi n’a pas pu être confirmé : il a peut-être été accepté. " +
+  "Vérifie les messages envoyés avant de réessayer.";
 
 /**
  * Commandes métier uniques de la sélection, du menu de ligne, du menu clavier et
@@ -63,6 +79,9 @@ function emptyCompose(mailboxId) {
     htmlBody: "",
     inReplyTo: null,
     draftId: null,
+    // Clé d'idempotence **stable par intention d'envoi** : elle identifie cet
+    // envoi côté serveur et empêche une seconde remise en cas de rejeu.
+    clientKey: newClientKey(),
     attachments: [],
     status: "idle",
     error: "",
@@ -159,6 +178,9 @@ export function MailProvider({ children }) {
   // d'un rendu) et suivi, par composition, des enregistrements en vol.
   const composesRef = useRef([]);
   const saveTrackers = useRef(new Map());
+  // Envoi en vol par composition : un second clic (ou un double onglet) réutilise
+  // la même intention au lieu de lancer une seconde requête.
+  const sendTrackers = useRef(new Map());
   // Dépôts de pièces jointes en vol, par clé de pièce jointe : permet
   // l'annulation (AbortController) et l'attente avant envoi.
   const uploadsRef = useRef(new Map());
@@ -649,6 +671,7 @@ export function MailProvider({ children }) {
   const removeCompose = useCallback(
     (id) => {
       saveTrackers.current.delete(id);
+      sendTrackers.current.delete(id);
       replaceComposes(composesRef.current.filter((compose) => compose.id !== id));
     },
     [replaceComposes]
@@ -670,6 +693,8 @@ export function MailProvider({ children }) {
       html_body: compose.htmlBody,
       in_reply_to: compose.inReplyTo,
       draft_id: compose.draftId,
+      // Clé stable par intention : le serveur garantit une seule remise par clé.
+      client_key: compose.clientKey,
       // Les pièces jointes téléversées portent `blob_id` ; celles reprises d'un
       // transfert portent `blobId` : les deux références sont acceptées par l'API.
       attachment_ids: ready.map((item) => item.blob_id ?? item.blobId),
@@ -756,46 +781,66 @@ export function MailProvider({ children }) {
    */
   const sendCompose = useCallback(
     async (id) => {
-      const tracker = saveTrackers.current.get(id);
-      if (tracker?.inflight) {
-        try {
-          await tracker.inflight;
-        } catch {
-          /* un échec de sauvegarde ne bloque pas l'envoi */
+      // Un envoi déjà en vol pour cette composition n'est jamais relancé : un clic
+      // suivant (double clic, double onglet) attend le même résultat.
+      const inflight = sendTrackers.current.get(id);
+      if (inflight) return inflight;
+
+      const run = async () => {
+        const tracker = saveTrackers.current.get(id);
+        if (tracker?.inflight) {
+          try {
+            await tracker.inflight;
+          } catch {
+            /* un échec de sauvegarde ne bloque pas l'envoi */
+          }
         }
-      }
-      const pending = [...uploadsRef.current.values()]
-        .filter((entry) => entry.composeId === id)
-        .map((entry) => entry.promise);
-      if (pending.length) {
+        const pending = [...uploadsRef.current.values()]
+          .filter((entry) => entry.composeId === id)
+          .map((entry) => entry.promise);
+        if (pending.length) {
+          updateCompose(id, { status: "sending", error: "" });
+          await Promise.allSettled(pending);
+        }
+        const compose = composesRef.current.find((item) => item.id === id);
+        if (!compose) return false;
+        const blocked = (compose.attachments || []).find((item) => !attachmentReady(item));
+        if (blocked) {
+          updateCompose(id, {
+            status: "error",
+            error: "Une pièce jointe est en cours, en échec ou annulée : relance-la, annule-la ou retire-la.",
+          });
+          return false;
+        }
         updateCompose(id, { status: "sending", error: "" });
-        await Promise.allSettled(pending);
-      }
-      const compose = composesRef.current.find((item) => item.id === id);
-      if (!compose) return false;
-      const blocked = (compose.attachments || []).find((item) => !attachmentReady(item));
-      if (blocked) {
-        updateCompose(id, {
-          status: "error",
-          error: "Une pièce jointe est en cours, en échec ou annulée : relance-la, annule-la ou retire-la.",
-        });
-        return false;
-      }
-      updateCompose(id, { status: "sending", error: "" });
-      try {
-        await api.post("/mail/send", composePayload(compose));
-        // Envoi réussi : la copie locale n'a plus rien à reprendre.
-        clearLocalDraft(id);
-        removeCompose(id);
-        setReloadToken((token) => token + 1);
-        return true;
-      } catch (failure) {
-        updateCompose(id, {
-          status: "error",
-          error: failure?.detail || "L'envoi a échoué. Ton message est conservé.",
-        });
-        return false;
-      }
+        try {
+          const result = await api.post("/mail/send", composePayload(compose));
+          // Issue incertaine (202) : le message a peut-être été accepté. On garde
+          // la composition et sa copie locale pour réconcilier — jamais un rejeu.
+          if (result && result.status === "uncertain") {
+            updateCompose(id, {
+              status: "uncertain",
+              error: result.detail || UNCERTAIN_MESSAGE,
+            });
+            return false;
+          }
+          // Envoi accepté : la copie locale n'a plus rien à reprendre.
+          clearLocalDraft(id);
+          removeCompose(id);
+          setReloadToken((token) => token + 1);
+          return true;
+        } catch (failure) {
+          updateCompose(id, {
+            status: "error",
+            error: failure?.detail || "L'envoi a échoué. Ton message est conservé.",
+          });
+          return false;
+        }
+      };
+
+      const promise = run().finally(() => sendTrackers.current.delete(id));
+      sendTrackers.current.set(id, promise);
+      return promise;
     },
     [updateCompose, removeCompose]
   );
@@ -969,6 +1014,7 @@ export function MailProvider({ children }) {
           htmlBody: entry.htmlBody || "",
           inReplyTo: entry.inReplyTo ?? null,
           draftId: entry.draftId ?? null,
+          clientKey: entry.clientKey || newClientKey(),
           attachments: (entry.attachments || []).map(asAttachment),
           status: "idle",
           error: "",

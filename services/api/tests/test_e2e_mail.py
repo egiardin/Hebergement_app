@@ -113,6 +113,8 @@ async def _scenario() -> None:
             "subject": reply_subject,
             "html_body": reply_html,
             "in_reply_to": message_id,
+            # Clé d'idempotence propre à cette exécution : un seul envoi attendu.
+            "client_key": f"e2e-{uuid.uuid4().hex}",
         }
         draft = await api.post("/api/mail/drafts", json=compose, headers=_headers(token))
         assert draft.status_code == 200, draft.text
@@ -137,7 +139,7 @@ async def _scenario() -> None:
             headers=_headers(token),
         )
         assert submitted.status_code == 201, submitted.text
-        assert submitted.json()["status"] == "sent"
+        assert submitted.json()["status"] == "accepted"
 
         # 5) Rechargement : le fil envoyé, l'expéditeur d'origine, une seule copie.
         sent_listing = await _threads(api, token, mailbox_id, sent)

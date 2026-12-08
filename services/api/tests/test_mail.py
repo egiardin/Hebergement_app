@@ -253,6 +253,15 @@ def matches_filter(message: dict, condition: dict) -> bool:
             address_haystack(message, "from", "to", "cc", "bcc"),
         )).casefold()
         return condition["text"].casefold() in haystack
+    if "header" in condition:
+        name, value = condition["header"][0], condition["header"][1]
+        prefix = f"header:{name}:"
+        for key, stored in message.items():
+            if key.startswith(prefix):
+                values = stored if isinstance(stored, list) else [stored]
+                if value in values:
+                    return True
+        return False
     raise AssertionError(f"filtre non simulé : {condition}")
 
 
@@ -349,7 +358,14 @@ def create_result(store: dict[str, list[dict]], principal: str, arguments: dict,
     for key, payload in (arguments.get("create") or {}).items():
         seq[0] += 1
         new_id = f"created-{seq[0]}"
-        entry = {**payload, "id": new_id}
+        # Un message créé reste interrogeable (`Email/query` le trie) : on lui
+        # donne comme Stalwart une date de réception et un fil.
+        entry = {
+            **payload,
+            "id": new_id,
+            "receivedAt": "2026-12-09T00:00:00Z",
+            "threadId": f"t-{new_id}",
+        }
         store.setdefault(principal, []).append(entry)
         created[key] = {"id": new_id}
     return created
@@ -451,13 +467,19 @@ def mailbox_set_result(store: list[dict], messages: list[dict], seq: list[int],
 
 def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = None,
                    records: list | None = None,
-                   labels: dict[str, list[dict]] | None = None) -> httpx.MockTransport:
+                   labels: dict[str, list[dict]] | None = None,
+                   submission_status: int | None = None,
+                   submissions: list | None = None) -> httpx.MockTransport:
     """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
 
     `failing` nomme les adresses injoignables : leurs requêtes lèvent une erreur
     de connexion, ce qui permet d'éprouver l'indisponibilité partielle.
     `labels` porte les libellés mutables d'une boîte (`Mailbox/set`), créés au fil
     du test comme le ferait Stalwart.
+    `submission_status` force le code HTTP de `EmailSubmission/set` : une erreur
+    5xx simule une issue **incertaine** (le serveur a peut-être accepté).
+    `submissions` recueille les messages *effectivement* soumis (une remise
+    acceptée) : c'est le compteur des remises.
     """
     log = records if records is not None else []
     failing = failing or set()
@@ -506,10 +528,13 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
                 result["destroyed"] = destroy_result(store, principal, arguments)
             return jmap_ok("Email/set", result)
         if method == "EmailSubmission/set":
-            return jmap_ok("EmailSubmission/set", {
-                "accountId": "c",
-                **submission_set_result(store, principal, arguments, submission_seq),
-            })
+            if submission_status is not None:
+                return httpx.Response(submission_status)
+            result = submission_set_result(store, principal, arguments, submission_seq)
+            if submissions is not None:
+                for item in (arguments.get("create") or {}).values():
+                    submissions.append(item.get("emailId"))
+            return jmap_ok("EmailSubmission/set", {"accountId": "c", **result})
         return httpx.Response(500)
 
     return httpx.MockTransport(handler)
@@ -1657,9 +1682,10 @@ def test_sending_a_draft_discards_the_saved_copy(mail_app):
         "subject": "Brouillon",
         "html_body": "<p>version finale</p>",
         "draft_id": draft_id,
+        "client_key": "intent-draft",
     })
     assert sent.status_code == 201
-    assert sent.json()["status"] == "sent"
+    assert sent.json()["status"] == "accepted"
 
     # Plus aucun brouillon, et un seul message rangé dans les Envoyés.
     assert draft_ids(store, CONTACT) == []
@@ -1694,6 +1720,154 @@ def test_each_draft_save_replaces_the_previous_one(mail_app):
 
     assert first != second
     assert draft_ids(store, CONTACT) == [second]
+
+
+# --- T13 : envoi unique et état honnête --------------------------------------
+
+def sent_messages(store: dict[str, list[dict]], principal: str) -> list[dict]:
+    """Messages rangés dans les Envoyés d'une boîte."""
+    return [
+        message
+        for message in store.get(principal, [])
+        if "f-sent" in (message.get("mailboxIds") or {})
+    ]
+
+
+def test_sending_requires_an_idempotency_key(mail_app):
+    """Sans clé d'idempotence, l'envoi est refusé : le serveur ne peut alors pas
+    garantir qu'un réessai ne produira pas une seconde remise."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Sans clé",
+        "html_body": "<p>x</p>",
+    })
+    assert response.status_code == 422
+    assert store[CONTACT] == []
+
+
+def test_send_rejects_an_invalid_recipient(mail_app):
+    """Un destinataire invalide est refusé côté serveur, avant toute création."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json={
+        "mailbox_id": 1,
+        "to": ["pas-une-adresse"],
+        "subject": "x",
+        "html_body": "",
+        "client_key": "intent-bad-recipient",
+    })
+    assert response.status_code == 422
+    assert store[CONTACT] == []
+
+
+def test_one_intent_is_delivered_once(mail_app):
+    """La même intention (même clé) envoyée deux fois ne produit qu'une remise et
+    une seule copie dans Envoyés : le rejeu est réconcilié, pas rejoué."""
+    store = {CONTACT: []}
+    submissions: list = []
+    client = mail_app.install(mail_transport(store, submissions=submissions))
+    body = {
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Unique",
+        "html_body": "<p>x</p>",
+        "client_key": "intent-1",
+    }
+    first = client.post("/api/mail/send", json=body)
+    assert first.status_code == 201
+    assert first.json()["status"] == "accepted"
+
+    second = client.post("/api/mail/send", json=body)
+    assert second.status_code == 201
+    assert second.json()["status"] == "accepted"
+    assert second.json()["message_id"] == first.json()["message_id"]
+
+    assert len(submissions) == 1
+    assert len(sent_messages(store, CONTACT)) == 1
+
+
+def test_uncertain_submission_is_reported_without_blind_resend(mail_app):
+    """Une soumission non confirmée (5xx) rend un état incertain (202) et garde la
+    trace : le message reste en place, prêt à être réconcilié."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store, submission_status=500))
+    response = client.post("/api/mail/send", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Incertain",
+        "html_body": "<p>x</p>",
+        "client_key": "intent-uncertain",
+    })
+    assert response.status_code == 202
+    body = response.json()
+    assert body["status"] == "uncertain"
+    assert body["message_id"]
+    assert draft_ids(store, CONTACT) == [body["message_id"]]
+
+
+def test_uncertain_intent_is_reconciled_on_next_attempt(mail_app):
+    """Après un incertain, un nouvel essai de la même intention réconcilie l'état :
+    le message en attente est soumis (une seule remise), jamais dupliqué."""
+    store = {CONTACT: []}
+    submissions: list = []
+    flaky = {"fail": True}
+    inner = mail_transport(store, submissions=submissions)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if flaky["fail"] and request.method == "POST":
+            names = [name for name, _, _ in json.loads(request.content)["methodCalls"]]
+            if "EmailSubmission/set" in names:
+                return httpx.Response(500)
+        return inner.handler(request)
+
+    client = mail_app.install(httpx.MockTransport(handler))
+    body = {
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Reprise",
+        "html_body": "<p>x</p>",
+        "client_key": "intent-resume",
+    }
+    first = client.post("/api/mail/send", json=body)
+    assert first.status_code == 202
+
+    flaky["fail"] = False
+    second = client.post("/api/mail/send", json=body)
+    assert second.status_code == 201
+    assert second.json()["status"] == "accepted"
+    assert second.json()["message_id"] == first.json()["message_id"]
+
+    assert len(submissions) == 1
+    assert len(sent_messages(store, CONTACT)) == 1
+    assert draft_ids(store, CONTACT) == []
+
+
+def test_missing_sending_identity_is_reported_as_unprocessable(mail_app):
+    """Aucune identité d'envoi pour cette adresse : 422 (contenu inexploitable),
+    pas une panne passagère que le réessai ferait disparaître."""
+    store = {CONTACT: []}
+    inner = mail_transport(store)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            name = json.loads(request.content)["methodCalls"][0][0]
+            if name == "Identity/get":
+                return jmap_ok("Identity/get", {"accountId": "c", "list": []})
+        return inner.handler(request)
+
+    client = mail_app.install(httpx.MockTransport(handler))
+    response = client.post("/api/mail/send", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Sans identité",
+        "html_body": "<p>x</p>",
+        "client_key": "intent-no-identity",
+    })
+    assert response.status_code == 422
+    assert store[CONTACT] == []
 
 
 # --- T12 : pièces jointes de bout en bout ------------------------------------
@@ -1858,6 +2032,7 @@ def test_total_attachment_limit_is_enforced_at_save(mail_app, monkeypatch):
         "subject": "Trop lourd",
         "html_body": "<p>x</p>",
         "attachment_ids": references,
+        "client_key": "intent-heavy",
     })
     assert response.status_code == 413
     assert "total" in response.json()["detail"]

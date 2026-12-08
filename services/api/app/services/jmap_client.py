@@ -339,6 +339,29 @@ class JMAPClient:
             calculateTotal=calculate_total,
         )
 
+    async def find_by_message_id(self, value: str) -> dict[str, Any] | None:
+        """Message portant cet en-tête `Message-ID` — trace d'idempotence d'envoi.
+
+        Un envoi rejoué avec la même clé ne doit pas produire une seconde copie :
+        on retrouve ici le message déjà créé pour cette intention. Best-effort :
+        un serveur qui ne sait pas filtrer sur un en-tête rend la réconciliation
+        impossible — on renvoie `None` plutôt que de faire échouer l'envoi.
+        """
+        try:
+            result = await self.call(
+                "Email/query",
+                filter={"header": ["Message-ID", value]},
+                collapseThreads=False,
+                limit=1,
+            )
+        except JMAPError as exc:
+            logger.warning("Réconciliation d’envoi indisponible (%s)", exc.kind)
+            return None
+        ids = result.get("ids") or []
+        if not ids:
+            return None
+        return (await self.emails(ids, ["id", "keywords", "mailboxIds"])).get(ids[0])
+
     @staticmethod
     def _set_item(
         result: dict[str, Any], key: str, item_id: str

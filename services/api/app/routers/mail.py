@@ -33,7 +33,7 @@ from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from app.config import MAIL_MAX_ATTACHMENT_BYTES, MAIL_MAX_ATTACHMENTS_BYTES
 from app.deps import get_current_user, get_db
@@ -127,7 +127,9 @@ JMAP_ERRORS = {
         "L’envoi n’a pas pu être confirmé. Vérifie les messages envoyés "
         "avant de réessayer.",
     ),
-    "identityMissing": (502, "L’identité d’envoi de cette boîte est introuvable."),
+    # Une identité d'envoi absente n'est pas une panne passagère : le réessai ne
+    # la fera pas apparaître. On la signale comme un contenu inexploitable.
+    "identityMissing": (422, "Aucune identité d’envoi ne correspond à cette adresse."),
 }
 
 
@@ -380,6 +382,10 @@ class Compose(StrictBody):
     html_body: StrictStr = ""
     in_reply_to: StrictStr | None = None
     draft_id: StrictStr | None = None
+    # Clé d'idempotence **stable par intention d'envoi** : deux envois portant la
+    # même clé ne produisent qu'une seule remise (tél SOUMISSION). Le serveur en
+    # dérive un `Message-ID` déterministe qui sert de trace durable.
+    client_key: StrictStr | None = None
     attachment_ids: list[StrictStr] = Field(default_factory=list)
     # Sous-ensemble de `attachment_ids` à insérer dans le corps (`cid:`) plutôt
     # qu'en pièce jointe classique : images incorporées.
@@ -1426,6 +1432,59 @@ async def prepare_message(
     return message
 
 
+# Clé d'idempotence d'envoi : **stable par intention**, fournie par le client. On
+# la restreint à un jeu sûr pour en dériver un `id-left` de `Message-ID` valide.
+SEND_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+UNCERTAIN_DETAIL = (
+    "L’envoi n’a pas pu être confirmé : il a peut-être été accepté. "
+    "Vérifie les messages envoyés avant de réessayer."
+)
+
+
+def sending_message_id(client_key: str, address: str) -> str:
+    """`Message-ID` déterministe d'une intention d'envoi : la **trace durable**.
+
+    Une même clé produit toujours le même identifiant, posé sur le message créé.
+    Un envoi rejoué le retrouve (voir `find_by_message_id`) au lieu de produire
+    une seconde copie. Le domaine est celui de la boîte émettrice.
+    """
+    _, _, domain = address.partition("@")
+    return f"{client_key}@{domain}"
+
+
+def uncertain_response(message_id: str) -> JSONResponse:
+    """État honnête d'un envoi dont l'issue n'est pas connue (relance possible)."""
+    return JSONResponse(
+        status_code=202,
+        content={"message_id": message_id, "status": "uncertain", "detail": UNCERTAIN_DETAIL},
+    )
+
+
+async def reconcile_submission(
+    client: JMAPClient,
+    known: dict[str, Any],
+    identity_id: str,
+    sent_folder_id: str,
+) -> dict[str, str] | JSONResponse:
+    """Sort d'un envoi dont la trace existe déjà — sans jamais créer de doublon.
+
+    Encore `$draft` ⇒ la soumission précédente n'a pas abouti : on la reprend sur
+    **ce** message. Déjà rangé (plus `$draft`) ⇒ l'envoi est accepté. L'incertain
+    est rendu tel quel, sans nouvelle soumission aveugle.
+    """
+    message_id = known["id"]
+    if not (known.get("keywords") or {}).get("$draft"):
+        return {"message_id": message_id, "status": "accepted"}
+    try:
+        await client.submit(message_id, identity_id, sent_folder_id)
+    except JMAPError as exc:
+        if exc.uncertain:
+            return uncertain_response(message_id)
+        raise
+    return {"message_id": message_id, "status": "accepted"}
+
+
 async def write_message(
     request: Request,
     mail: MailContext,
@@ -1433,10 +1492,14 @@ async def write_message(
     files: list[UploadFile],
     *,
     send: bool,
-) -> dict[str, str]:
+) -> dict[str, str] | JSONResponse:
     mailbox_id = mailbox_selector(request, body.mailbox_id, unified=False)
     if send and not (body.to or body.cc or body.bcc):
         raise fail(422, "Indique au moins un destinataire.")
+    # Une clé d'idempotence est exigée pour envoyer : sans elle, deux réessais
+    # d'une même intention pourraient produire deux remises.
+    if send and not (body.client_key and SEND_KEY.fullmatch(body.client_key)):
+        raise fail(422, "L’envoi est impossible : identifiant d’envoi manquant ou invalide.")
     if body.draft_id is not None:
         jmap_id(body.draft_id)
     if body.in_reply_to is not None:
@@ -1452,8 +1515,19 @@ async def write_message(
     if drafts is None or (send and sent is None):
         raise fail(502, "Stalwart doit fournir les dossiers Brouillons et Envoyés pour cette opération.")
     identity_id = await client.identity_id(row["address"]) if send else None
+    # Trace durable de l'intention d'envoi : le `Message-ID` posé sur le message.
+    trace = sending_message_id(body.client_key, row["address"]) if send else None
+    # Le verrou sérialise une même intention (double clic, double onglet) : deux
+    # envois concurrents ne peuvent pas créer chacun leur message.
+    lock_key = f"send:{trace}" if send else body.draft_id
 
-    async with mail.repository.serialize_draft(mailbox_id, body.draft_id):
+    async with mail.repository.serialize_draft(mailbox_id, lock_key):
+        # Avant toute nouvelle soumission, on réconcilie : un envoi déjà tracé ne
+        # doit jamais produire une seconde copie.
+        if send:
+            known = await client.find_by_message_id(trace)
+            if known is not None:
+                return await reconcile_submission(client, known, identity_id, sent["id"])
         previous, state = await client.get_draft(body.draft_id) if body.draft_id else ({}, None)
         existing = {
             part["blobId"]: part for part in previous.get("attachments") or []
@@ -1488,21 +1562,28 @@ async def write_message(
         message = await prepare_message(
             client, row, body, drafts["id"], attachments, previous
         )
+        if send:
+            # `messageId` est immuable : on pose l'en-tête à la création (RFC 8621
+            # §4.6). C'est la trace qui rend la réconciliation possible.
+            message["header:Message-ID:asMessageIds"] = [trace]
         new_id = await client.create_draft(message, if_in_state=state)
 
         if send:
             try:
                 await client.submit(new_id, identity_id, sent["id"])
             except JMAPError as exc:
-                if not exc.uncertain:
-                    await client.discard_draft(new_id)
+                if exc.uncertain:
+                    # Soumission non confirmée : on garde le message et sa trace,
+                    # et on l'annonce honnêtement plutôt que de réessayer à l'aveugle.
+                    return uncertain_response(new_id)
+                await client.discard_draft(new_id)
                 raise
 
         if body.draft_id is not None:
             await client.discard_draft(body.draft_id)
 
     if send:
-        return {"message_id": new_id, "status": "sent"}
+        return {"message_id": new_id, "status": "accepted"}
     return {"draft_id": new_id, "status": "saved"}
 
 

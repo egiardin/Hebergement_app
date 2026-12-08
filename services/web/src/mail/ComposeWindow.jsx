@@ -97,7 +97,7 @@ export default function ComposeWindow({ compose }) {
 
   // Autosauvegarde périodique tant que la fenêtre n'est pas en cours d'envoi.
   useEffect(() => {
-    if (compose.status === "sending") return undefined;
+    if (compose.status === "sending" || compose.status === "uncertain") return undefined;
     const timer = setInterval(() => {
       const html = readBody();
       if (!html.trim()) return;
@@ -537,6 +537,16 @@ export default function ComposeWindow({ compose }) {
             </button>
           ) : null}
           {compose.status === "error" ? <span>{compose.error}</span> : null}
+          {compose.status === "uncertain" ? <span>{compose.error}</span> : null}
+          {compose.status === "uncertain" ? (
+            <button
+              type="button"
+              onClick={onSend}
+              className="font-bold text-forest hover:underline"
+            >
+              Revérifier l’envoi
+            </button>
+          ) : null}
         </span>
       </footer>
 
