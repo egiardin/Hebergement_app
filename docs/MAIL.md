@@ -848,6 +848,48 @@ réveil par tâche de fond, rétention exposée) ; `npm run build` vert.
 Vérification : `npm run build` vert (61 modules) ; backend inchangé (`PATCH .../settings` déjà en
 place et testé).
 
+### 5.16 Règles de classement — filtres Sieve (T17 — tranche A)
+
+#### Portée livrée (tranche A arbitrée avec le propriétaire)
+
+- **Écran des règles** : `RulesDialog.jsx`, ouvert par « Règles et filtres » dans le rail (actif
+  seulement quand **une adresse** est sélectionnée — une règle appartient à une boîte). Cartes de
+  règles : nom, activation, mode « toutes / au moins une », critères et actions cumulables, ordre
+  ↑↓, suppression. Enregistrer / **Aperçu** / **Appliquer aux messages reçus**.
+- **Persistance serveur** : les règles vivent dans un **script Sieve unique actif** de la boîte
+  (Stalwart, `SieveScript/get|set`, RFC 9661, nom `Pierre — règles`). Le classement s'exécute donc
+  **à l'arrivée, navigateur fermé**. **Aucune migration** : la liste structurée est embarquée dans
+  un commentaire du script (JSON base64, préfixe `# pierre-rules-v1:`) et relue au chargement
+  (**base gelée** intacte).
+- **Application rétroactive** (`POST /filters/apply`, bornée) et **prévisualisation**
+  (`POST /filters/preview`, **aucune écriture**) via le même évaluateur pur en mémoire.
+- **Isolation par boîte** : chaque script est propre à une adresse ; une règle de `contact@`
+  n'agit **pas** sur `reservations@`.
+
+#### Modèle de critères et d'actions
+
+- Critères : `from` · `to` · `cc` · `subject` · `body` · `size_over` · `size_under`, opérateurs
+  `contains` · `is` · `not_contains` · `not_is`. Actions : `move` (déplacement exclusif),
+  `label` (reste en réception), `mark_read`, `star`, `delete` (→ Corbeille), `forward`.
+- **Ordre** : les règles sont évaluées dans l'ordre de l'écran ; **toutes** celles qui correspondent
+  s'appliquent (actions cumulées : un `move` fixe le rangement, un `label` ajoute un rattachement).
+- `body` **déclare** l'extension Sieve `body` (sinon `invalidSieve`) ; `fileinto` cible le **nom**
+  de la boîte (Stalwart en anglais), l'application rétroactive cible son **identifiant JMAP** — les
+  deux tables sont préparées par `filter_targets`.
+
+#### Écart avec Gmail (assumé)
+
+- Persistance dans un **script Sieve** plutôt qu'en base : choix contraint par la **base gelée**
+  (pas de table `mail_rules`). Conséquence : le **script actif est unique par boîte** et un script
+  tiers portant un autre nom n'est **pas** touché.
+- Reportés (**tranches B/C/D**, à cadrer) : **répondeur d'absence** (`vacationresponse`,
+  RFC 9073), **blocage d'expéditeur**, **modèles** de réponse et **suggestions de destinataires**
+  bornées au périmètre. Le `body` de la prévisualisation s'appuie sur l'**aperçu** du message
+  (pas de téléchargement du corps complet).
+
+Vérification : `pytest services/api/tests/test_mail.py -k "filters or preview or apply"`
+(17 tests) ; `python3 -m py_compile` des trois fichiers backend ; `npm run build`.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -878,7 +920,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Mise en attente | [7] | Retour en réception à l'échéance | `POST /mail/messages/actions` (`snooze`/`unsnooze`/`mute`/`unmute`) | T15 | livré | pas de snooze natif Stalwart : mots-clés `$snoozed`/`$snoozed-until:<iso>` + dossier réel `role: "snoozed"` + tâche de fond (verrou advisory, reprise après redémarrage) ; réponses ramenées par le jeu normal des mots-clés (pas de « réveil à une réponse » Gmail dédié) ; rétention affichée **indicative** |
 | Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | fenêtre **Réglages** livrée : nom affiché, couleur et signature **par adresse** (indépendantes, persistées en base) |
 | Préférences personnelles | [8] | Réglages d'affichage isolés par utilisateur, persistants | client (`localStorage`, par `user.id`) | T16 | livré | **tri** de liste (plus récent / non lus d'abord / suivis d'abord) ; stockage **local** (base gelée) → ne suit pas d'un poste à l'autre ; autres préférences (densité, volet, mode conversation, langue/fuseau) et vues importants/catégories **hors périmètre de ce lot** |
-| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` | T17 | dépendance ouverte | capacité disponible, UI à concevoir |
+| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` (`SieveScript/get\|set`) | T17 | partiel | **tranche A livrée** : écran de règles + prévisualisation sans écriture + application rétroactive + isolation par boîte, persistées dans un **script Sieve actif unique** (base gelée). Reportés : répondeur d'absence, blocage d'expéditeur, modèles, suggestions de destinataires |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
 
@@ -1040,4 +1082,13 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   « Programmer l'envoi »), `ScheduledList.jsx`, `UndoSendToast` (décompte réel + annulation clavier « z »).
   Idempotence T13 préservée. Tests : 11 intégration T14 ; suite complète 150 passés, 1 ignoré ;
   `npm run build` vert.
+- **2026-12-09 (T17 — tranche A)** : règles de classement (filtres Sieve, §5.16). Écran `RulesDialog`,
+  critères/actions cumulables, aperçu **sans écriture**, application **rétroactive** bornée, isolation
+  **par boîte**. Persistance dans un **script Sieve actif unique** (`SieveScript/get|set`, RFC 9661) :
+  classement **navigateur fermé** ; liste embarquée dans un commentaire (JSON base64) ⇒ **aucune
+  migration** (base gelée). `jmap_client` : capacité `sieve` + méthodes `SieveScript` ; `mail_rules.py`
+  (moteur pur + accès Stalwart) ; routes `GET/PUT /mail/filters`, `POST /mail/filters/preview|apply`.
+  Front : `lib/filters.js`, `RulesDialog.jsx`, bouton du rail, `api.put`. Reportés (tranches B/C/D) :
+  répondeur d'absence, blocage d'expéditeur, modèles, suggestions de destinataires. Tests : transport
+  Sieve simulé + 17 intégration.
 

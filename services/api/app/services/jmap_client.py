@@ -14,6 +14,8 @@ DEFAULT_SESSION_URL = "http://stalwart:8080/jmap/session"
 CORE = "urn:ietf:params:jmap:core"
 MAIL = "urn:ietf:params:jmap:mail"
 SUBMISSION = "urn:ietf:params:jmap:submission"
+# Règles de classement (T17) : scripts Sieve côté serveur (RFC 9661).
+SIEVE = "urn:ietf:params:jmap:sieve"
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,8 @@ FOLDER_PROPERTIES = [
 SUBMISSION_PROPERTIES = [
     "id", "identityId", "emailId", "threadId", "sendAt", "undoStatus", "envelope",
 ]
+
+SIEVE_PROPERTIES = ["id", "name", "blobId", "isActive"]
 
 
 def submission_envelope(
@@ -196,6 +200,7 @@ class JMAPClient:
         arguments: dict[str, Any],
         *,
         submission: bool = False,
+        sieve: bool = False,
     ) -> tuple[dict[str, Any], list]:
         session = await self.session()
         using = [CORE, MAIL]
@@ -203,6 +208,10 @@ class JMAPClient:
             if SUBMISSION not in session["capabilities"]:
                 raise JMAPError("submissionUnavailable")
             using.append(SUBMISSION)
+        if sieve:
+            if SIEVE not in session["capabilities"]:
+                raise JMAPError("sieveUnavailable")
+            using.append(SIEVE)
 
         account_id = session["primaryAccounts"][MAIL]
         payload = {
@@ -656,3 +665,78 @@ class JMAPClient:
         return await self._request(
             "GET", url, stream=True, headers={"Accept-Encoding": "identity"}
         )
+
+    # --- Règles de classement (T17) : scripts Sieve (RFC 9661) ---------------- #
+
+    async def sieve_scripts(self) -> list[dict[str, Any]]:
+        """Scripts Sieve de la boîte (`SieveScript/get`)."""
+        result, _ = await self._call(
+            "SieveScript/get",
+            {"ids": None, "properties": SIEVE_PROPERTIES},
+            sieve=True,
+        )
+        return [
+            item for item in (result.get("list") or []) if isinstance(item, dict)
+        ]
+
+    async def sieve_script_content(self, blob_id: str) -> str:
+        """Texte d'un script Sieve (téléchargement du blob `application/sieve`)."""
+        response = await self.download(blob_id, "script.sieve")
+        try:
+            return (await response.aread()).decode("utf-8", "replace")
+        finally:
+            await response.aclose()
+
+    async def _upload_sieve(self, text: str) -> str:
+        data = text.encode("utf-8")
+
+        async def chunks():
+            yield data
+
+        blob = await self.upload(chunks(), "application/sieve", len(data))
+        return blob["blobId"]
+
+    async def create_sieve_script(self, name: str, text: str) -> dict[str, Any]:
+        """Crée et **active** un script Sieve à partir de son texte."""
+        blob_id = await self._upload_sieve(text)
+        result, _ = await self._call(
+            "SieveScript/set",
+            {
+                "create": {
+                    "script": {"name": name, "blobId": blob_id, "isActive": True}
+                }
+            },
+            sieve=True,
+        )
+        return self._set_item(result, "created", "script")
+
+    async def update_sieve_script(
+        self, script_id: str, text: str, *, name: str | None = None
+    ) -> None:
+        """Remplace le contenu d'un script existant et le laisse **actif**."""
+        blob_id = await self._upload_sieve(text)
+        patch: dict[str, Any] = {"blobId": blob_id, "isActive": True}
+        if name is not None:
+            patch["name"] = name
+        result, _ = await self._call(
+            "SieveScript/set", {"update": {script_id: patch}}, sieve=True
+        )
+        self._set_item(result, "updated", script_id)
+
+    async def delete_sieve_script(self, script_id: str) -> None:
+        """Désactive puis détruit un script (Stalwart refuse de détruire un actif)."""
+        try:
+            await self._call(
+                "SieveScript/set",
+                {"update": {script_id: {"isActive": False}}},
+                sieve=True,
+            )
+        except JMAPError as exc:
+            if exc.kind != "notFound":
+                logger.warning("Désactivation du script Sieve différée (%s)", exc.kind)
+        result, _ = await self._call(
+            "SieveScript/set", {"destroy": [script_id]}, sieve=True
+        )
+        failed = (result.get("notDestroyed") or {}).get(script_id)
+        if failed is not None:
+            raise JMAPError(failed.get("type") or "setError")

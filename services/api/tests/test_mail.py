@@ -34,6 +34,7 @@ SESSION = {
         "urn:ietf:params:jmap:core": {"maxObjectsInGet": 500, "maxSizeUpload": 50000000},
         "urn:ietf:params:jmap:mail": {},
         "urn:ietf:params:jmap:submission": {},
+        "urn:ietf:params:jmap:sieve": {},
     },
     "primaryAccounts": {"urn:ietf:params:jmap:mail": "c"},
     "apiUrl": "https://localhost:8443/jmap/",
@@ -521,12 +522,64 @@ def mailbox_set_result(store: list[dict], messages: list[dict], seq: list[int],
     return result
 
 
+def sieve_set_result(store: list[dict], arguments: dict, seq: list[int]) -> dict:
+    """Simule `SieveScript/set` : création, mise à jour, destruction.
+
+    Comme Stalwart, la destruction d'un script encore **actif** est refusée
+    (`sieveIsActive`) : il faut d'abord le désactiver (`update isActive: false`).
+    """
+    created: dict = {}
+    updated: dict = {}
+    destroyed: list = []
+    not_updated: dict = {}
+    not_destroyed: dict = {}
+    index = {script["id"]: script for script in store}
+    for key, payload in (arguments.get("create") or {}).items():
+        seq[0] += 1
+        script_id = f"script-{seq[0]}"
+        entry = {
+            "id": script_id,
+            "name": payload.get("name"),
+            "blobId": payload.get("blobId"),
+            "isActive": bool(payload.get("isActive")),
+        }
+        store.append(entry)
+        index[script_id] = entry
+        created[key] = {"id": script_id}
+    for script_id, patch in (arguments.get("update") or {}).items():
+        script = index.get(script_id)
+        if script is None:
+            not_updated[script_id] = {"type": "notFound"}
+            continue
+        for field in ("blobId", "name", "isActive"):
+            if field in patch:
+                script[field] = patch[field]
+        updated[script_id] = {}
+    for script_id in arguments.get("destroy") or []:
+        script = index.get(script_id)
+        if script is None:
+            not_destroyed[script_id] = {"type": "notFound"}
+            continue
+        if script.get("isActive"):
+            not_destroyed[script_id] = {"type": "sieveIsActive"}
+            continue
+        store.remove(script)
+        destroyed.append(script_id)
+    result: dict = {"created": created, "updated": updated, "destroyed": destroyed}
+    if not_updated:
+        result["notUpdated"] = not_updated
+    if not_destroyed:
+        result["notDestroyed"] = not_destroyed
+    return result
+
+
 def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = None,
                    records: list | None = None,
                    labels: dict[str, list[dict]] | None = None,
                    submission_status: int | None = None,
                    submissions: list | None = None,
                    submission_state: dict[str, list[dict]] | None = None,
+                   sieve_state: dict[str, list[dict]] | None = None,
                    cannot_unsend: bool = False) -> httpx.MockTransport:
     """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
 
@@ -540,25 +593,56 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     acceptée) : c'est le compteur des remises.
     `submission_state` conserve les soumissions créées (listables, annulables) ;
     `cannot_unsend` fait échouer une annulation comme si la remise était partie.
+    `sieve_state` porte les scripts Sieve mutables par boîte (T17), avec leurs
+    blobs en mémoire pour l'aller-retour `upload`/`download`.
     """
     log = records if records is not None else []
     failing = failing or set()
     labels = labels if labels is not None else {}
     state = submission_state if submission_state is not None else {}
+    scripts = sieve_state if sieve_state is not None else {}
+    blobs: dict[str, str] = {}
     seq = [0]
     email_seq = [0]
     submission_seq = [0]
+    sieve_seq = [0]
 
     def handler(request: httpx.Request) -> httpx.Response:
         log.append(request)
+        if "/download/" in request.url.path:
+            blob_id = request.url.path.split("/download/", 1)[1].split("/")[1]
+            return httpx.Response(200, content=blobs.get(blob_id, "").encode("utf-8"))
         if request.method == "GET":
             return httpx.Response(200, json=SESSION)
         principal = basic_principal(request)
         if principal in failing:
             raise httpx.ConnectError("boîte injoignable", request=request)
+        if "/upload/" in request.url.path:
+            sieve_seq[0] += 1
+            blob_id = f"blob-{sieve_seq[0]}"
+            blobs[blob_id] = request.content.decode("utf-8")
+            return httpx.Response(200, json={
+                "accountId": "c",
+                "blobId": blob_id,
+                "type": request.headers.get("content-type", "application/octet-stream"),
+                "size": len(request.content),
+            })
         payload = json.loads(request.content)
         method, arguments, _ = payload["methodCalls"][0]
         messages = store.get(principal, [])
+        if method == "SieveScript/get":
+            listing = [
+                {key: item.get(key) for key in ("id", "name", "blobId", "isActive")}
+                for item in scripts.get(principal, [])
+            ]
+            return jmap_ok("SieveScript/get", {
+                "accountId": "c", "list": listing, "state": "sv1",
+            })
+        if method == "SieveScript/set":
+            result = sieve_set_result(
+                scripts.setdefault(principal, []), arguments, sieve_seq
+            )
+            return jmap_ok("SieveScript/set", {"accountId": "c", **result})
         if method == "Identity/get":
             return jmap_ok("Identity/get", {
                 "accountId": "c", "list": [{"id": "identity-1", "email": principal}],
@@ -2660,4 +2744,288 @@ def test_lifespan_starts_and_cancels_the_wakeup_loop(monkeypatch):
 
     asyncio.run(run())
     assert state["cancelled"] is True
+
+
+# --- T17 : règles de classement (filtres Sieve) -------------------------------
+
+def filter_rule(rule_id: str = "r1", **overrides) -> dict:
+    """Règle de classement bien formée, ajustable par test."""
+    rule = {
+        "id": rule_id,
+        "name": f"Règle {rule_id}",
+        "enabled": True,
+        "match": "all",
+        "conditions": [{"field": "subject", "op": "contains", "value": "facture"}],
+        "actions": [{"type": "move", "value": "f-archive"}],
+    }
+    rule.update(overrides)
+    return rule
+
+
+def test_filters_start_empty_for_each_mailbox(mail_app):
+    """Une boîte neuve n'a aucune règle : l'interface n'en a jamais créé."""
+    client = mail_app.install(mail_transport({}, sieve_state={}))
+    response = client.get("/api/mail/filters", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    assert response.json() == {"rules": []}
+
+
+def test_filters_require_a_single_mailbox(mail_app):
+    """Une règle appartient à une adresse : la vue unifiée est refusée."""
+    client = mail_app.install(mail_transport({}, sieve_state={}))
+    assert client.get("/api/mail/filters").status_code == 422
+    assert client.get(
+        "/api/mail/filters", params={"mailbox_id": "all"}
+    ).status_code == 422
+
+
+def test_saving_filters_activates_and_reads_back_the_script(mail_app):
+    """Enregistrer active un script Sieve unique, relu ensuite à l'identique."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    rules = [filter_rule()]
+    response = client.put(
+        "/api/mail/filters", params={"mailbox_id": 1}, json={"rules": rules}
+    )
+    assert response.status_code == 200
+    saved = response.json()["rules"]
+    assert saved[0]["id"] == "r1"
+    assert saved[0]["conditions"] == [
+        {"field": "subject", "op": "contains", "value": "facture"}
+    ]
+    assert saved[0]["actions"] == [{"type": "move", "value": "f-archive"}]
+
+    scripts = sieve_state[CONTACT]
+    assert len(scripts) == 1
+    assert scripts[0]["name"] == mail_router.mail_rules.RULES_NAME
+    assert scripts[0]["isActive"] is True
+
+    reread = client.get("/api/mail/filters", params={"mailbox_id": 1}).json()["rules"]
+    assert reread == saved
+
+
+def test_saving_filters_reuses_the_active_script(mail_app):
+    """Un second enregistrement met à jour le script au lieu d'en empiler un."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule()]})
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule(name="Règle modifiée")]})
+    assert len(sieve_state[CONTACT]) == 1
+    reread = client.get("/api/mail/filters", params={"mailbox_id": 1}).json()["rules"]
+    assert reread[0]["name"] == "Règle modifiée"
+
+
+def test_filters_are_isolated_per_mailbox(mail_app):
+    """Une règle posée sur `contact@` n'existe pas sur `reservations@`."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule()]})
+    assert client.get(
+        "/api/mail/filters", params={"mailbox_id": 1}
+    ).json()["rules"]
+    assert client.get(
+        "/api/mail/filters", params={"mailbox_id": 2}
+    ).json()["rules"] == []
+    assert CONTACT in sieve_state
+    assert RESERVATIONS not in sieve_state
+
+
+def test_empty_rules_remove_the_script(mail_app):
+    """Une liste vide retire le script : le classement cesse à l'arrivée."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule()]})
+    assert len(sieve_state[CONTACT]) == 1
+
+    response = client.put("/api/mail/filters", params={"mailbox_id": 1},
+                          json={"rules": []})
+    assert response.status_code == 200
+    assert response.json() == {"rules": []}
+    assert sieve_state[CONTACT] == []
+
+
+def test_invalid_filter_is_refused(mail_app):
+    """Critère inconnu, cible absente ou règle incomplète : 422 sans écriture."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+
+    unknown_field = filter_rule(
+        conditions=[{"field": "nope", "op": "contains", "value": "x"}]
+    )
+    assert client.put(
+        "/api/mail/filters", params={"mailbox_id": 1},
+        json={"rules": [unknown_field]},
+    ).status_code == 422
+
+    missing_target = filter_rule(actions=[{"type": "move", "value": "f-missing"}])
+    assert client.put(
+        "/api/mail/filters", params={"mailbox_id": 1},
+        json={"rules": [missing_target]},
+    ).status_code == 422
+
+    no_condition = filter_rule(conditions=[])
+    assert client.put(
+        "/api/mail/filters", params={"mailbox_id": 1},
+        json={"rules": [no_condition]},
+    ).status_code == 422
+
+    bad_forward = filter_rule(actions=[{"type": "forward", "value": "pas-une-adresse"}])
+    assert client.put(
+        "/api/mail/filters", params={"mailbox_id": 1},
+        json={"rules": [bad_forward]},
+    ).status_code == 422
+
+    # Rien n'a été enregistré.
+    assert sieve_state.get(CONTACT) is None
+
+
+def test_preview_matches_without_writing(mail_app):
+    """L'aperçu évalue les derniers messages reçus sans rien enregistrer."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z", subject="Facture mars"),
+        message_row("m2", "t2", "f-inbox", "2026-12-07T10:00:00Z", subject="Bonjour"),
+    ]}
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport(store, sieve_state=sieve_state))
+    response = client.post(
+        "/api/mail/filters/preview", params={"mailbox_id": 1},
+        json={"rules": [filter_rule()], "sample": 10},
+    )
+    assert response.status_code == 200
+    by_id = {item["message_id"]: item for item in response.json()["messages"]}
+    assert by_id["m1"]["matched_rule_ids"] == ["r1"]
+    assert by_id["m1"]["actions"] == [
+        {"type": "move", "value": "f-archive", "target": "Archive"}
+    ]
+    assert by_id["m2"]["matched_rule_ids"] == []
+
+    # Aucune écriture : ni script Sieve ni modification de message.
+    assert sieve_state == {}
+    assert store[CONTACT][0]["mailboxIds"] == {"f-inbox": True}
+
+
+def test_preview_skips_disabled_rules(mail_app):
+    """Une règle désactivée ne participe pas à l'aperçu."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z", subject="Facture mars"),
+    ]}
+    client = mail_app.install(mail_transport(store, sieve_state={}))
+    response = client.post(
+        "/api/mail/filters/preview", params={"mailbox_id": 1},
+        json={"rules": [filter_rule(enabled=False)], "sample": 10},
+    )
+    assert response.json()["messages"][0]["matched_rule_ids"] == []
+
+
+def test_preview_rejects_out_of_range_sample(mail_app):
+    """L'échantillon d'aperçu est borné (1 à 100)."""
+    client = mail_app.install(mail_transport({}, sieve_state={}))
+    for sample in (0, 101):
+        assert client.post(
+            "/api/mail/filters/preview", params={"mailbox_id": 1},
+            json={"rules": [filter_rule()], "sample": sample},
+        ).status_code == 422
+
+
+def test_apply_without_saved_rules_does_nothing(mail_app):
+    """Sans règle enregistrée, l'application rétroactive ne touche à rien."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z", subject="Facture"),
+    ]}
+    client = mail_app.install(mail_transport(store, sieve_state={}))
+    response = client.post(
+        "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": 10}
+    )
+    assert response.json() == {"scanned": 0, "matched": 0, "applied": 0}
+    assert store[CONTACT][0]["mailboxIds"] == {"f-inbox": True}
+
+
+def test_apply_is_retroactive_and_bounded(mail_app):
+    """Appliquer range les messages déjà reçus, dans la limite demandée."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z", subject="Facture mars"),
+        message_row("m2", "t2", "f-inbox", "2026-12-07T10:00:00Z", subject="Bonjour"),
+    ]}
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport(store, sieve_state=sieve_state))
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule()]})
+    response = client.post(
+        "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": 50}
+    )
+    assert response.status_code == 200
+    assert response.json() == {"scanned": 2, "matched": 1, "applied": 1}
+    by_id = {message["id"]: message for message in store[CONTACT]}
+    assert by_id["m1"]["mailboxIds"] == {"f-archive": True}
+    assert by_id["m2"]["mailboxIds"] == {"f-inbox": True}
+
+
+def test_apply_respects_the_limit(mail_app):
+    """Seuls les `limit` messages les plus récents sont examinés."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z", subject="Facture 1"),
+        message_row("m2", "t2", "f-inbox", "2026-12-07T10:00:00Z", subject="Facture 2"),
+    ]}
+    client = mail_app.install(mail_transport(store, sieve_state={}))
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule()]})
+    response = client.post(
+        "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": 1}
+    )
+    assert response.json() == {"scanned": 1, "matched": 1, "applied": 1}
+    by_id = {message["id"]: message for message in store[CONTACT]}
+    assert by_id["m1"]["mailboxIds"] == {"f-archive": True}
+    assert by_id["m2"]["mailboxIds"] == {"f-inbox": True}
+
+
+def test_apply_marks_matching_messages_and_flags_them(mail_app):
+    """Combinaison d'actions : lire, étoiler et ranger un message déjà reçu."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z",
+                    subject="Facture mars", keywords={}),
+    ]}
+    client = mail_app.install(mail_transport(store, sieve_state={}))
+    client.put("/api/mail/filters", params={"mailbox_id": 1}, json={"rules": [
+        filter_rule(actions=[
+            {"type": "move", "value": "f-archive"},
+            {"type": "mark_read", "value": ""},
+            {"type": "star", "value": ""},
+        ]),
+    ]})
+    body = client.post(
+        "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": 10}
+    ).json()
+    assert body == {"scanned": 1, "matched": 1, "applied": 1}
+    message = store[CONTACT][0]
+    assert message["mailboxIds"] == {"f-archive": True}
+    assert message["keywords"] == {"$seen": True, "$flagged": True}
+
+
+def test_apply_can_send_a_match_to_trash(mail_app):
+    """L'action « Supprimer » range les messages correspondants dans la corbeille."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-08T10:00:00Z", subject="Facture"),
+    ]}
+    client = mail_app.install(mail_transport(store, sieve_state={}))
+    client.put("/api/mail/filters", params={"mailbox_id": 1}, json={"rules": [
+        filter_rule(actions=[{"type": "delete", "value": ""}]),
+    ]})
+    body = client.post(
+        "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": 10}
+    ).json()
+    assert body["applied"] == 1
+    assert store[CONTACT][0]["mailboxIds"] == {"f-trash": True}
+
+
+def test_apply_rejects_out_of_range_limit(mail_app):
+    """La borne de l'application rétroactive est validée (1 à 1000)."""
+    client = mail_app.install(mail_transport({}, sieve_state={}))
+    for limit in (0, 1001):
+        assert client.post(
+            "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": limit}
+        ).status_code == 422
 

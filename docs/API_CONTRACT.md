@@ -127,3 +127,17 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - `unsnooze` **réactive** immédiatement : retour en Réception, échéance effacée (utile aussi pour un fil **réveillé par une réponse** arrivée avant l'échéance).
   - `mute` marque le fil **ignoré** (`$muted`) et l'archive : les réponses ultérieures n'apparaissent plus dans la Réception ; `unmute` rétablit l'annonce. `is_muted` est exposé dans `GET /mail/threads`.
   - Les quatre actions suivent le traitement par boîte du contrat §5 : une adresse en échec devient une entrée `results` (`status: "error"`) sans bloquer les autres.
+- `GET /api/mail/filters?mailbox_id=1` — règles de classement de la boîte (T17).
+  - Réponse 200 : `{ "rules": [ { "id": "r1", "name": "Factures", "enabled": true, "match": "all", "conditions": [ { "field": "subject", "op": "contains", "value": "facture" } ], "actions": [ { "type": "move", "value": "f-archive" } ] } ] }`
+  - **Mono-boîte obligatoire** (`mailbox_id` précis, `"all"` refusé en **422**) : une règle appartient à **une** adresse — une règle de `contact@` n'existe pas sur `reservations@`.
+  - `field` ∈ `from` · `to` · `cc` · `subject` · `body` · `size_over` · `size_under` ; `op` ∈ `contains` · `is` · `not_contains` · `not_is` (sans objet pour une taille). `match` ∈ `all` · `any` (ET / OU des critères). `action.type` ∈ `move` · `label` · `mark_read` · `star` · `delete` · `forward` (`value` = identifiant de dossier/libellé pour `move`/`label`, adresse pour `forward`, vide sinon).
+- `PUT /api/mail/filters?mailbox_id=1` — enregistre **l'ensemble** des règles (tableau vide ⇒ le script est retiré, le classement cesse).
+  - Body : `{ "rules": [ ... ] }` (mêmes objets que ci-dessus ; `id` optionnel, attribué si absent).
+  - Réponse 200 : `{ "rules": [...] }` — règles **normalisées** (identifiants, opérateurs et valeurs résolus). **422** si un critère ou une action est invalide (champ inconnu, dossier visé introuvable, adresse de transfert invalide, ensemble vide de critères/actions).
+  - Persistance **serveur** : les règles vivent dans un **script Sieve unique actif** (Stalwart, RFC 9661) — le classement s'exécute **à l'arrivée, navigateur fermé**. **503** (`sieveUnavailable`) si la boîte n'offre pas la capacité `urn:ietf:params:jmap:sieve`.
+- `POST /api/mail/filters/preview?mailbox_id=1` — aperçu **sans aucune écriture**.
+  - Body : `{ "rules": [ ... ], "sample": 20 }` (`sample` entre 1 et 100, sinon **422**). Les règles soumises n'ont pas à être enregistrées.
+  - Réponse 200 : `{ "messages": [ { "message_id": "m1", "thread_id": "t1", "subject": "...", "from": "alice@example.com", "matched_rule_ids": ["r1"], "actions": [ { "type": "move", "value": "f-archive", "target": "Archive" } ] } ] }` — messages de la Réception (les plus récents d'abord), règles **activées** qu'ils déclenchent.
+- `POST /api/mail/filters/apply?mailbox_id=1` — applique les règles **enregistrées** aux messages **déjà reçus** (rétroactif).
+  - Body : `{ "limit": 200 }` (entre 1 et 1000 messages examinés, sinon **422**).
+  - Réponse 200 : `{ "scanned": 42, "matched": 5, "applied": 4 }` (`scanned` examinés, `matched` correspondants, `applied` effectivement modifiés). Sans règle enregistrée : `{ "scanned": 0, "matched": 0, "applied": 0 }`. `forward` s'applique à l'arrivée uniquement (pas d'équivalent rétroactif).

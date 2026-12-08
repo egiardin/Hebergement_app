@@ -43,13 +43,14 @@ from app.config import (
 )
 from app.db import get_connection
 from app.deps import get_current_user, get_db
-from app.services import mail_search
+from app.services import mail_rules, mail_search
 from app.services.jmap_client import (
     DEFAULT_SESSION_URL,
     JMAP_ID,
     JMAPClient,
     JMAPError,
 )
+from app.services.mail_rules import RulesError
 from app.services.mail_search import SearchError, UnknownTarget
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,10 @@ JMAP_ERRORS = {
     # L'annulation n'est possible que tant que la remise est en attente : une fois
     # partie, Stalwart refuse et l'écran l'annonce plutôt que de mentir.
     "cannotUnsend": (409, "Ce message est déjà parti : il ne peut plus être annulé."),
+    # Règles de classement (T17) : une boîte sans capacité Sieve ou un script
+    # actif que Stalwart refuse de supprimer avant désactivation.
+    "sieveUnavailable": (503, "Les règles de classement sont indisponibles sur cette boîte."),
+    "sieveIsActive": (409, "Le script de règles est actif : désactive-le avant de le supprimer."),
 }
 
 
@@ -191,6 +196,8 @@ class MailRoute(APIRoute):
             except JMAPError as exc:
                 status, detail = jmap_error_status(exc.kind)
                 raise fail(status, detail) from exc
+            except RulesError as exc:
+                raise fail(422, str(exc)) from exc
 
         return route
 
@@ -506,6 +513,39 @@ class LabelPatch(StrictBody):
     name: StrictStr | None = None
     parent_id: StrictStr | None = None
     move: StrictBool = False
+
+
+class FilterCondition(StrictBody):
+    field: StrictStr
+    op: StrictStr = "contains"
+    value: StrictStr = ""
+
+
+class FilterAction(StrictBody):
+    type: StrictStr
+    value: StrictStr = ""
+
+
+class FilterRule(StrictBody):
+    id: StrictStr | None = None
+    name: StrictStr
+    enabled: StrictBool = True
+    match: StrictStr = "all"
+    conditions: list[FilterCondition] = Field(default_factory=list)
+    actions: list[FilterAction] = Field(default_factory=list)
+
+
+class FiltersPayload(StrictBody):
+    rules: list[FilterRule] = Field(default_factory=list)
+
+
+class FiltersPreview(StrictBody):
+    rules: list[FilterRule] = Field(default_factory=list)
+    sample: StrictInt = 20
+
+
+class FiltersApply(StrictBody):
+    limit: StrictInt = 200
 
 
 def positive_integer(value: str, field: str, maximum: int) -> int:
@@ -2709,3 +2749,119 @@ async def patch_settings(
         raise fail(422, "La couleur doit être au format #RRGGBB.")
     await run_in_threadpool(repository.update_settings, account_id, values)
     return Response(status_code=204)
+
+
+# --------------------------------------------------------------------------- #
+# Règles de classement (T17) : filtres Sieve propres à une boîte
+# --------------------------------------------------------------------------- #
+
+
+async def filter_targets(request: Request, mail: MailContext) -> dict[str, Any]:
+    """Cibles d'action d'une boîte : noms (Sieve) et identifiants (rétroactif).
+
+    `fileinto` de Sieve attend le **nom** de la boîte, tandis que l'application
+    rétroactive (`Email/set`) attend son **identifiant JMAP** : on prépare les deux
+    tables à partir de la même liste de dossiers.
+    """
+    selector = mailbox_selector(request, unified=False)
+    folders = await mail.folders(selector)
+    return {
+        "selector": selector,
+        "folders": folders,
+        "folder_names": {folder["id"]: folder["name"] for folder in folders},
+        "role_names": {
+            folder["role"]: folder["name"]
+            for folder in folders
+            if folder.get("role")
+        },
+        "folder_ids": {folder["id"]: folder["id"] for folder in folders},
+        "role_ids": {
+            folder["role"]: folder["id"]
+            for folder in folders
+            if folder.get("role")
+        },
+    }
+
+
+def rules_of(body_rules: list[FilterRule]) -> list[dict[str, Any]]:
+    return [rule.dict() for rule in body_rules]
+
+
+@router.get("/filters")
+async def list_filters(request: Request, mail: MailContext = Depends(get_mail)):
+    """Règles enregistrées de la boîte (« [] » si l'interface n'en a créé aucune).
+
+    Les règles vivent dans un script Sieve unique actif, propre à l'adresse : une
+    règle posée sur `contact@` n'existe pas sur `reservations@`.
+    """
+    targets = await filter_targets(request, mail)
+    client = await mail.client(targets["selector"])
+    return {"rules": await mail_rules.load(client)}
+
+
+@router.put("/filters")
+async def save_filters(
+    body: FiltersPayload, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Enregistre l'ensemble des règles et **active** le script de classement.
+
+    Une liste vide retire le script (le classement cesse). La réponse renvoie les
+    règles normalisées, identifiants attribués compris.
+    """
+    targets = await filter_targets(request, mail)
+    rules = mail_rules.normalize(
+        rules_of(body.rules), targets["folder_names"], targets["role_names"]
+    )
+    client = await mail.client(targets["selector"])
+    await mail_rules.save(
+        client, rules, targets["folder_names"], targets["role_names"]
+    )
+    return {"rules": rules}
+
+
+@router.post("/filters/preview")
+async def preview_filters(
+    body: FiltersPreview, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Aperçu **sans écriture** : règles déclenchées par les derniers messages.
+
+    Les règles soumises n'ont pas besoin d'être enregistrées au préalable.
+    """
+    if not 1 <= body.sample <= 100:
+        raise fail(422, "L’échantillon doit être compris entre 1 et 100 messages.")
+    targets = await filter_targets(request, mail)
+    rules = mail_rules.normalize(
+        rules_of(body.rules), targets["folder_names"], targets["role_names"]
+    )
+    inbox = role_folder(targets["folders"], "inbox")
+    if inbox is None:
+        raise fail(409, "Cette boîte n’a pas de dossier de réception.")
+    messages = await mail_rules.preview(
+        await mail.client(targets["selector"]), rules, inbox["id"], body.sample,
+        targets["folder_names"], targets["role_names"],
+    )
+    return {"messages": messages}
+
+
+@router.post("/filters/apply")
+async def apply_filters(
+    body: FiltersApply, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Applique les règles **enregistrées** aux messages déjà reçus (rétroactif).
+
+    Borné par `limit` (nombre de messages les plus récents examinés).
+    """
+    if not 1 <= body.limit <= 1000:
+        raise fail(422, "La limite doit être comprise entre 1 et 1000 messages.")
+    targets = await filter_targets(request, mail)
+    client = await mail.client(targets["selector"])
+    rules = await mail_rules.load(client)
+    if not rules:
+        return {"scanned": 0, "matched": 0, "applied": 0}
+    inbox = role_folder(targets["folders"], "inbox")
+    if inbox is None:
+        raise fail(409, "Cette boîte n’a pas de dossier de réception.")
+    return await mail_rules.apply(
+        client, rules, inbox["id"], body.limit,
+        targets["folder_ids"], targets["role_ids"],
+    )

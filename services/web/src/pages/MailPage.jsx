@@ -11,6 +11,7 @@ import ThreadList from "../mail/ThreadList.jsx";
 import ThreadReader from "../mail/ThreadReader.jsx";
 import ComposeWindow from "../mail/ComposeWindow.jsx";
 import PreferencesDialog from "../mail/PreferencesDialog.jsx";
+import RulesDialog from "../mail/RulesDialog.jsx";
 
 function ComposeDock() {
   const { composes } = useMail();
@@ -29,8 +30,11 @@ function ComposeDock() {
  * glissant sur petit écran porté par le bouton menu de l'en-tête.
  */
 function MailRail({ drawerOpen, railCollapsed, onClose }) {
-  const { openCompose } = useMail();
+  const { openCompose, activeMailboxId } = useMail();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  // Une règle de classement est propre à une adresse : pas de vue unifiée.
+  const canRules = Number.isInteger(activeMailboxId);
   return (
     <aside
       aria-label="Navigation de la messagerie"
@@ -73,11 +77,28 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
           <Icon.Settings size={16} />
           Réglages
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!canRules) return;
+            setRulesOpen(true);
+            onClose();
+          }}
+          disabled={!canRules}
+          title={canRules ? undefined : "Sélectionne une adresse pour gérer ses règles"}
+          className="mt-0.5 flex w-full items-center gap-2.5 rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted"
+        >
+          <Icon.Filter size={16} />
+          Règles et filtres
+        </button>
       </div>
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 pb-4">
         <FolderList />
       </div>
       {settingsOpen ? <PreferencesDialog onClose={() => setSettingsOpen(false)} /> : null}
+      {rulesOpen && canRules ? (
+        <RulesDialog mailboxId={activeMailboxId} onClose={() => setRulesOpen(false)} />
+      ) : null}
     </aside>
   );
 }

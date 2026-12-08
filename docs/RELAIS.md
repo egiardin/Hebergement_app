@@ -17,7 +17,9 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`ef51d5e`** « feat(mail): T15 — mettre en attente, ignorer et gérer la rétention ».
+- Dernier commit : **`ab496b7`** « feat(mail): T16 — préférences personnelles, identités et tri ».
+- **Travail en cours non commité** : T17 (tranche A) livré sur le disque (règles/filtres Sieve) —
+  `./scripts/verify.sh` vert (181 passés, 1 ignoré). **Committer uniquement après accord explicite.**
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -55,17 +57,28 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   dossier **réel** « En attente » (`role: "snoozed"`) ; réveil par **tâche de fond** (`lifespan`,
   verrou advisory, reprise après redémarrage, navigateur fermé OK) ; actions `snooze`/`unsnooze`/
   `mute`/`unmute` ; rétention Stalwart (30 j) exposée **indicative** ; front `SnoozeMenu` + badges.
-- **PROCHAIN LOT : T16 — « Préférences personnelles, identités et dossiers avancés »** :
-  brancher nom affiché / couleur / signature sur le réglage **de chaque adresse** (la
-  `PATCH /mail/accounts/{id}/settings` existe déjà LOT 3/T16 partiel) ; préférences de densité,
-  panneau de lecture, progression après action, raccourcis, durée d'annulation, mode conversation,
-  langue/fuseau selon les capacités ; vues « non lus d'abord », « suivis d'abord », importants,
-  sections/catégories quand leurs critères sont définis (documenter la règle de classement Pierre +
-  comportement après correction manuelle). Critère : préférences **par utilisateur** (deux membres
-  d'une même organisation ne se marchent pas dessus), modifier la signature de `reservation@` laisse
-  intacte `contact@`, persistance après reconnexion, rendu en **vue unifiée**. Source [8].
-- **Puis** T17 → T20 (filtres/modèles/contacts/répondeur, sync/hors-ligne, clavier/accessibilité,
-  fonctions étendues), puis **T21** (durcissement/perf) et **T22** (recette + relais).
+- **T16** : préférences personnelles, identités et tri — **FAIT** (commit `ab496b7`) :
+  fenêtre **Réglages** (engrenage dans le rail) → identités **par adresse** (nom affiché / couleur /
+  signature) via `PATCH /mail/accounts/{id}/settings` ; préférences **personnelles** en
+  `localStorage` indexé par `user.id` (`lib/prefs.js`) ; **tri** de liste stable (plus récent /
+  non lus d'abord / suivis d'abord). Base gelée, vue unifiée préservée.
+- **T17 — « Filtres, modèles, contacts et réponses automatiques »** : périmètre arbitré avec le
+  propriétaire en tranches. **Tranche A — FAIT** (règles de classement Sieve) : écran de règles
+  (critères + actions cumulables + activation + ordre), **prévisualisation** sans écriture,
+  **application rétroactive** bornée, persistance **serveur** dans un **script Sieve unique actif**
+  par boîte (`SieveScript/get|set`, RFC 9661) — classement **navigateur fermé**, **isolation par
+  boîte** (`contact@` ≠ `reservations@`), **aucune migration** (liste des règles embarquée dans un
+  commentaire du script, **base gelée** intacte). Routes `GET/PUT /mail/filters`,
+  `POST /mail/filters/preview`, `POST /mail/filters/apply` (`routers/mail.py`) ; moteur pur +
+  accès Stalwart `services/api/app/services/mail_rules.py` ; capacité `sieve` dans `jmap_client`.
+  Front : `services/web/src/lib/filters.js`, `RulesDialog.jsx`, bouton « Règles et filtres » du rail.
+- **PROCHAIN LOT : T17 (tranches B/C/D restantes)** — **répondeur d'absence** (`vacationresponse`,
+  RFC 9073, dates **bornées** + garde-fou anti-boucle), **blocage d'expéditeur** (règle de rejet
+  `discard`), **modèles** de réponse et **suggestions de destinataires** bornées au périmètre
+  autorisé. Trancher client vs serveur avec le propriétaire (modèles = `localStorage` ? blocage =
+  filtre Sieve ?) avant de coder.
+- **Puis** T18 → T20 (sync/hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21**
+  (durcissement/perf) et **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -125,24 +138,22 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12, §5.12 T13, §5.13 T14, §5.14 T15), puis proposer un **plan détaillé pour T16**
-avant d'écrire du code.
+(§5.11 T12 … **§5.16 T17**), puis proposer un **plan détaillé pour la suite de T17**
+(tranches B/C/D) avant d'écrire du code.
 
-### Suite immédiate — T16 (pistes à trancher avec le propriétaire)
+### Suite immédiate — T17 tranches B/C/D (pistes à trancher avec le propriétaire)
 
-- **Préférences par utilisateur** : le critère de recette exige que deux membres d'une **même
-  organisation** gardent des préférences **distinctes**. Décider du stockage : côté **serveur**
-  (nouvelle table/colonne ⇒ migration, `db/init.sql` gelé, validation requise) **ou** côté
-  **navigateur** (`localStorage` par `user.id`, comme les brouillons T11) — trancher avec le
-  propriétaire.
-- **Périmètre des préférences** : densité, panneau de lecture (volet), progression après action,
-  raccourcis, **durée d'annulation** (réutiliser le barème T14), mode conversation, langue/fuseau.
-  Distinguer ce qui est **affichage client** (immédiat) de ce qui touche le **serveur**.
-- **Identités** : `PATCH /mail/accounts/{id}/settings` (nom affiché, couleur, signature) existe
-  déjà — vérifier l'**indépendance par adresse** (modifier `reservation@` ne touche pas `contact@`)
-  et le rendu en **vue unifiée**.
-- **Vues « non lus d'abord » / « suivis d'abord » / importants / catégories** : définir les
-  critères d'abord (tri client ? filtre JMAP ?) ; pour les **catégories**, documenter la règle de
-  classement Pierre **et** le comportement après **correction manuelle** dans `docs/MAIL.md`.
-- **Preuves** : préférences persistées après reconnexion, deux utilisateurs isolés, signature par
-  adresse, rendu unifié, corpus de référence classé.
+- **Tranche A faite** : règles/filtres Sieve (§5.16), `GET/PUT /mail/filters` +
+  `POST /mail/filters/preview|apply`, moteur `mail_rules.py`, écran `RulesDialog.jsx`. **Ne pas
+  casser l'isolation par boîte ni la persistance dans le script Sieve unique.**
+- **Répondeur d'absence (tranche B)** : Stalwart 1.2.4 annonce `urn:ietf:params:jmap:vacationresponse`
+  (RFC 9073 `VacationResponse/get|set`) — vérifier en live ce qui est réellement exposé ; dates
+  **bornées**, **ne pas répondre à une réponse automatique** (garde-fou), désactivation.
+- **Blocage d'expéditeur (tranche C)** : trancher **filtre Sieve `discard`** (cohérent avec la
+  tranche A) **vs** autre mécanisme ; interface + confirmation.
+- **Modèles / suggestions (tranche D)** : trancher **client** (`localStorage`, comme `lib/prefs.js`)
+  **vs** serveur ; suggestions de destinataires **bornées au périmètre autorisé** (comptes visibles
+  par l'utilisateur, jamais l'annuaire entier).
+- **Preuves** : répondeur borné + anti-boucle, blocage effectif, modèle inséré puis modifié ;
+  conserver la preuve A déjà acquise (classement **navigateur fermé**, isolation **boîte A ≠ B**,
+  prévisualisation **sans écriture**).
