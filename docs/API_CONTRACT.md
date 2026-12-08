@@ -105,6 +105,8 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `GET /api/mail/attachments/{blob_id}?mailbox_id=1[&inline=1]` -> flux du fichier (`Content-Disposition: inline` et `Content-Type` réel si `inline=1` pour un format de la liste blanche image/PDF/texte, `attachment` sinon) ; **404** si la référence ne concerne pas la boîte.
 - `PATCH /api/mail/accounts/{mailbox_id}/settings`
   - Body : `{ "display_name": "Direction Hôtel A", "signature_html": "<p>Cordialement...</p>", "color_tag": "#0f766e" }`
+  - Réglages **propres à l'adresse** : modifier une adresse est **sans effet** sur les autres (la signature de `reservation@` ne touche pas `contact@`). `display_name` non vide, `color_tag` au format `#RRGGBB` (sinon **422**). `signature_html` sert de bloc de signature à la rédaction (T10). Réponse **204**.
+  - Les préférences **personnelles** d'affichage (tri de la liste : `standard` / `unread` / `starred`) ne passent pas par l'API : elles sont conservées **côté client, par utilisateur** (T16).
 - `GET /api/mail/labels?mailbox_id=1` — libellés de la boîte (union des adresses, ids préfixés `"<mailbox_id>:"`, en vue unifiée).
   - Réponse 200 : `[{ "id": "l1", "name": "Clients", "parent_id": null, "color": "#568b47", "unread_count": 2, "total_count": 12 }]`
   - Un libellé est une boîte JMAP sans rôle standard ; `parent_id` porte l'imbrication. La **couleur est déduite du nom** (Stalwart n'en persiste aucune) : stable, jamais modifiable.

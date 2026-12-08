@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import Icon from "../components/Icon.jsx";
 import Avatar from "../components/Avatar.jsx";
 import { displayName, listDate, pluralize } from "../lib/format.js";
+import { SORT_OPTIONS, sortThreads } from "../lib/prefs.js";
 import { useMail } from "./MailProvider.jsx";
 import AdvancedSearch from "./AdvancedSearch.jsx";
 import SnoozeMenu from "./SnoozeMenu.jsx";
@@ -487,6 +488,8 @@ export default function ThreadList({ className = "flex" }) {
     setSelectionTo,
     clearSelection,
     runAction,
+    prefs,
+    setPref,
   } = useMail();
 
   const [scopeExtended, setScopeExtended] = useState(false);
@@ -510,7 +513,10 @@ export default function ThreadList({ className = "flex" }) {
   );
   const colorFor = (name) => colorByName.get(name);
 
-  const pageIds = threads.items.map((item) => item.thread_id);
+  // Tri d'affichage (T16) : préférence personnelle appliquée par-dessus l'ordre
+  // du serveur (date décroissante), de façon **stable**.
+  const items = useMemo(() => sortThreads(threads.items, prefs.sort), [threads.items, prefs.sort]);
+  const pageIds = items.map((item) => item.thread_id);
   const allSelected = hasItems && pageIds.every((id) => selection.includes(id));
   const selecting = selection.length > 0 || scopeExtended;
   const selectedCount = scopeExtended ? threads.total : selection.length;
@@ -651,6 +657,22 @@ export default function ThreadList({ className = "flex" }) {
             : pluralize(threads.total, "conversation")}
         </span>
         <div className="ml-auto flex items-center gap-1 text-xs">
+          <label className="mr-1 flex items-center gap-1 text-muted">
+            <Icon.Sort size={14} className="flex-none" />
+            <span className="sr-only">Trier les conversations</span>
+            <select
+              value={prefs.sort}
+              onChange={(event) => setPref("sort", event.target.value)}
+              aria-label="Trier les conversations"
+              className="rounded-full border border-border-nav bg-surface-warm py-1 pl-2 pr-5 font-bold text-ink outline-none transition hover:border-forest focus:border-forest"
+            >
+              {SORT_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <button
             type="button"
             disabled={page <= 1}
@@ -757,7 +779,7 @@ export default function ThreadList({ className = "flex" }) {
         {hasItems ? (
           <>
             <ul>
-              {threads.items.map((item) => (
+              {items.map((item) => (
                 <ThreadRow
                   key={item.thread_id}
                   item={item}

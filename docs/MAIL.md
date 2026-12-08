@@ -812,6 +812,42 @@ annulation → Brouillons, `cannotUnsend`, replanification, 404). `npm run build
 Vérification : backend T15 vert (actions `snooze`/`unsnooze`/`mute`/`unmute`, dossier `snoozed`,
 réveil par tâche de fond, rétention exposée) ; `npm run build` vert.
 
+### 5.15 Préférences personnelles, identités et tri (T16 — livré)
+
+#### Portée de ce lot
+
+- **Identités par adresse** : la fenêtre **Réglages** (`PreferencesDialog.jsx`, entrée « Réglages »
+  dans le rail de navigation) branche enfin l'endpoint serveur
+  `PATCH /mail/accounts/{id}/settings` — **nom affiché**, **couleur** et **signature** de chaque
+  adresse. Les adresses sont **indépendantes** : enregistrer `reservation@` ne touche pas
+  `contact@` (persisté dans la table `mailboxes`, par `mailbox_id`).
+- **Préférences personnelles** : tri de la liste des conversations — **Plus récent d'abord**
+  (défaut, ordre serveur), **Non lus d'abord**, **Suivis d'abord**. Réglable depuis la fenêtre
+  Réglages **et** par un sélecteur compact dans l'en-tête de liste.
+
+#### Stockage — local, **par utilisateur**
+
+- Les préférences d'affichage vivent dans le stockage local (`lib/prefs.js`, clé
+  `pierre.workspace.prefs`), indexées par **identifiant d'utilisateur** : deux membres d'une même
+  organisation sur un même poste gardent des réglages **distincts** (critère de recette), et ils
+  **survivent à la reconnexion**. La base reste **gelée** (`db/init.sql` intact) — décision du
+  propriétaire : pas de nouvelle table serveur pour ce lot.
+- Le **tri est stable** (`sortThreads`) : à critère égal (tous lus, ou tous non suivis), l'ordre du
+  serveur (date décroissante) est conservé — le rendu en **vue unifiée** reste cohérent.
+
+#### Écart avec Gmail (assumé)
+
+- Gmail persiste les préférences **côté serveur** (compte Google) ; ici, pour ne pas toucher la base
+  gelée, l'affichage est réglé **par navigateur**. Conséquence : les préférences ne suivent pas d'un
+  poste à l'autre (les **identités**, elles, suivent car elles sont en base).
+- Le cahier mentionne d'autres préférences (densité, panneau de lecture, durée d'annulation,
+  mode conversation, langue/fuseau) et les vues « importants » / « catégories » : **hors périmètre
+  de ce lot** (arbitrage avec le propriétaire), à reprendre plus tard. La règle de classement des
+  catégories et son comportement après correction manuelle restent à définir.
+
+Vérification : `npm run build` vert (61 modules) ; backend inchangé (`PATCH .../settings` déjà en
+place et testé).
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -840,7 +876,8 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | livré | `client_key` + trace `Message-ID`, réconciliation avant resoumission ; DSN reporté (T20) |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | `EmailSubmission/set` (`HOLDFOR`/`HOLDUNTIL`) | T14 | livré | mise en attente **native** Stalwart (FUTURERELEASE, `maxDelayedSend` 30 j) : retenue réelle côté serveur, pas de worker ni migration ; vue « Programmés » mono-boîte |
 | Mise en attente | [7] | Retour en réception à l'échéance | `POST /mail/messages/actions` (`snooze`/`unsnooze`/`mute`/`unmute`) | T15 | livré | pas de snooze natif Stalwart : mots-clés `$snoozed`/`$snoozed-until:<iso>` + dossier réel `role: "snoozed"` + tâche de fond (verrou advisory, reprise après redémarrage) ; réponses ramenées par le jeu normal des mots-clés (pas de « réveil à une réponse » Gmail dédié) ; rétention affichée **indicative** |
-| Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | — |
+| Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | fenêtre **Réglages** livrée : nom affiché, couleur et signature **par adresse** (indépendantes, persistées en base) |
+| Préférences personnelles | [8] | Réglages d'affichage isolés par utilisateur, persistants | client (`localStorage`, par `user.id`) | T16 | livré | **tri** de liste (plus récent / non lus d'abord / suivis d'abord) ; stockage **local** (base gelée) → ne suit pas d'un poste à l'autre ; autres préférences (densité, volet, mode conversation, langue/fuseau) et vues importants/catégories **hors périmètre de ce lot** |
 | Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` | T17 | dépendance ouverte | capacité disponible, UI à concevoir |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |

@@ -12,6 +12,8 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { api, uploadFile } from "../lib/api.js";
 import { parseRecipients } from "../lib/compose.js";
 import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
+import { loadPrefs, savePrefs } from "../lib/prefs.js";
+import { useAuth } from "../auth/AuthProvider.jsx";
 
 const MailContext = createContext(null);
 
@@ -174,6 +176,12 @@ export function MailProvider({ children }) {
   const params = useParams();
   const [searchParams] = useSearchParams();
 
+  // Préférences personnelles (T16) : stockage local **par utilisateur** — deux
+  // membres d'une même organisation sur ce poste gardent des réglages distincts.
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
+  const [prefs, setPrefs] = useState(() => loadPrefs(userId));
+
   const [accounts, setAccounts] = useState([]);
   const [folders, setFolders] = useState([]);
   const [threads, setThreads] = useState({ total: 0, items: [] });
@@ -250,6 +258,16 @@ export function MailProvider({ children }) {
       active = false;
     };
   }, []);
+
+  // Préférences (T16) : rechargées quand l'utilisateur change, enregistrées à
+  // chaque modification — toujours sous la clé de l'utilisateur courant.
+  useEffect(() => {
+    setPrefs(loadPrefs(userId));
+  }, [userId]);
+
+  useEffect(() => {
+    savePrefs(userId, prefs);
+  }, [userId, prefs]);
 
   // Sans boîte dans l'URL : on bascule sur la boîte par défaut.
   useEffect(() => {
@@ -1129,6 +1147,22 @@ export function MailProvider({ children }) {
     if (restored.length) replaceComposes([...composesRef.current, ...restored]);
   }, [replaceComposes]);
 
+  /** Change une préférence personnelle (persistée localement, par utilisateur). */
+  const setPref = useCallback((key, value) => {
+    setPrefs((current) => ({ ...current, [key]: value }));
+  }, []);
+
+  /**
+   * Enregistre les réglages d'une **adresse** (nom affiché, couleur, signature),
+   * indépendants d'une adresse à l'autre : `PATCH /mail/accounts/{id}/settings`.
+   */
+  const updateAccount = useCallback(async (mailboxId, values) => {
+    await api.patch(`/mail/accounts/${mailboxId}/settings`, values);
+    setAccounts((current) =>
+      current.map((box) => (box.id === mailboxId ? { ...box, ...values } : box))
+    );
+  }, []);
+
   const activeMailbox = useMemo(
     () => (activeMailboxId === "all" ? null : accounts.find((box) => box.id === activeMailboxId)),
     [accounts, activeMailboxId]
@@ -1159,6 +1193,7 @@ export function MailProvider({ children }) {
       loadingScheduled,
       scheduledView,
       undoToast,
+      prefs,
       selectMailbox,
       selectFolder,
       openThread,
@@ -1189,6 +1224,8 @@ export function MailProvider({ children }) {
       cancelScheduledSend,
       rescheduleScheduled,
       dismissUndoToast,
+      setPref,
+      updateAccount,
     }),
     [
       accounts,
@@ -1213,6 +1250,7 @@ export function MailProvider({ children }) {
       loadingScheduled,
       scheduledView,
       undoToast,
+      prefs,
       selectMailbox,
       selectFolder,
       openThread,
@@ -1243,6 +1281,8 @@ export function MailProvider({ children }) {
       cancelScheduledSend,
       rescheduleScheduled,
       dismissUndoToast,
+      setPref,
+      updateAccount,
     ]
   );
 

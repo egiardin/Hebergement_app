@@ -10,6 +10,7 @@ import ScheduledList from "../mail/ScheduledList.jsx";
 import ThreadList from "../mail/ThreadList.jsx";
 import ThreadReader from "../mail/ThreadReader.jsx";
 import ComposeWindow from "../mail/ComposeWindow.jsx";
+import PreferencesDialog from "../mail/PreferencesDialog.jsx";
 
 function ComposeDock() {
   const { composes } = useMail();
@@ -29,6 +30,7 @@ function ComposeDock() {
  */
 function MailRail({ drawerOpen, railCollapsed, onClose }) {
   const { openCompose } = useMail();
+  const [settingsOpen, setSettingsOpen] = useState(false);
   return (
     <aside
       aria-label="Navigation de la messagerie"
@@ -60,10 +62,22 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
       </div>
       <div className="p-3">
         <AccountSwitcher />
+        <button
+          type="button"
+          onClick={() => {
+            setSettingsOpen(true);
+            onClose();
+          }}
+          className="mt-2 flex w-full items-center gap-2.5 rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark"
+        >
+          <Icon.Settings size={16} />
+          Réglages
+        </button>
       </div>
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 pb-4">
         <FolderList />
       </div>
+      {settingsOpen ? <PreferencesDialog onClose={() => setSettingsOpen(false)} /> : null}
     </aside>
   );
 }
