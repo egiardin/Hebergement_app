@@ -17,7 +17,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`dff2320`** « feat(mail): T13 — envoi unique et état honnête ».
+- Dernier commit : **`e2dd34e`** « feat(mail): T14 — annuler ou programmer un envoi ».
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -45,14 +45,21 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 - **T11** : sauvegarde et reprise des brouillons — **FAIT** (commit `53d45f5`).
 - **T12** : pièces jointes de bout en bout — **FAIT** (commit `ca4c759`).
 - **T13** : envoi unique et état honnête — **FAIT** (commit `dff2320`).
-- **PROCHAIN LOT : T14 — « Annuler ou programmer un envoi »** : délai configurable 5/10/20/30 s
-  avec annulation au clavier, retenue **réelle** de la remise côté serveur pendant le délai,
-  envoi programmé (fuseau explicite, liste, annulation, modification, retour au brouillon).
-  Capacité native de mise en attente **si Stalwart la fournit** (`EmailSubmission` / `holdUntil` à
-  **vérifier**), sinon file persistante avec verrouillage et reprise ; documenter l'articulation
-  avec le `201` de l'envoi immédiat **avant** de brancher l'interface. Sources [5–6].
-- **Puis** T15 → T20 (mise en attente/rétention, préférences/identités, filtres/modèles/contacts,
-  sync/hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21** (durcissement/perf) et
+- **T14** : annuler ou programmer un envoi — **FAIT** (commit `e2dd34e`) : mise en attente
+  **native** (FUTURERELEASE `HOLDFOR`/`HOLDUNTIL`, `maxDelayedSend` 30 j, base gelée intacte),
+  `POST /mail/send` → **201 `scheduled`**, `GET /mail/scheduled`, `POST /mail/scheduled/{id}`
+  (`cancel` → Brouillons / `reschedule`) ; front : barème 5/10/20/30 s, annulation clavier,
+  vue **Programmés** dédiée. Idempotence T13 préservée.
+- **PROCHAIN LOT : T15 — « Mettre en attente, ignorer et gérer la rétention »** : mise en attente
+  d'un **fil** (choix d'une date, retour en réception à l'échéance, comportement si une réponse
+  arrive avant l'échéance), **ignorer/réactiver** (+ classement lors d'une nouvelle réponse),
+  **vues « En attente » et « Programmés » distinctes** (la vue Programmés existe déjà, T14), et
+  **politique de rétention réelle** de Stalwart pour spam/corbeille (afficher l'échéance, documenter
+  l'écart avec Gmail). Critère de recette : échéance en arrière-plan (navigateur fermé), action
+  annulée, fil déplacé manuellement, réveils simultanés ; restauration avant purge / disparition
+  après purge sur données synthétiques, horloge contrôlée. Sources [3, 7].
+- **Puis** T16 → T20 (préférences/identités/dossiers avancés, filtres/modèles/contacts, sync/
+  hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21** (durcissement/perf) et
   **T22** (recette + relais).
 
 ### Architecture et fichiers clés
@@ -78,6 +85,16 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   perdue / timeout / 5xx) sans rejeu aveugle. Côté client : `clientKey` persistant (compose +
   `localStorage`), garde `sendTrackers`, état `uncertain` + « Revérifier l’envoi ». **Ne pas
   casser cette idempotence.**
+- **Jalon envoi différé (T14)** : `POST /mail/send` accepte `undo_delay` (5/10/20/30 s) **ou**
+  `send_at` (fuseau explicite) ; mise en attente **native** Stalwart via `EmailSubmission/set`
+  `mailFrom.parameters` `HOLDFOR`/`HOLDUNTIL` (FUTURERELEASE) — le message reste en Brouillons tant
+  qu'il n'est pas remis. Réponse **201 `scheduled`** (`submission_id`, `send_at`, `can_cancel`,
+  `delay_seconds`). `GET /mail/scheduled?mailbox_id=1` (dossier virtuel `scheduled`, **mono-boîte
+  uniquement**) ; `POST /mail/scheduled/{submission_id}` (`cancel` → Brouillons, `reschedule`) ;
+  **404** inconnu / **409** `cannotUnsend` (déjà parti) / **422** fuseau naïf ou passé. Front :
+  `ComposeWindow` (barème « Annuler après » + panneau `datetime-local` → `toISOString()`),
+  `UndoSendToast` (décompte réel, annulation clic + touche « z », Échap), `ScheduledList`.
+  **Ne pas casser ces routes ni l'idempotence T13.**
 
 ### Vérification — important
 
@@ -103,15 +120,20 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12, §5.12 T13), puis proposer un **plan détaillé pour T14** avant d'écrire du code.
+(§5.11 T12, §5.12 T13, §5.13 T14), puis proposer un **plan détaillé pour T15** avant d'écrire du
+code.
 
-### Suite immédiate — T14 (pistes à trancher avec le propriétaire)
+### Suite immédiate — T15 (pistes à trancher avec le propriétaire)
 
-- **Vérifier d'abord** sur Stalwart 1.2.4 la capacité de mise en attente (`EmailSubmission/set`
-  et une éventuelle propriété `holdUntil`) ; décider **capacité native** vs **file persistante**
-  (table + worker) — attention : `db/init.sql` est **gelé**, toute migration exige validation.
-- **Articulation avec le `201` immédiat** de T13 : ne pas casser l'idempotence (`client_key` +
-  trace `Message-ID`) ; le délai d'annulation doit retenir la remise **côté serveur**, pas
-  seulement masquer un bouton.
-- **Front** : délai 5/10/20/30 s, annulation au clavier, vue « Programmés » (distincte de
-  « En attente » de T15), retour au brouillon.
+- **Vues distinctes** : « Programmés » existe déjà (T14, dossier virtuel `scheduled`) ; « En
+  attente » est une vue **nouvelle** (mise en attente d'un **fil**, pas d'un envoi). Décider du
+  rôle/nom JMAP (mot-clé ou boîte sans rôle) et de l'ordre de navigation.
+- **Mise en attente d'un fil** : choix d'une date, **retour en réception à l'échéance** — le
+  mécanisme Stalwart (mot-clé `$snooze` ? Sieve ? autre) est **à vérifier** ; `db/init.sql` est
+  **gelé**, toute migration exige validation. Comportement à définir si une **réponse arrive avant
+  l'échéance**.
+- **Ignorer/réactiver** : nouveau mot-clé/état, classement lors d'une **nouvelle réponse**.
+- **Rétention spam/corbeille** : lire la politique **réelle** de Stalwart (durée, échéance),
+  l'afficher, et **documenter l'écart** avec Gmail dans `docs/MAIL.md`.
+- **Preuves** : horloge contrôlée ; navigateur fermé ; action annulée ; fil déplacé manuellement ;
+  réveils simultanés ; restauration avant purge / disparition après purge.
