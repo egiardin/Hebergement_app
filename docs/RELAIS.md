@@ -17,7 +17,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`53d45f5`** « feat(mail): T11 — sauvegarde et reprise des brouillons ».
+- Dernier commit : **`dff2320`** « feat(mail): T13 — envoi unique et état honnête ».
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -33,7 +33,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
    `docs/PROGRESS.md` (+ détails dans `docs/MAIL.md`).
 6. **Demander l'autorisation explicite** du propriétaire **avant tout `git commit`**.
 
-### État d'avancement (au 2026-12-08)
+### État d'avancement (au 2026-12-09)
 
 - **T01–T04** : référence + circuit technique — **FAIT**.
 - **T05** : navigation / présentation Pierre — **livré**, sauf les « preuves visuelles »
@@ -43,15 +43,17 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   annulation, libellés + recherche — **FAIT**.
 - **T10** : rédiger, répondre, transférer — **FAIT** (commit `82833e1`).
 - **T11** : sauvegarde et reprise des brouillons — **FAIT** (commit `53d45f5`).
-- **PROCHAIN LOT : T12 — « Gérer les pièces jointes de bout en bout »** (sélecteur +
-  glisser-déposer, progression / retrait / annulation / nouvelle tentative, limites réelles de
-  Stalwart et du transport pour les fichiers individuels et le total, association au brouillon et
-  au compte, fichiers de même nom, images incorporées, aperçu des formats compatibles,
-  téléchargement en flux, cycle de vie des fichiers temporaires ; « envoyer pendant un upload »
-  doit avoir un comportement explicite).
-- **Puis** T13 → T20 (envoi idempotent, annuler/programmer, mise en attente/rétention,
-  préférences/identités, filtres/modèles/contacts, sync/hors-ligne, clavier/accessibilité,
-  fonctions étendues), puis **T21** (durcissement/perf) et **T22** (recette + relais).
+- **T12** : pièces jointes de bout en bout — **FAIT** (commit `ca4c759`).
+- **T13** : envoi unique et état honnête — **FAIT** (commit `dff2320`).
+- **PROCHAIN LOT : T14 — « Annuler ou programmer un envoi »** : délai configurable 5/10/20/30 s
+  avec annulation au clavier, retenue **réelle** de la remise côté serveur pendant le délai,
+  envoi programmé (fuseau explicite, liste, annulation, modification, retour au brouillon).
+  Capacité native de mise en attente **si Stalwart la fournit** (`EmailSubmission` / `holdUntil` à
+  **vérifier**), sinon file persistante avec verrouillage et reprise ; documenter l'articulation
+  avec le `201` de l'envoi immédiat **avant** de brancher l'interface. Sources [5–6].
+- **Puis** T15 → T20 (mise en attente/rétention, préférences/identités, filtres/modèles/contacts,
+  sync/hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21** (durcissement/perf) et
+  **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -68,6 +70,14 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   par brouillon (lot 3) ; côté client : identifiant d'application stable `compose-<n>`,
   enregistrements sérialisés (jeton d'ordre), copie locale **séparée** de la version confirmée
   (`draftId`), conflit **409 → « à reprendre »**. **Ne pas casser ce comportement.**
+- **Jalon envoi (T13)** : tout envoi porte une `client_key` (obligatoire, **422** sinon) dont le
+  serveur dérive une trace durable `Message-ID = <client_key@domaine>` posée à la création
+  (`header:Message-ID:asMessageIds`, RFC 8621 §4.6) ; **avant toute resoumission**, réconciliation
+  `Email/query` sur `header:Message-ID` (`$draft` ⇒ reprise, Envoyés ⇒ `accepted`) ; verrou
+  `pg_advisory_xact_lock` sur la trace ; succès **201 `accepted`**, **202 `uncertain`** (réponse
+  perdue / timeout / 5xx) sans rejeu aveugle. Côté client : `clientKey` persistant (compose +
+  `localStorage`), garde `sendTrackers`, état `uncertain` + « Revérifier l’envoi ». **Ne pas
+  casser cette idempotence.**
 
 ### Vérification — important
 
@@ -92,5 +102,16 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 
 ### Démarrage
 
-Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md`, puis proposer un
-**plan détaillé pour T12** avant d'écrire du code.
+Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
+(§5.11 T12, §5.12 T13), puis proposer un **plan détaillé pour T14** avant d'écrire du code.
+
+### Suite immédiate — T14 (pistes à trancher avec le propriétaire)
+
+- **Vérifier d'abord** sur Stalwart 1.2.4 la capacité de mise en attente (`EmailSubmission/set`
+  et une éventuelle propriété `holdUntil`) ; décider **capacité native** vs **file persistante**
+  (table + worker) — attention : `db/init.sql` est **gelé**, toute migration exige validation.
+- **Articulation avec le `201` immédiat** de T13 : ne pas casser l'idempotence (`client_key` +
+  trace `Message-ID`) ; le délai d'annulation doit retenir la remise **côté serveur**, pas
+  seulement masquer un bouton.
+- **Front** : délai 5/10/20/30 s, annulation au clavier, vue « Programmés » (distincte de
+  « En attente » de T15), retour au brouillon.
