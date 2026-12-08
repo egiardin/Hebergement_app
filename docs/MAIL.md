@@ -511,6 +511,62 @@ de la page, par libellé, dans les indésirables, négation + `OR`, expression a
 bornes de dates, libellé inconnu en mono-boîte, cible absente en vue unifiée). `npm run build`
 vert.
 
+### 5.9 Rédiger, répondre, transférer (T10 — livré)
+
+Aucune route nouvelle : `POST /mail/send`, `POST /mail/drafts` et le champ `in_reply_to` du
+lot 3 portent déjà envoi, brouillon et réponse. Le seul enrichissement serveur est l'exposition
+de l'en-tête `Reply-To` dans le détail de fil (`reply_to`, §5 du contrat), résolu depuis le
+message sélectionné.
+
+#### Éditeur de composition
+
+`ComposeWindow.jsx` (réécrit en T10) offre **plusieurs compositions simultanées** (fenêtres
+flottantes empilées, dock), **réduction**, **agrandissement** (plein écran mobile) et
+**fermeture avec conservation du brouillon** (l'autosauvegarde 10 s du lot 6a reste en place).
+
+- **Expéditeur** : sélecteur « De » parmi les adresses de l'organisation, **modifiable en
+  composition neuve**, **figé** pour une réponse ou un transfert (l'adresse d'origine de la
+  conversation est imposée).
+- **Destinataires** : À / Cc / Cci, **plusieurs adresses par champ** — `parseRecipients`
+  découpe sur virgule, point-virgule et retour ligne, nettoie les espaces et ignore les entrées
+  vides ; le **collage en bloc** d'une liste est donc accepté sans qu'une entrée vide ne casse
+  l'envoi. Une adresse invalide est refusée par le serveur (**422**).
+- **Objet et corps** : objet simple ; corps **riche** (gras, italique, souligné, lien, liste à
+  puces, liste numérotée) via `document.execCommand`, **annuler / rétablir**, et bascule
+  **texte simple ↔ HTML** (`textToHtml` convertit le texte au retour en HTML). L'éditeur n'est
+  **pas contrôlé** : le DOM n'est réécrit qu'au montage ou au changement de mode, ce qui
+  préserve le curseur.
+- **Signature** : le bloc de signature de l'adresse (`signature_html`) est ajouté **une seule
+  fois, à l'ouverture** de la composition ; les éditions ultérieures du corps ne le
+  dupliquent pas.
+
+#### Envoi : répondre, répondre à tous, transférer
+
+`lib/compose.js` (logique pure, testée hors rendu) :
+
+- **Répondre** : destinataire = `Reply-To` **s'il est présent**, sinon `from`. Un seul
+  destinataire.
+- **Répondre à tous** : reprend `to` + `cc`, **retire les adresses propres** de l'utilisateur
+  (les comptes de l'organisation) et **déduplique** (une adresse déjà en À n'est pas répétée en
+  Cc) ; le `Cc` est affiché automatiquement si non vide.
+- **Transférer** : objet préfixé `Fwd:` (`replySubject` n'ajoute le préfixe qu'une fois),
+  citation de l'original (`quoteForward`, en-tête « ---------- Message transféré ---------- »)
+  et **pièces jointes d'origine repréparées** — la référence signée HMAC du fil rejoint
+  directement `attachment_ids`.
+- La réponse construit `inReplyTo` / `references` **côté serveur** depuis le message
+  sélectionné (mécanisme T07) : la réponse reste **attachée au bon fil**. Le client transmet
+  `in_reply_to = <id JMAP du message>` et la citation de ce message précis.
+
+#### En-têtes et corps cohérents
+
+Le destinataire réel reçoit les bons en-têtes (`To`/`Cc`/`Reply-To`) et un corps **texte et
+HTML cohérents** : `Email/set` écrit `textBody` et `htmlBody` ; à l'envoi, `EmailSubmission/set`
+place la copie dans **Envoyés**, retire `$draft` et marque `$seen`.
+
+Vérification : 5 tests d'intégration T10 dans `test_mail.py` (`reply_to` exposé / vide,
+plusieurs destinataires et copies (À/Cc/Cci) transmis au `Email/set`, adresse invalide → 422,
+la pièce jointe d'origine rejoint le brouillon de transfert). `npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -525,13 +581,15 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
 | Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
 | Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | image distante bloquée par défaut, `cid:` absent supprimé, liens `noopener`, contenu intégré retiré, accents/HTML mal formé lisibles ; répondre au bon message (référence résolue serveur) |
-| Répondre au bon message | [1] | La réponse au 1ᵉʳ message d'un fil utilise ses destinataires et sa référence | `in_reply_to` → `Email/get`(messageId/references) | T07 | livré | `Reply-To` (en-tête) sera pris en compte en T10 |
+| Répondre au bon message | [1] | La réponse au 1ᵉʳ message d'un fil utilise ses destinataires et sa référence | `in_reply_to` → `Email/get`(messageId/references) | T07 | livré | `Reply-To` (en-tête) pris en compte depuis T10 |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `POST /mail/messages/actions` (`archive`) | T08 | livré | autres libellés conservés ; repli sur le dossier Archive si le message n'avait plus de libellé |
 | Sélection & actions de masse | [2] | Sélection simple/multiple/page/tous-résultats ; lu, étoile, archive, réception, corbeille, spam, suppression + annulation | `POST /mail/messages/actions` | T08 | livré | commande unique pour barre, menus (souris + clavier) et fil ; périmètre « tous les résultats » figé serveur |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | `GET/POST/PATCH/DELETE /mail/labels`, `actions label/unlabel` | T09 | livré | couleur **déduite du nom** (Stalwart n'en persiste aucune) ; suppression préserve les messages et retire les sous-libellés ; réponses ultérieures non étiquetées automatiquement |
 | Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `POST /mail/messages/actions` (`trash`/`restore`/`undo`) | T08 | livré | rétention réelle 30 j Stalwart à vérifier (T15) |
 | Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` (parseur `mail_search`) | T09 | livré | grammaire T09 livrée (texte, guillemets, `from/to/cc/subject/label/in/is/has/after/before`, négation, `OR`) ; `filename:` reconnu mais indisponible (422) ; autres opérateurs Gmail repliés en texte libre (§5.8) |
-| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | partiel | rédaction flottante + plein écran mobile livrés (T05, 6b) ; signature et identité (T16) |
+| Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | livré | éditeur multi-fenêtres (réduction, agrandissement, brouillon conservé à la fermeture), mise en forme (gras/italique/souligné/lien/listes, annuler/rétablir), texte simple ↔ HTML, collage de plusieurs destinataires (virgule/point-virgule/retour ligne), signature appliquée une seule fois à l'ouverture ; édition de la signature par adresse = T16 |
+| Répondre / répondre à tous | [1] | Réponse au bon message, `Reply-To` prioritaire, à tous = To+Cc dédupliqué sans adresses propres | `in_reply_to` → `Email/get`, `POST /mail/send` | T10 | livré | `Reply-To` exposé dans le détail de fil (`reply_to`) ; répondre à tous retire les identités de l'organisation et dédoublonne |
+| Transférer | [1] | Objet `Fwd:`, citation de l'original et pièces jointes d'origine repréparées | `POST /mail/send` (`attachment_ids`) | T10 | livré | la référence signée HMAC du fil est réutilisée telle quelle ; préfixe `Fwd:` ajouté une seule fois |
 | Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement (T11) |
 | Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression (T12) |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
@@ -641,4 +699,16 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   étiquetage dans `ThreadList.jsx`, formulaire de recherche avancée (`AdvancedSearch.jsx` +
   `lib/mailSearch.js`). Tests : `test_mail_search.py` (22) + 18 intégration T09 ;
   `python3 -m pytest` vert (113 passés, 1 ignoré) ; `npm run build` vert.
+- **2026-12-08 (T10)** : rédiger, répondre, transférer. Sans route nouvelle : `POST /mail/send`,
+  `POST /mail/drafts` et `in_reply_to` (lot 3) suffisent ; seul ajout serveur = `reply_to`
+  (en-tête `Reply-To`) exposé dans le détail de fil, résolu depuis le message sélectionné.
+  `ComposeWindow.jsx` réécrit : sélecteur d'expéditeur (modifiable en neuf, figé en réponse/
+  transfert), À/Cc/Cci multi-destinataires (collage virgule/point-virgule/retour ligne),
+  mise en forme riche (`execCommand` : gras/italique/souligné/lien/listes, annuler/rétablir),
+  texte simple ↔ HTML, signature appliquée une seule fois à l'ouverture, plusieurs
+  compositions/réduction/agrandissement/brouillon conservé. `lib/compose.js` : `parseRecipients`,
+  `replyRecipients` (`Reply-To` prioritaire ; à tous = To+Cc dédupliqué moins les adresses
+  propres), `replySubject`, `textToHtml`, `quoteReply`, `quoteForward`. `ThreadReader.jsx` :
+  boutons Répondre / Répondre à tous / Transférer (en-tête et carte). Tests : 5 intégration T10
+  dans `test_mail.py` (58 passés) ; `npm run build` vert (54 modules).
 

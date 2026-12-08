@@ -3,6 +3,12 @@ import { useEffect, useMemo, useState } from "react";
 import Avatar from "../components/Avatar.jsx";
 import Icon from "../components/Icon.jsx";
 import { displayName, fullDate, formatSize, listDate, recipientsLabel } from "../lib/format.js";
+import {
+  quoteForward,
+  quoteReply,
+  replyRecipients,
+  replySubject,
+} from "../lib/compose.js";
 import { collapseQuotes, countRemoteImages, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
 import { useMail } from "./MailProvider.jsx";
 
@@ -25,7 +31,7 @@ function Attachment({ file, mailboxId }) {
 }
 
 /** Message déplié : en-têtes détaillés, corps HTML assaini (citations repliées) ou texte. */
-function MessageCard({ message, mailboxId, showText, onToggle, onReply }) {
+function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyAll, onForward }) {
   const [imagesShown, setImagesShown] = useState(false);
   const remoteImages = useMemo(
     () => countRemoteImages(message.html_body),
@@ -97,13 +103,27 @@ function MessageCard({ message, mailboxId, showText, onToggle, onReply }) {
         </div>
       ) : null}
 
-      <div className="flex items-center gap-3 border-t border-line px-4 py-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line px-4 py-2">
         <button
           type="button"
           onClick={onReply}
           className="flex items-center gap-1.5 text-xs font-bold text-muted transition hover:text-forest"
         >
           <Icon.Reply size={15} /> Répondre
+        </button>
+        <button
+          type="button"
+          onClick={onReplyAll}
+          className="flex items-center gap-1.5 text-xs font-bold text-muted transition hover:text-forest"
+        >
+          <Icon.Reply size={15} /> Répondre à tous
+        </button>
+        <button
+          type="button"
+          onClick={onForward}
+          className="flex items-center gap-1.5 text-xs font-bold text-muted transition hover:text-forest"
+        >
+          <Icon.Send size={15} /> Transférer
         </button>
       </div>
     </article>
@@ -135,8 +155,16 @@ function CollapsedMessage({ message, onExpand }) {
 
 /** Volet de lecture : messages du plus ancien au plus récent, dernier ouvert. */
 export default function ThreadReader({ className = "flex" }) {
-  const { activeThread, loadingThread, activeMailboxId, openCompose, closeThread, runAction, threads } =
-    useMail();
+  const {
+    activeThread,
+    loadingThread,
+    activeMailboxId,
+    accounts,
+    openCompose,
+    closeThread,
+    runAction,
+    threads,
+  } = useMail();
   const [expanded, setExpanded] = useState([]);
   const [showText, setShowText] = useState(false);
 
@@ -162,13 +190,38 @@ export default function ThreadReader({ className = "flex" }) {
     threads.items.find((item) => item.thread_id === activeThread?.thread_id)?.is_starred
   );
 
-  const reply = (message) => {
-    const subject = activeThread?.subject || "";
+  // Adresses de l'utilisateur : exclues de « répondre à tous ».
+  const ownAddresses = accounts.map((box) => box.address);
+
+  /** Ouvre une réponse (au dernier message par défaut) ou une réponse à tous. */
+  const openReply = (message, all = false) => {
+    const target = message || messages[messages.length - 1];
+    const { to, cc } = replyRecipients(target, { all, own: ownAddresses });
     openCompose({
       mailboxId,
-      to: message?.from?.email || messages[0]?.from?.email || "",
-      subject: /^re:/i.test(subject) ? subject : `Re: ${subject}`,
-      inReplyTo: message?.id || messages[0]?.id || null,
+      mode: all ? "replyAll" : "reply",
+      to: to.join(", "),
+      cc: cc.join(", "),
+      showCc: cc.length > 0,
+      subject: replySubject(activeThread?.subject, "Re"),
+      inReplyTo: target?.id || null,
+      htmlBody: quoteReply(target),
+    });
+  };
+
+  /** Prépare un transfert : objet, citation et pièces jointes d'origine reprisent. */
+  const openForward = (message) => {
+    const target = message || messages[messages.length - 1];
+    openCompose({
+      mailboxId,
+      mode: "forward",
+      subject: replySubject(activeThread?.subject, "Fwd"),
+      htmlBody: quoteForward(target, activeThread?.subject),
+      attachments: (target?.attachments || []).map((file) => ({
+        blobId: file.blob_id,
+        name: file.name,
+        size: file.size,
+      })),
     });
   };
 
@@ -272,10 +325,24 @@ export default function ThreadReader({ className = "flex" }) {
             </button>
             <button
               type="button"
-              onClick={() => reply(messages[messages.length - 1])}
+              onClick={() => openReply()}
               className="flex flex-none items-center gap-2 rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
             >
               <Icon.Reply size={16} /> Répondre
+            </button>
+            <button
+              type="button"
+              onClick={() => openReply(null, true)}
+              className="hidden flex-none rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-muted transition hover:border-forest hover:text-forest sm:block"
+            >
+              Répondre à tous
+            </button>
+            <button
+              type="button"
+              onClick={() => openForward()}
+              className="hidden flex-none rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-muted transition hover:border-forest hover:text-forest sm:block"
+            >
+              Transférer
             </button>
           </header>
 
@@ -288,7 +355,9 @@ export default function ThreadReader({ className = "flex" }) {
                   mailboxId={mailboxId}
                   showText={showText}
                   onToggle={() => toggle(message.id)}
-                  onReply={() => reply(message)}
+                  onReply={() => openReply(message)}
+                  onReplyAll={() => openReply(message, true)}
+                  onForward={() => openForward(message)}
                 />
               ) : (
                 <CollapsedMessage

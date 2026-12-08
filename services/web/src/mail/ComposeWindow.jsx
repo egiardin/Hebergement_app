@@ -3,6 +3,8 @@ import { useEffect, useRef } from "react";
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
 import { formatSize } from "../lib/format.js";
+import { htmlToText } from "../lib/sanitize.js";
+import { textToHtml } from "../lib/compose.js";
 import { useMail } from "./MailProvider.jsx";
 
 const AUTOSAVE_MS = 10000;
@@ -22,21 +24,51 @@ function Field({ label, value, onChange, placeholder, type = "text" }) {
   );
 }
 
-/** Fenêtre de rédaction flottante (bas-droite), avec autosauvegarde et pièces jointes. */
+/** Bouton de la barre de mise en forme : n'arrache pas la sélection de l'éditeur. */
+function ToolButton({ icon, label, onClick }) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={onClick}
+      className="flex h-7 w-7 flex-none items-center justify-center rounded text-muted transition hover:bg-cream hover:text-ink"
+    >
+      {icon}
+    </button>
+  );
+}
+
+/** Fenêtre de rédaction flottante : expéditeur, mise en forme, texte/HTML, pièces jointes. */
 export default function ComposeWindow({ compose }) {
-  const { updateCompose, closeCompose, saveCompose, sendCompose, uploadAttachment } = useMail();
+  const {
+    accounts,
+    updateCompose,
+    closeCompose,
+    saveCompose,
+    sendCompose,
+    uploadAttachment,
+  } = useMail();
   const editorRef = useRef(null);
+  const textRef = useRef(null);
   const fileRef = useRef(null);
 
-  // Éditeur non contrôlé : on n'écrit dans le DOM qu'au montage pour préserver le curseur.
+  // Éditeur non contrôlé : on n'écrit dans le DOM qu'au montage (ou au changement
+  // de mode) pour préserver le curseur.
   useEffect(() => {
+    if (compose.textMode) return;
     if (editorRef.current && editorRef.current.innerHTML !== compose.htmlBody) {
       editorRef.current.innerHTML = compose.htmlBody;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compose.id]);
+  }, [compose.id, compose.textMode]);
 
-  const readBody = () => editorRef.current?.innerHTML ?? "";
+  /** Corps courant, dans son format canonique HTML. */
+  const readBody = () =>
+    compose.textMode
+      ? textToHtml(textRef.current?.value ?? "")
+      : editorRef.current?.innerHTML ?? "";
 
   // Autosauvegarde périodique tant que la fenêtre n'est pas en cours d'envoi.
   useEffect(() => {
@@ -48,7 +80,8 @@ export default function ComposeWindow({ compose }) {
       saveCompose(compose.id);
     }, AUTOSAVE_MS);
     return () => clearInterval(timer);
-  }, [compose.id, compose.status, saveCompose, updateCompose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compose.id, compose.status, compose.textMode, saveCompose, updateCompose]);
 
   const onSend = async () => {
     updateCompose(compose.id, { htmlBody: readBody() });
@@ -64,6 +97,23 @@ export default function ComposeWindow({ compose }) {
     const file = event.target.files?.[0];
     if (file) uploadAttachment(compose.id, file);
     event.target.value = "";
+  };
+
+  /** Applique une commande de mise en forme (`execCommand`) puis fige le corps. */
+  const format = (command, value = null) => {
+    editorRef.current?.focus();
+    document.execCommand(command, false, value);
+    updateCompose(compose.id, { htmlBody: readBody() });
+  };
+
+  const insertLink = () => {
+    const url = window.prompt("Adresse du lien (https://…)", "https://");
+    if (url) format("createLink", url);
+  };
+
+  /** Bascule HTML ↔ texte simple en conservant le contenu dans son format canonique. */
+  const toggleTextMode = () => {
+    updateCompose(compose.id, { htmlBody: readBody(), textMode: !compose.textMode });
   };
 
   if (compose.minimized) {
@@ -85,6 +135,8 @@ export default function ComposeWindow({ compose }) {
   }
 
   const sending = compose.status === "sending";
+  const senderKnown = accounts.some((box) => box.id === compose.mailboxId);
+  const canChangeSender = compose.mode === "new";
 
   return (
     <div
@@ -123,11 +175,30 @@ export default function ComposeWindow({ compose }) {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col">
+        <label className="flex items-center gap-2 border-b border-line px-4 py-2">
+          <span className="w-8 flex-none text-xs font-bold text-muted">De</span>
+          <select
+            value={senderKnown ? compose.mailboxId : ""}
+            disabled={!canChangeSender}
+            onChange={(event) =>
+              updateCompose(compose.id, { mailboxId: Number(event.target.value) })
+            }
+            title={canChangeSender ? "Adresse d’expédition" : "Expéditeur imposé par la conversation"}
+            className="min-w-0 flex-1 truncate bg-transparent text-sm outline-none disabled:text-muted"
+          >
+            {!senderKnown ? <option value="">Adresse d’expédition indisponible</option> : null}
+            {accounts.map((box) => (
+              <option key={box.id} value={box.id}>
+                {box.display_name ? `${box.display_name} <${box.address}>` : box.address}
+              </option>
+            ))}
+          </select>
+        </label>
         <Field
           label="À"
           value={compose.to}
           onChange={(value) => updateCompose(compose.id, { to: value })}
-          placeholder="destinataire@exemple.fr"
+          placeholder="destinataire@exemple.fr, autre@exemple.fr"
         />
         {compose.showCc ? (
           <>
@@ -170,28 +241,88 @@ export default function ComposeWindow({ compose }) {
           <input ref={fileRef} type="file" hidden onChange={onAttach} />
         </div>
 
+        <div
+          role="toolbar"
+          aria-label="Mise en forme"
+          className="flex flex-wrap items-center gap-0.5 border-y border-line px-2 py-1"
+        >
+          {!compose.textMode ? (
+            <>
+              <ToolButton icon={<Icon.Bold size={15} />} label="Gras" onClick={() => format("bold")} />
+              <ToolButton
+                icon={<Icon.Italic size={15} />}
+                label="Italique"
+                onClick={() => format("italic")}
+              />
+              <ToolButton
+                icon={<Icon.Underline size={15} />}
+                label="Souligné"
+                onClick={() => format("underline")}
+              />
+              <span className="mx-1 h-5 w-px flex-none bg-line" aria-hidden="true" />
+              <ToolButton icon={<Icon.Link size={15} />} label="Insérer un lien" onClick={insertLink} />
+              <ToolButton
+                icon={<Icon.Bullets size={15} />}
+                label="Liste à puces"
+                onClick={() => format("insertUnorderedList")}
+              />
+              <ToolButton
+                icon={<Icon.Numbered size={15} />}
+                label="Liste numérotée"
+                onClick={() => format("insertOrderedList")}
+              />
+              <span className="mx-1 h-5 w-px flex-none bg-line" aria-hidden="true" />
+              <ToolButton icon={<Icon.Undo size={15} />} label="Annuler" onClick={() => format("undo")} />
+              <ToolButton icon={<Icon.Redo size={15} />} label="Rétablir" onClick={() => format("redo")} />
+            </>
+          ) : null}
+          <button
+            type="button"
+            onClick={toggleTextMode}
+            aria-pressed={compose.textMode}
+            title={compose.textMode ? "Revenir au format enrichi" : "Écrire en texte simple"}
+            className={`ml-auto flex-none rounded px-2 py-1 text-xs font-bold transition hover:bg-cream ${
+              compose.textMode ? "text-forest" : "text-muted hover:text-ink"
+            }`}
+          >
+            Texte simple
+          </button>
+        </div>
+
         {compose.attachments?.length ? (
-          <div className="flex flex-wrap gap-2 px-4 pb-2">
-            {compose.attachments.map((file) => (
+          <div className="flex flex-wrap gap-2 px-4 pb-2 pt-2">
+            {compose.attachments.map((file, index) => (
               <span
-                key={file.blob_id}
+                key={file.blob_id || file.blobId || index}
                 className="flex items-center gap-2 rounded-full border border-line bg-cream px-3 py-1 text-[11px] font-bold text-ink"
               >
                 <Icon.Attach size={13} /> {file.name}
-                <span className="text-muted">{formatSize(file.size)}</span>
+                {file.size ? <span className="text-muted">{formatSize(file.size)}</span> : null}
               </span>
             ))}
           </div>
         ) : null}
 
-        <div
-          ref={editorRef}
-          contentEditable
-          suppressContentEditableWarning
-          role="textbox"
-          aria-multiline="true"
-          className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted"
-        />
+        {compose.textMode ? (
+          <textarea
+            key="text"
+            ref={textRef}
+            defaultValue={htmlToText(compose.htmlBody)}
+            aria-label="Corps du message en texte simple"
+            className="scroll-thin min-h-0 flex-1 resize-none px-4 py-3 font-sans text-sm leading-relaxed text-ink outline-none"
+          />
+        ) : (
+          <div
+            key="html"
+            ref={editorRef}
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-multiline="true"
+            aria-label="Corps du message"
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
+          />
+        )}
       </div>
 
       <footer className="flex items-center gap-3 border-t border-line px-4 py-3">

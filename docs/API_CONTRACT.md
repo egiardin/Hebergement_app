@@ -63,7 +63,8 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - `unavailable` : boîtes momentanément injoignables (vue unifiée uniquement), `[{ "mailbox_id": 3, "kind": "unavailable", "reason": "..." }]`. Une sélection mono-boîte en échec renvoie une erreur HTTP au lieu de `unavailable`.
 
 - `GET /api/mail/threads/{thread_id}?mailbox_id=1`
-  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120 }] }] }`
+  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "reply_to": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120 }] }] }`
+  - `reply_to` : en-tête `Reply-To` du message résolu côté serveur (`[]` s'il est absent). Le client l'utilise en priorité sur `from` pour adresser une réponse.
 - `POST /api/mail/send`
   - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "attachment_ids": [] }`
   - Réponse 201 : `{ "message_id": "m2", "status": "sent" }`

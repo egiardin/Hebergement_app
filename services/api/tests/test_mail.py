@@ -169,6 +169,7 @@ def detail_row(
     html: str | None = None,
     to: list | None = None,
     cc: list | None = None,
+    reply_to: list | None = None,
     message_id_header: list | None = None,
     references: list | None = None,
     attachments: list | None = None,
@@ -189,6 +190,8 @@ def detail_row(
         "t": {"value": text if text is not None else subject},
     }
     row["attachments"] = attachments or []
+    if reply_to is not None:
+        row["replyTo"] = reply_to
     if message_id_header is not None:
         row["messageId"] = message_id_header
     if references is not None:
@@ -1470,3 +1473,99 @@ def test_unified_search_skips_mailboxes_missing_the_target(mail_app):
     assert body["total"] == 1
     assert body["items"][0]["thread_id"] == "1:tc-1"
     assert body["unavailable"] == []
+
+
+# --- T10 : rédiger, répondre, transférer -------------------------------------
+
+def created_message(records: list) -> dict:
+    """Message le plus récent envoyé à `Email/set` (`create`)."""
+    for request in reversed(records):
+        method, arguments, _ = json.loads(request.content)["methodCalls"][0]
+        if method == "Email/set" and arguments.get("create"):
+            return next(iter(arguments["create"].values()))
+    raise AssertionError("aucun message créé")
+
+
+def test_thread_detail_exposes_reply_to(mail_app):
+    """Le détail de fil expose `Reply-To` : l'interface peut y répondre quand il
+    diffère de l'expéditeur d'origine."""
+    store = {
+        CONTACT: [
+            detail_row(
+                "m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                reply_to=[{"name": "Support", "email": "support@ex.fr"}],
+            ),
+        ],
+    }
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads/t1", params={"mailbox_id": 1}).json()
+    assert body["messages"][0]["reply_to"] == [
+        {"name": "Support", "email": "support@ex.fr"}
+    ]
+
+
+def test_thread_detail_reply_to_is_empty_when_absent(mail_app):
+    store = {CONTACT: [detail_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z")]}
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads/t1", params={"mailbox_id": 1}).json()
+    assert body["messages"][0]["reply_to"] == []
+
+
+def test_compose_keeps_multiple_recipients_and_copies(mail_app):
+    """Plusieurs destinataires, Cc et Cci traversent la rédaction jusqu'au brouillon."""
+    store = {CONTACT: [detail_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z")]}
+    records: list = []
+    client = mail_app.install(mail_transport(store, records=records))
+    response = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr", "bob@ex.fr"],
+        "cc": ["copie@ex.fr"],
+        "bcc": ["cache@ex.fr"],
+        "subject": "Réunion",
+        "html_body": "<p>Bonjour</p>",
+    })
+    assert response.status_code == 200
+    created = created_message(records)
+    assert created["to"] == [{"email": "alice@ex.fr"}, {"email": "bob@ex.fr"}]
+    assert created["cc"] == [{"email": "copie@ex.fr"}]
+    assert created["bcc"] == [{"email": "cache@ex.fr"}]
+
+
+def test_compose_rejects_an_invalid_recipient(mail_app):
+    store = {CONTACT: [detail_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z")]}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "to": ["pas-une-adresse"],
+        "subject": "x",
+        "html_body": "",
+    })
+    assert response.status_code == 422
+    assert "invalide" in response.json()["detail"]
+
+
+def test_forward_carries_the_original_attachment(mail_app):
+    """Transférer prépare les pièces jointes : la référence du fil est acceptée
+    telle quelle par la rédaction et rejoint le brouillon avec son nom et son type."""
+    store = {CONTACT: [detail_row(
+        "m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+        attachments=[{"blobId": "blob-1", "name": "devis.pdf",
+                      "type": "application/pdf", "size": 45120}],
+    )]}
+    records: list = []
+    client = mail_app.install(mail_transport(store, records=records))
+    detail = client.get("/api/mail/threads/t1", params={"mailbox_id": 1}).json()
+    reference = detail["messages"][0]["attachments"][0]["blob_id"]
+
+    response = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "subject": "Fwd: Devis",
+        "html_body": "<p>Transféré</p>",
+        "attachment_ids": [reference],
+    })
+    assert response.status_code == 200
+    created = created_message(records)
+    assert created["attachments"] == [
+        {"blobId": "blob-1", "name": "devis.pdf", "type": "application/pdf",
+         "disposition": "attachment"}
+    ]

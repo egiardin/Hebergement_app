@@ -90,8 +90,8 @@ SUMMARY_PROPERTIES = [
     "keywords", "hasAttachment", "mailboxIds",
 ]
 DETAIL_PROPERTIES = [
-    "id", "from", "to", "cc", "receivedAt", "sentAt", "subject", "keywords",
-    "htmlBody", "textBody", "bodyValues", "attachments",
+    "id", "from", "to", "cc", "replyTo", "receivedAt", "sentAt", "subject",
+    "keywords", "htmlBody", "textBody", "bodyValues", "attachments",
 ]
 SETTINGS_FIELDS = ("display_name", "signature_html", "color_tag")
 ARRAY_FIELDS = {"to", "cc", "bcc", "attachment_ids"}
@@ -1269,6 +1269,7 @@ async def get_thread(
             "from": sender(message),
             "to": addresses(message.get("to")),
             "cc": addresses(message.get("cc")),
+            "reply_to": addresses(message.get("replyTo")),
             "date": message.get("sentAt") or message["receivedAt"],
             "html_body": body_text(message, "htmlBody"),
             "text_body": body_text(message, "textBody"),

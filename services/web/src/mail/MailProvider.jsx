@@ -10,6 +10,7 @@ import {
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api } from "../lib/api.js";
+import { parseRecipients } from "../lib/compose.js";
 
 const MailContext = createContext(null);
 
@@ -44,6 +45,7 @@ function emptyCompose(mailboxId) {
   return {
     id: `compose-${composeSeed}`,
     mailboxId,
+    mode: "new",
     to: "",
     cc: "",
     bcc: "",
@@ -57,7 +59,17 @@ function emptyCompose(mailboxId) {
     error: "",
     minimized: false,
     maximized: false,
+    textMode: false,
   };
+}
+
+/**
+ * Bloc de signature de l'adresse d'expédition. Posé une seule fois, à l'ouverture
+ * d'une composition : les éditions ultérieures du corps ne le dupliquent pas.
+ */
+function signatureBlock(account) {
+  const html = (account?.signature_html || "").trim();
+  return html ? `<p></p><div class="pw-signature">${html}</div>` : "";
 }
 
 /** Décode un paramètre d'URL sans jamais lever d'exception. */
@@ -540,7 +552,12 @@ export function MailProvider({ children }) {
     (partial = {}) => {
       const mailboxId =
         partial.mailboxId ?? (activeMailboxId === "all" ? accounts[0]?.id : activeMailboxId);
-      const compose = { ...emptyCompose(mailboxId), ...partial };
+      const account = accounts.find((box) => box.id === mailboxId);
+      const compose = {
+        ...emptyCompose(mailboxId),
+        ...partial,
+        htmlBody: `${partial.htmlBody || ""}${signatureBlock(account)}`,
+      };
       setComposes((current) => [...current, compose]);
       return compose.id;
     },
@@ -559,14 +576,16 @@ export function MailProvider({ children }) {
 
   const composePayload = (compose) => ({
     mailbox_id: compose.mailboxId,
-    to: compose.to.split(/[,;]/).map((value) => value.trim()).filter(Boolean),
-    cc: compose.cc.split(/[,;]/).map((value) => value.trim()).filter(Boolean),
-    bcc: compose.bcc.split(/[,;]/).map((value) => value.trim()).filter(Boolean),
+    to: parseRecipients(compose.to),
+    cc: parseRecipients(compose.cc),
+    bcc: parseRecipients(compose.bcc),
     subject: compose.subject,
     html_body: compose.htmlBody,
     in_reply_to: compose.inReplyTo,
     draft_id: compose.draftId,
-    attachment_ids: compose.attachments.map((item) => item.blobId),
+    // Les pièces jointes téléversées portent `blob_id` ; celles reprises d'un
+    // transfert portent `blobId` : les deux références sont acceptées par l'API.
+    attachment_ids: compose.attachments.map((item) => item.blobId ?? item.blob_id),
   });
 
   /** Enregistre le brouillon (autosauvegarde et avant envoi). */

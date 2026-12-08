@@ -200,6 +200,63 @@ export const Icon = {
       <path d="M10 19h4" />
     </Svg>
   ),
+  Bold: (props) => (
+    <Svg {...props}>
+      <path d="M7 4h6a4 4 0 0 1 0 8H7z" />
+      <path d="M7 12h7a4 4 0 0 1 0 8H7z" />
+    </Svg>
+  ),
+  Italic: (props) => (
+    <Svg {...props}>
+      <path d="M19 4h-9" />
+      <path d="M14 20H5" />
+      <path d="M15 4 9 20" />
+    </Svg>
+  ),
+  Underline: (props) => (
+    <Svg {...props}>
+      <path d="M6 4v6a6 6 0 0 0 12 0V4" />
+      <path d="M5 20h14" />
+    </Svg>
+  ),
+  Link: (props) => (
+    <Svg {...props}>
+      <path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1" />
+      <path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1" />
+    </Svg>
+  ),
+  Bullets: (props) => (
+    <Svg {...props}>
+      <path d="M9 6h12" />
+      <path d="M9 12h12" />
+      <path d="M9 18h12" />
+      <circle cx="4" cy="6" r="1" />
+      <circle cx="4" cy="12" r="1" />
+      <circle cx="4" cy="18" r="1" />
+    </Svg>
+  ),
+  Numbered: (props) => (
+    <Svg {...props}>
+      <path d="M10 6h11" />
+      <path d="M10 12h11" />
+      <path d="M10 18h11" />
+      <path d="M4 5h1v4" />
+      <path d="M3 9h3" />
+      <path d="M3 14h3l-3 4h3" />
+    </Svg>
+  ),
+  Undo: (props) => (
+    <Svg {...props}>
+      <path d="M9 14 4 9l5-5" />
+      <path d="M4 9h11a6 6 0 0 1 0 12h-4" />
+    </Svg>
+  ),
+  Redo: (props) => (
+    <Svg {...props}>
+      <path d="m15 14 5-5-5-5" />
+      <path d="M20 9H9a6 6 0 0 0 0 12h4" />
+    </Svg>
+  ),
 };
 
 export default Icon;
