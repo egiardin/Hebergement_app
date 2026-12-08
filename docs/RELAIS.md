@@ -17,7 +17,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`e2dd34e`** « feat(mail): T14 — annuler ou programmer un envoi ».
+- Dernier commit : **`ef51d5e`** « feat(mail): T15 — mettre en attente, ignorer et gérer la rétention ».
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -50,17 +50,22 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   `POST /mail/send` → **201 `scheduled`**, `GET /mail/scheduled`, `POST /mail/scheduled/{id}`
   (`cancel` → Brouillons / `reschedule`) ; front : barème 5/10/20/30 s, annulation clavier,
   vue **Programmés** dédiée. Idempotence T13 préservée.
-- **PROCHAIN LOT : T15 — « Mettre en attente, ignorer et gérer la rétention »** : mise en attente
-  d'un **fil** (choix d'une date, retour en réception à l'échéance, comportement si une réponse
-  arrive avant l'échéance), **ignorer/réactiver** (+ classement lors d'une nouvelle réponse),
-  **vues « En attente » et « Programmés » distinctes** (la vue Programmés existe déjà, T14), et
-  **politique de rétention réelle** de Stalwart pour spam/corbeille (afficher l'échéance, documenter
-  l'écart avec Gmail). Critère de recette : échéance en arrière-plan (navigateur fermé), action
-  annulée, fil déplacé manuellement, réveils simultanés ; restauration avant purge / disparition
-  après purge sur données synthétiques, horloge contrôlée. Sources [3, 7].
-- **Puis** T16 → T20 (préférences/identités/dossiers avancés, filtres/modèles/contacts, sync/
-  hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21** (durcissement/perf) et
-  **T22** (recette + relais).
+- **T15** : mettre en attente, ignorer et gérer la rétention — **FAIT** (commit `ef51d5e`) :
+  Stalwart **n'a pas de snooze natif** → mots-clés JMAP `$snoozed` / `$snoozed-until:<iso-z>` +
+  dossier **réel** « En attente » (`role: "snoozed"`) ; réveil par **tâche de fond** (`lifespan`,
+  verrou advisory, reprise après redémarrage, navigateur fermé OK) ; actions `snooze`/`unsnooze`/
+  `mute`/`unmute` ; rétention Stalwart (30 j) exposée **indicative** ; front `SnoozeMenu` + badges.
+- **PROCHAIN LOT : T16 — « Préférences personnelles, identités et dossiers avancés »** :
+  brancher nom affiché / couleur / signature sur le réglage **de chaque adresse** (la
+  `PATCH /mail/accounts/{id}/settings` existe déjà LOT 3/T16 partiel) ; préférences de densité,
+  panneau de lecture, progression après action, raccourcis, durée d'annulation, mode conversation,
+  langue/fuseau selon les capacités ; vues « non lus d'abord », « suivis d'abord », importants,
+  sections/catégories quand leurs critères sont définis (documenter la règle de classement Pierre +
+  comportement après correction manuelle). Critère : préférences **par utilisateur** (deux membres
+  d'une même organisation ne se marchent pas dessus), modifier la signature de `reservation@` laisse
+  intacte `contact@`, persistance après reconnexion, rendu en **vue unifiée**. Source [8].
+- **Puis** T17 → T20 (filtres/modèles/contacts/répondeur, sync/hors-ligne, clavier/accessibilité,
+  fonctions étendues), puis **T21** (durcissement/perf) et **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -120,20 +125,24 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12, §5.12 T13, §5.13 T14), puis proposer un **plan détaillé pour T15** avant d'écrire du
-code.
+(§5.11 T12, §5.12 T13, §5.13 T14, §5.14 T15), puis proposer un **plan détaillé pour T16**
+avant d'écrire du code.
 
-### Suite immédiate — T15 (pistes à trancher avec le propriétaire)
+### Suite immédiate — T16 (pistes à trancher avec le propriétaire)
 
-- **Vues distinctes** : « Programmés » existe déjà (T14, dossier virtuel `scheduled`) ; « En
-  attente » est une vue **nouvelle** (mise en attente d'un **fil**, pas d'un envoi). Décider du
-  rôle/nom JMAP (mot-clé ou boîte sans rôle) et de l'ordre de navigation.
-- **Mise en attente d'un fil** : choix d'une date, **retour en réception à l'échéance** — le
-  mécanisme Stalwart (mot-clé `$snooze` ? Sieve ? autre) est **à vérifier** ; `db/init.sql` est
-  **gelé**, toute migration exige validation. Comportement à définir si une **réponse arrive avant
-  l'échéance**.
-- **Ignorer/réactiver** : nouveau mot-clé/état, classement lors d'une **nouvelle réponse**.
-- **Rétention spam/corbeille** : lire la politique **réelle** de Stalwart (durée, échéance),
-  l'afficher, et **documenter l'écart** avec Gmail dans `docs/MAIL.md`.
-- **Preuves** : horloge contrôlée ; navigateur fermé ; action annulée ; fil déplacé manuellement ;
-  réveils simultanés ; restauration avant purge / disparition après purge.
+- **Préférences par utilisateur** : le critère de recette exige que deux membres d'une **même
+  organisation** gardent des préférences **distinctes**. Décider du stockage : côté **serveur**
+  (nouvelle table/colonne ⇒ migration, `db/init.sql` gelé, validation requise) **ou** côté
+  **navigateur** (`localStorage` par `user.id`, comme les brouillons T11) — trancher avec le
+  propriétaire.
+- **Périmètre des préférences** : densité, panneau de lecture (volet), progression après action,
+  raccourcis, **durée d'annulation** (réutiliser le barème T14), mode conversation, langue/fuseau.
+  Distinguer ce qui est **affichage client** (immédiat) de ce qui touche le **serveur**.
+- **Identités** : `PATCH /mail/accounts/{id}/settings` (nom affiché, couleur, signature) existe
+  déjà — vérifier l'**indépendance par adresse** (modifier `reservation@` ne touche pas `contact@`)
+  et le rendu en **vue unifiée**.
+- **Vues « non lus d'abord » / « suivis d'abord » / importants / catégories** : définir les
+  critères d'abord (tri client ? filtre JMAP ?) ; pour les **catégories**, documenter la règle de
+  classement Pierre **et** le comportement après **correction manuelle** dans `docs/MAIL.md`.
+- **Preuves** : préférences persistées après reconnexion, deux utilisateurs isolés, signature par
+  adresse, rendu unifié, corpus de référence classé.
