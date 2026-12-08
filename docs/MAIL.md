@@ -387,6 +387,40 @@ formé conservés, réponse au 1ᵉʳ/2ᵈ message utilisant sa référence, mê
 2 fils). `python3 -m pytest services/api/tests/test_mail.py` : 29 passés ; `npm run build`
 vert (51 modules).
 
+### 5.7 Sélection, classement, déplacement et annulation (T08 — livré)
+
+Commande métier unique `POST /mail/messages/actions` : la barre d'actions, le menu « … »
+d'une ligne, le menu clavier et les boutons du fil passent tous par elle. Le frontend
+n'envoie jamais un patch différent selon la surface.
+
+- **Sélection** : case par ligne, case « sélectionner la page » (`indeterminate` sur
+  sélection partielle), et extension explicite « Sélectionner les N conversations
+  correspondant à cette vue » quand la page est entièrement cochée. Changer de dossier,
+  de recherche ou de page vide la sélection (on n'agit jamais sur une ligne invisible).
+- **Actions couvertes** : lu / non lu, étoile / sans étoile, archiver, retour en réception,
+  corbeille, restaurer, indésirable, non indésirable, suppression définitive (confirmation
+  de niveau supérieur, irréversible). Le bouton « Annuler » restaure l'état antérieur.
+- **Archiver un message à plusieurs libellés** : l'action retire la Réception et
+  **conserve les autres `mailboxIds`** (le message reste sous ses libellés et dans
+  « Tous les messages » ; repli sur le dossier Archive s'il n'avait plus de libellé).
+- **Annulation fidèle** : chaque action renvoie, par message, son état antérieur exact
+  (`is_unread`, `is_starred`, `mailbox_ids`). `action: "undo"` rétablit un état **hétérogène**
+  (messages lus/non lus et étoilés/non étoilés mêlés) à l'identique.
+- **« Tous les résultats » figé côté serveur** : le périmètre (`folder_id` + `q`) est résolu
+  *au moment de la confirmation* en un ensemble de messages (`Email/query`, `collapseThreads=false`),
+  indépendamment de ce que le client affiche.
+- **Bilan par adresse** : chaque boîte est traitée séparément (`asyncio.gather(return_exceptions=True)`).
+  Une adresse injoignable produit une entrée `results` en `error` (avec `kind`/`reason`) tandis
+  que les autres aboutissent ; la boîte en panne reste intacte. Le bandeau front nomme les
+  adresses en échec et propose « Annuler ».
+- **Page vidée** : après la dernière action d'une page, la liste se recharge et affiche l'état
+  vide ; la suppression définitive ne renvoie aucun `undo`.
+
+Vérification : 6 tests T08 dans `test_mail.py` (archivage à libellés multiples, annulation
+d'états hétérogènes, bilan par adresse avec une boîte en panne, résolution serveur du
+périmètre « tous les résultats », page vide après la dernière action, suppression définitive).
+`python3 -m pytest services/api/tests/test_mail.py` : 35 passés ; `npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -402,9 +436,10 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
 | Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | image distante bloquée par défaut, `cid:` absent supprimé, liens `noopener`, contenu intégré retiré, accents/HTML mal formé lisibles ; répondre au bon message (référence résolue serveur) |
 | Répondre au bon message | [1] | La réponse au 1ᵉʳ message d'un fil utilise ses destinataires et sa référence | `in_reply_to` → `Email/get`(messageId/references) | T07 | livré | `Reply-To` (en-tête) sera pris en compte en T10 |
-| Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `move_to_folder_id` | T08 | partiel | vue « Tous les messages » livrée (T06) ; action Archiver (déplacement) en T08 |
+| Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `POST /mail/messages/actions` (`archive`) | T08 | livré | autres libellés conservés ; repli sur le dossier Archive si le message n'avait plus de libellé |
+| Sélection & actions de masse | [2] | Sélection simple/multiple/page/tous-résultats ; lu, étoile, archive, réception, corbeille, spam, suppression + annulation | `POST /mail/messages/actions` | T08 | livré | commande unique pour barre, menus (souris + clavier) et fil ; périmètre « tous les résultats » figé serveur |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
-| Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `move_to_folder_id` | T08 | à faire | rétention réelle Stalwart à vérifier (T15) |
+| Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `POST /mail/messages/actions` (`trash`/`restore`/`undo`) | T08 | livré | rétention réelle 30 j Stalwart à vérifier (T15) |
 | Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | champ `q` et états de recherche livrés (6b) ; opérateurs et formulaire restent en T09 |
 | Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | partiel | rédaction flottante + plein écran mobile livrés (T05, 6b) ; signature et identité (T16) |
 | Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement (T11) |

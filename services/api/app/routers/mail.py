@@ -61,6 +61,12 @@ VIRTUAL_FOLDERS = {
 }
 # Ordre d'affichage de la navigation : rôles standard et vues virtuelles entrelacés.
 FOLDER_ORDER = ["inbox", "starred", "sent", "drafts", "all-mail", "junk", "trash"]
+# Commandes métier uniques de la sélection, des menus de ligne/clavier et du fil.
+# `undo` (rétablir l'état antérieur) est traité à part : il porte des états, pas des cibles.
+MASS_ACTIONS = frozenset({
+    "read", "unread", "star", "unstar", "archive", "inbox",
+    "trash", "restore", "spam", "unspam", "delete",
+})
 SUMMARY_PROPERTIES = [
     "id", "threadId", "receivedAt", "subject", "preview", "from",
     "keywords", "hasAttachment", "mailboxIds",
@@ -356,6 +362,43 @@ class SettingsPatch(StrictBody):
     display_name: StrictStr | None = None
     signature_html: StrictStr | None = None
     color_tag: StrictStr | None = None
+
+
+class ThreadTarget(StrictBody):
+    mailbox_id: StrictInt
+    thread_id: StrictStr
+
+
+class MessageTarget(StrictBody):
+    mailbox_id: StrictInt
+    message_id: StrictStr
+
+
+class ActionScope(StrictBody):
+    """Périmètre « tous les résultats » : dossier et recherche, résolus côté serveur."""
+
+    folder_id: StrictStr | None = None
+    q: StrictStr = ""
+
+
+class RestoreState(StrictBody):
+    """État antérieur d'un message, tel que le renvoie une action (pour annuler)."""
+
+    mailbox_id: StrictInt
+    message_id: StrictStr
+    is_unread: StrictBool
+    is_starred: StrictBool
+    mailbox_ids: list[StrictStr] = Field(default_factory=list)
+
+
+class MassAction(StrictBody):
+    action: StrictStr
+    mailbox_id: StrictInt | StrictStr | None = None
+    threads: list[ThreadTarget] = Field(default_factory=list)
+    messages: list[MessageTarget] = Field(default_factory=list)
+    scope: ActionScope | None = None
+    states: list[RestoreState] = Field(default_factory=list)
+    mailbox_ids: list[StrictInt] | None = None
 
 
 def positive_integer(value: str, field: str, maximum: int) -> int:
@@ -1111,6 +1154,323 @@ async def patch_message(
         raise fail(422, "Indique au moins une modification du message.")
     await client.patch_email(message_id, patch)
     return Response(status_code=204)
+
+
+@router.post("/messages/actions")
+async def mass_actions(
+    body: MassAction, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Commande métier unique derrière la barre d'actions, les menus et le fil.
+
+    Trois façons de désigner les cibles, jamais mélangées à l'insu du serveur :
+    une liste de conversations (`threads`), une liste de messages (`messages`),
+    ou un périmètre de recherche (`scope`) que le serveur résout *au moment de
+    la confirmation*. Chaque boîte est traitée séparément : un échec sur une
+    adresse rend un bilan par adresse et laisse les autres aboutir.
+    """
+    action = body.action
+    if action == "undo":
+        return await restore_action(mail, body)
+    if action not in MASS_ACTIONS:
+        raise fail(422, "Action inconnue.")
+
+    plans, errors = await plan_action_targets(mail, request, body)
+    if not plans and not errors:
+        raise fail(422, "Aucune conversation ne correspond à cette sélection.")
+    results, undo = await apply_mass_action(mail, action, plans)
+    results.extend(errors)
+    return {"action": action, "results": results, "undo": undo}
+
+
+async def plan_action_targets(
+    mail: MailContext, request: Request, body: MassAction
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    """Répartit la sélection par boîte ; renvoie aussi les adresses déjà en échec.
+
+    Le périmètre « tous les résultats » est *résolu côté serveur au moment de la
+    confirmation* : la recherche est figée en un ensemble de messages. Une adresse
+    injoignable devient un bilan d'erreur, sans empêcher les autres d'aboutir.
+    """
+    allowed = None if body.mailbox_ids is None else set(body.mailbox_ids)
+
+    def wanted(mailbox_id: int) -> bool:
+        return allowed is None or mailbox_id in allowed
+
+    if body.scope is not None:
+        selector = mailbox_selector(request, body.mailbox_id)
+        sources, unavailable = await thread_sources(mail, selector, body.scope.folder_id)
+        search = body.scope.q.strip()
+        plans = {
+            source.mailbox_id: {"source": source, "search": search}
+            for source in sources
+            if wanted(source.mailbox_id)
+        }
+        errors = [
+            mailbox_error(entry["mailbox_id"], JMAPError(entry["kind"]), 0)
+            for entry in unavailable
+            if wanted(entry["mailbox_id"])
+        ]
+        return plans, errors
+
+    plans: dict[int, dict[str, Any]] = {}
+    for target in body.threads:
+        if wanted(target.mailbox_id):
+            plan = plans.setdefault(target.mailbox_id, {"threads": [], "messages": []})
+            plan["threads"].append(target.thread_id)
+    for target in body.messages:
+        if wanted(target.mailbox_id):
+            plan = plans.setdefault(target.mailbox_id, {"threads": [], "messages": []})
+            plan["messages"].append(jmap_id(target.message_id))
+    return plans, []
+
+
+def local_thread_id(mailbox_id: int, thread_id: str) -> str:
+    """Réduit un identifiant public `boîte:fil` à l'identifiant JMAP local."""
+    if ":" in thread_id:
+        owner, local_id = thread_id.split(":", 1)
+        if owner != str(mailbox_id):
+            raise fail(404, "Cette conversation est introuvable dans la boîte sélectionnée.")
+        return jmap_id(local_id)
+    return jmap_id(thread_id)
+
+
+async def matching_messages(
+    mail: MailContext, source: "ThreadSource", search: str
+) -> list[str]:
+    """Identifiants de tous les messages du périmètre, stabilisés à cet instant."""
+    client = await mail.client(source.mailbox_id)
+    ids: list[str] = []
+    while True:
+        result = await client.email_query(
+            source.query_filter,
+            search,
+            len(ids),
+            200,
+            calculate_total=False,
+            collapse_threads=False,
+        )
+        batch = result["ids"]
+        if not batch:
+            break
+        ids.extend(batch)
+        if len(batch) < 200:
+            break
+    return ids
+
+
+@dataclass(frozen=True)
+class FolderRoles:
+    """Identifiants JMAP des dossiers standard qui portent les actions."""
+
+    inbox: str | None
+    archive: str | None
+    trash: str | None
+    junk: str | None
+
+    @classmethod
+    def from_folders(cls, folders: list[dict[str, Any]]) -> "FolderRoles":
+        def find(role: str) -> str | None:
+            folder = role_folder(folders, role)
+            return folder["id"] if folder else None
+
+        return cls(find("inbox"), find("archive"), find("trash"), find("junk"))
+
+
+def action_patch(
+    action: str, message: dict[str, Any], roles: FolderRoles
+) -> dict[str, Any] | None:
+    """Correctif JMAP de l'action sur un message ; `None` si l'état est déjà bon.
+
+    `mailboxIds` est remplacé en bloc pour les déplacements, et modifié sur place
+    pour l'archivage (retirer la réception sans perdre les autres libellés).
+    """
+    mailboxes = dict(message.get("mailboxIds") or {})
+    if action == "read":
+        return {"keywords/$seen": True}
+    if action == "unread":
+        return {"keywords/$seen": None}
+    if action == "star":
+        return {"keywords/$flagged": True}
+    if action == "unstar":
+        return {"keywords/$flagged": None}
+    if action == "archive":
+        if not roles.inbox or roles.inbox not in mailboxes:
+            return None
+        mailboxes.pop(roles.inbox)
+        if not mailboxes:
+            if not roles.archive:
+                return None
+            mailboxes = {roles.archive: True}
+        return {"mailboxIds": mailboxes}
+    if action == "inbox":
+        # « Retour en réception » : la réception s'ajoute aux libellés existants.
+        if not roles.inbox:
+            raise JMAPError("notFound")
+        if roles.inbox in mailboxes:
+            return None
+        mailboxes[roles.inbox] = True
+        return {"mailboxIds": mailboxes}
+    destination = {
+        "restore": roles.inbox,
+        "unspam": roles.inbox,
+        "trash": roles.trash,
+        "spam": roles.junk,
+    }.get(action)
+    if destination is None:
+        raise fail(422, "Action inconnue.")
+    if set(mailboxes) == {destination}:
+        return None
+    return {"mailboxIds": {destination: True}}
+
+
+def previous_state(mailbox_id: int, message: dict[str, Any]) -> dict[str, Any]:
+    """État public d'un message, suffisant pour le rétablir à l'identique."""
+    keywords = message.get("keywords") or {}
+    return {
+        "mailbox_id": mailbox_id,
+        "message_id": message["id"],
+        "is_unread": not keywords.get("$seen", False),
+        "is_starred": bool(keywords.get("$flagged", False)),
+        "mailbox_ids": sorted(message.get("mailboxIds") or {}),
+    }
+
+
+async def apply_mass_action(
+    mail: MailContext, action: str, plans: dict[int, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Exécute l'action sur chaque boîte ; bilan par adresse et état pour annuler."""
+    attempts = await asyncio.gather(
+        *(_mailbox_worker(mail, action, mailbox_id, plan) for mailbox_id, plan in plans.items()),
+        return_exceptions=True,
+    )
+    results: list[dict[str, Any]] = []
+    undo: list[dict[str, Any]] = []
+    for (mailbox_id, plan), attempt in zip(plans.items(), attempts):
+        if isinstance(attempt, BaseException):
+            if not isinstance(attempt, JMAPError):
+                raise attempt
+            results.append(mailbox_error(mailbox_id, attempt, len(plan.get("threads") or []) + len(plan.get("messages") or [])))
+            continue
+        count, failed, states = attempt
+        results.append(mailbox_outcome(mailbox_id, count, failed))
+        undo.extend(states)
+    return results, undo
+
+
+async def _mailbox_worker(
+    mail: MailContext, action: str, mailbox_id: int, plan: dict[str, Any]
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Résout puis applique l'action sur une seule boîte (isolée des autres)."""
+    client = await mail.client(mailbox_id)
+    ids = {message_id for message_id in plan.get("messages") or []}
+    for thread_id in plan.get("threads") or []:
+        local_id = local_thread_id(mailbox_id, thread_id)
+        thread = (await client.threads([local_id])).get(local_id)
+        if thread is None:
+            raise JMAPError("notFound")
+        ids.update(thread["emailIds"])
+    source = plan.get("source")
+    if source is not None:
+        ids.update(await matching_messages(mail, source, plan.get("search") or ""))
+    if not ids:
+        return 0, 0, []
+
+    ordered = sorted(ids)
+    if action == "delete":
+        outcome = await client.destroy_emails(ordered)
+        failed = sum(1 for error in outcome.values() if error)
+        return len(ordered) - failed, failed, []
+
+    roles = FolderRoles.from_folders(await mail.folders(mailbox_id))
+    messages = await client.emails(ordered, ["id", "keywords", "mailboxIds"])
+    updates: dict[str, dict[str, Any]] = {}
+    states: list[dict[str, Any]] = []
+    for message_id in ordered:
+        message = messages.get(message_id)
+        if message is None:
+            continue
+        try:
+            patch = action_patch(action, message, roles)
+        except JMAPError:
+            continue
+        if patch is None:
+            continue
+        updates[message_id] = patch
+        states.append(previous_state(mailbox_id, message))
+    if not updates:
+        return 0, 0, []
+
+    outcome = await client.patch_emails(updates)
+    failed = sum(1 for error in outcome.values() if error)
+    applied = [state for state in states if outcome.get(state["message_id"]) is None]
+    return len(applied), failed, applied
+
+
+def mailbox_outcome(mailbox_id: int, count: int, failed: int) -> dict[str, Any]:
+    return {
+        "mailbox_id": mailbox_id,
+        "status": "partial" if failed else "ok",
+        "count": count,
+        "failed": failed,
+    }
+
+
+def mailbox_error(mailbox_id: int, error: JMAPError, failed: int) -> dict[str, Any]:
+    _, reason = jmap_error_status(error.kind)
+    return {
+        "mailbox_id": mailbox_id,
+        "status": "error",
+        "kind": error.kind,
+        "reason": reason,
+        "count": 0,
+        "failed": failed,
+    }
+
+
+async def restore_action(mail: MailContext, body: MassAction) -> dict[str, Any]:
+    """Rétablit l'état antérieur de chaque message (annulation d'une action)."""
+    allowed = None if body.mailbox_ids is None else set(body.mailbox_ids)
+    grouped: dict[int, list[RestoreState]] = defaultdict(list)
+    for state in body.states:
+        if allowed is None or state.mailbox_id in allowed:
+            grouped[state.mailbox_id].append(state)
+    if not grouped:
+        raise fail(422, "Indique au moins un état à rétablir.")
+
+    attempts = await asyncio.gather(
+        *(_restore_in_mailbox(mail, mailbox_id, states) for mailbox_id, states in grouped.items()),
+        return_exceptions=True,
+    )
+    results: list[dict[str, Any]] = []
+    for (mailbox_id, states), attempt in zip(grouped.items(), attempts):
+        if isinstance(attempt, BaseException):
+            if not isinstance(attempt, JMAPError):
+                raise attempt
+            results.append(mailbox_error(mailbox_id, attempt, len(states)))
+            continue
+        count, failed = attempt
+        results.append(mailbox_outcome(mailbox_id, count, failed))
+    return {"action": "undo", "results": results, "undo": []}
+
+
+async def _restore_in_mailbox(
+    mail: MailContext, mailbox_id: int, states: list[RestoreState]
+) -> tuple[int, int]:
+    client = await mail.client(mailbox_id)
+    updates: dict[str, dict[str, Any]] = {}
+    for state in states:
+        if not state.mailbox_ids:
+            continue
+        updates[jmap_id(state.message_id)] = {
+            "keywords/$seen": None if state.is_unread else True,
+            "keywords/$flagged": True if state.is_starred else None,
+            "mailboxIds": {jmap_id(folder_id): True for folder_id in state.mailbox_ids},
+        }
+    if not updates:
+        return 0, 0
+    outcome = await client.patch_emails(updates)
+    failed = sum(1 for error in outcome.values() if error)
+    return len(updates) - failed, failed
 
 
 @router.post("/attachments")

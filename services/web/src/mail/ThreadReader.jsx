@@ -135,7 +135,7 @@ function CollapsedMessage({ message, onExpand }) {
 
 /** Volet de lecture : messages du plus ancien au plus récent, dernier ouvert. */
 export default function ThreadReader({ className = "flex" }) {
-  const { activeThread, loadingThread, activeMailboxId, openCompose, closeThread, patchMessage } =
+  const { activeThread, loadingThread, activeMailboxId, openCompose, closeThread, runAction, threads } =
     useMail();
   const [expanded, setExpanded] = useState([]);
   const [showText, setShowText] = useState(false);
@@ -157,6 +157,11 @@ export default function ThreadReader({ className = "flex" }) {
   const mailboxId =
     activeMailboxId === "all" ? Number((activeThread?.thread_id || "").split(":")[0]) : activeMailboxId;
 
+  // Le détail du fil ne porte pas l'étoile : on la lit sur la ligne correspondante.
+  const starred = Boolean(
+    threads.items.find((item) => item.thread_id === activeThread?.thread_id)?.is_starred
+  );
+
   const reply = (message) => {
     const subject = activeThread?.subject || "";
     openCompose({
@@ -167,11 +172,10 @@ export default function ThreadReader({ className = "flex" }) {
     });
   };
 
-  const markUnread = async () => {
-    const last = messages[messages.length - 1];
-    if (!last) return;
-    await patchMessage(last.id, { is_unread: true }).catch(() => {});
-    closeThread();
+  /** Actions du fil : mêmes commandes métier que la barre d'actions et les menus. */
+  const command = (action) => {
+    if (!activeThread) return;
+    runAction(action, { threads: [activeThread.thread_id] });
   };
 
   return (
@@ -199,6 +203,46 @@ export default function ThreadReader({ className = "flex" }) {
             <h2 className="min-w-0 flex-1 truncate text-base font-extrabold tracking-[-0.02em] text-ink">
               {activeThread.subject || "(sans objet)"}
             </h2>
+            <div className="hidden flex-none items-center gap-0.5 sm:flex">
+              <button
+                type="button"
+                onClick={() => command(starred ? "unstar" : "star")}
+                aria-label={starred ? "Retirer l’étoile" : "Ajouter une étoile"}
+                title={starred ? "Retirer l’étoile" : "Ajouter une étoile"}
+                className={`flex h-9 w-9 flex-none items-center justify-center rounded-full transition hover:bg-cream ${
+                  starred ? "text-[#f2b705]" : "text-muted hover:text-ink"
+                }`}
+              >
+                <Icon.Star size={17} filled={starred} />
+              </button>
+              <button
+                type="button"
+                onClick={() => command("archive")}
+                aria-label="Archiver la conversation"
+                title="Archiver"
+                className="flex h-9 w-9 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+              >
+                <Icon.Archive size={17} />
+              </button>
+              <button
+                type="button"
+                onClick={() => command("trash")}
+                aria-label="Mettre à la corbeille"
+                title="Mettre à la corbeille"
+                className="flex h-9 w-9 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+              >
+                <Icon.Trash size={17} />
+              </button>
+              <button
+                type="button"
+                onClick={() => command("spam")}
+                aria-label="Marquer comme indésirable"
+                title="Marquer comme indésirable"
+                className="flex h-9 w-9 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+              >
+                <Icon.Alert size={17} />
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => setShowText((value) => !value)}
@@ -221,7 +265,7 @@ export default function ThreadReader({ className = "flex" }) {
             </button>
             <button
               type="button"
-              onClick={markUnread}
+              onClick={() => command("unread")}
               className="hidden flex-none rounded-full border border-border-input bg-white px-3 py-2 text-xs font-bold text-muted transition hover:border-forest hover:text-forest sm:block"
             >
               Marquer non lu

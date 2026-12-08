@@ -912,3 +912,177 @@ def test_same_subject_without_thread_link_stays_separate(mail_app):
     body = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
     assert body["total"] == 2
     assert [item["thread_id"] for item in body["items"]] == ["thread-a", "thread-b"]
+
+
+# --- T08 : sélection, classement, déplacement et annulation ------------------
+
+def labeled_row(message_id, thread_id, mailbox_ids, received_at, *, keywords=None):
+    """Message portant plusieurs libellés (`mailboxIds`) à la fois."""
+    row = message_row(
+        message_id, thread_id, next(iter(mailbox_ids)), received_at, keywords=keywords
+    )
+    row["mailboxIds"] = dict(mailbox_ids)
+    return row
+
+
+def test_mass_archive_keeps_other_labels(mail_app):
+    """Archiver retire la réception mais conserve les autres libellés : le message
+    disparaît de Réception et reste dans Tous les messages."""
+    store = {
+        CONTACT: [
+            labeled_row("m1", "t1", {"f-inbox": True, "f-clients": True}, "2026-12-07T10:00:00Z"),
+        ],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+    body = client.post("/api/mail/messages/actions", json={
+        "action": "archive",
+        "threads": [{"mailbox_id": 1, "thread_id": "t1"}],
+    }).json()
+
+    assert body["action"] == "archive"
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    assert store[CONTACT][0]["mailboxIds"] == {"f-clients": True}
+
+    inbox = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert inbox["total"] == 0
+    all_mail = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": "all-mail"}
+    ).json()
+    assert all_mail["total"] == 1
+    assert all_mail["items"][0]["thread_id"] == "t1"
+
+
+def test_undo_restores_heterogeneous_initial_state(mail_app):
+    """L'annulation rétablit chaque message dans son propre état antérieur : lu/non lu,
+    étoilé, et ses libellés d'origine — pas un état uniforme."""
+    store = {
+        CONTACT: [
+            labeled_row("m1", "t1", {"f-inbox": True, "f-clients": True},
+                        "2026-12-07T10:00:00Z", keywords={}),
+            labeled_row("m2", "t2", {"f-inbox": True, "f-other": True},
+                        "2026-12-07T09:00:00Z", keywords={"$seen": True, "$flagged": True}),
+        ],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+    archive = client.post("/api/mail/messages/actions", json={
+        "action": "archive",
+        "threads": [
+            {"mailbox_id": 1, "thread_id": "t1"},
+            {"mailbox_id": 1, "thread_id": "t2"},
+        ],
+    }).json()
+
+    assert archive["results"] == [{"mailbox_id": 1, "status": "ok", "count": 2, "failed": 0}]
+    assert {m["id"]: m["mailboxIds"] for m in store[CONTACT]} == {
+        "m1": {"f-clients": True},
+        "m2": {"f-other": True},
+    }
+    assert archive["undo"] == [
+        {"mailbox_id": 1, "message_id": "m1", "is_unread": True, "is_starred": False,
+         "mailbox_ids": ["f-clients", "f-inbox"]},
+        {"mailbox_id": 1, "message_id": "m2", "is_unread": False, "is_starred": True,
+         "mailbox_ids": ["f-inbox", "f-other"]},
+    ]
+
+    undone = client.post("/api/mail/messages/actions", json={
+        "action": "undo", "states": archive["undo"],
+    }).json()
+    assert undone["action"] == "undo"
+    assert undone["results"] == [{"mailbox_id": 1, "status": "ok", "count": 2, "failed": 0}]
+
+    restored = {m["id"]: m for m in store[CONTACT]}
+    assert restored["m1"]["mailboxIds"] == {"f-inbox": True, "f-clients": True}
+    assert restored["m1"]["keywords"] == {}
+    assert restored["m2"]["mailboxIds"] == {"f-inbox": True, "f-other": True}
+    assert restored["m2"]["keywords"] == {"$seen": True, "$flagged": True}
+
+
+def test_mass_action_reports_each_mailbox(mail_app):
+    """Une adresse injoignable n'empêche pas les autres d'aboutir : bilan par adresse."""
+    store = {
+        CONTACT: [message_row("a-1", "ta-1", "f-inbox", "2026-12-07T10:00:00Z", keywords={})],
+        RESERVATIONS: [message_row("b-1", "tb-1", "f-inbox", "2026-12-07T09:00:00Z", keywords={})],
+    }
+    client = mail_app.install_per_request(mail_transport(store, failing={RESERVATIONS}))
+    body = client.post("/api/mail/messages/actions", json={
+        "action": "read",
+        "threads": [
+            {"mailbox_id": 1, "thread_id": "ta-1"},
+            {"mailbox_id": 2, "thread_id": "tb-1"},
+        ],
+    }).json()
+
+    assert body["results"] == [
+        {"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0},
+        {"mailbox_id": 2, "status": "error", "kind": "unavailable",
+         "reason": "Le serveur de messagerie n’a pas pu traiter la demande.",
+         "count": 0, "failed": 1},
+    ]
+    assert store[CONTACT][0]["keywords"]["$seen"] is True
+    assert store[RESERVATIONS][0]["keywords"] == {}
+
+
+def test_scope_resolves_every_matching_message_at_confirmation(mail_app):
+    """« Tous les résultats » est figé côté serveur : la recherche est résolue en un
+    ensemble de messages au moment de l'action, pas page par page."""
+    store = {
+        CONTACT: [
+            message_row("s-1", "ts-1", "f-inbox", "2026-12-07T10:00:00Z",
+                        subject="Facture 1", keywords={}),
+            message_row("s-2", "ts-2", "f-inbox", "2026-12-07T09:00:00Z",
+                        subject="Facture 2", keywords={}),
+            message_row("s-3", "ts-3", "f-inbox", "2026-12-07T08:00:00Z",
+                        subject="Autre", keywords={}),
+        ],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+    body = client.post("/api/mail/messages/actions", json={
+        "action": "read",
+        "mailbox_id": 1,
+        "scope": {"folder_id": "f-inbox", "q": "Facture"},
+    }).json()
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 2, "failed": 0}]
+    state = {m["id"]: m["keywords"] for m in store[CONTACT]}
+    assert state["s-1"].get("$seen") is True
+    assert state["s-2"].get("$seen") is True
+    assert state["s-3"] == {}
+
+
+def test_list_becomes_empty_after_last_action(mail_app):
+    """Après la dernière action, la page courante se vide sans laisser de ligne fantôme."""
+    store = {
+        CONTACT: [message_row("only", "t-only", "f-inbox", "2026-12-07T10:00:00Z")],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+    assert client.get("/api/mail/threads", params={"mailbox_id": 1}).json()["total"] == 1
+
+    body = client.post("/api/mail/messages/actions", json={
+        "action": "trash",
+        "threads": [{"mailbox_id": 1, "thread_id": "t-only"}],
+    }).json()
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+
+    inbox = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert inbox["total"] == 0
+    assert inbox["items"] == []
+    trash = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": "f-trash"}
+    ).json()
+    assert trash["total"] == 1
+
+
+def test_delete_destroys_messages_permanently(mail_app):
+    """La suppression définitive détruit réellement les messages et n'est pas annulable."""
+    store = {
+        CONTACT: [message_row("d-1", "td-1", "f-trash", "2026-12-07T10:00:00Z")],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+    body = client.post("/api/mail/messages/actions", json={
+        "action": "delete",
+        "threads": [{"mailbox_id": 1, "thread_id": "td-1"}],
+    }).json()
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    assert body["undo"] == []
+    assert store[CONTACT] == []

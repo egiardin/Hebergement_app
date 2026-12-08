@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
-import { MailProvider, useMail } from "../mail/MailProvider.jsx";
+import { pluralize } from "../lib/format.js";
+import { ACTION_LABELS, MailProvider, useMail } from "../mail/MailProvider.jsx";
 import AccountSwitcher from "../mail/AccountSwitcher.jsx";
 import FolderList from "../mail/FolderList.jsx";
 import ThreadList from "../mail/ThreadList.jsx";
@@ -77,6 +78,77 @@ function ErrorBanner() {
   );
 }
 
+/**
+ * Bilan de la dernière commande : nombre de messages traités, adresses en échec
+ * et annulation disponible. Le bilan par adresse vient du serveur, qui traite
+ * chaque boîte séparément.
+ */
+function ActionBanner() {
+  const { report, undo, accounts, undoLastAction, dismissReport } = useMail();
+  if (!report && !undo) return null;
+  const address = (mailboxId) =>
+    accounts.find((box) => box.id === mailboxId)?.address || `Boîte ${mailboxId}`;
+  const results = report?.results || [];
+  const done = results.reduce((sum, entry) => sum + (entry.count || 0), 0);
+  const troubles = results.filter((entry) => entry.status !== "ok");
+  const reason = troubles.find((entry) => entry.reason)?.reason || "";
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-soft px-4 py-2 text-xs text-ink"
+    >
+      {report ? (
+        <span className="min-w-0 flex-1">
+          {report.action === "undo" ? (
+            <>
+              <span className="font-bold">{pluralize(done, "message")}</span> rétabli
+              {done > 1 ? "s" : ""} dans l’état antérieur.
+            </>
+          ) : done > 0 ? (
+            <>
+              Action «&nbsp;{ACTION_LABELS[report.action] || report.action}&nbsp;» appliquée à{" "}
+              <span className="font-bold">{pluralize(done, "message")}</span>.
+            </>
+          ) : (
+            "Aucun message n’a été modifié."
+          )}
+          {troubles.length ? (
+            <span className="text-status-err">
+              {" "}
+              Adresse{troubles.length > 1 ? "s" : ""} en échec :{" "}
+              <span className="font-bold">
+                {troubles.map((entry) => address(entry.mailbox_id)).join(", ")}
+              </span>
+              {reason ? ` — ${reason}` : ""}
+            </span>
+          ) : null}
+        </span>
+      ) : (
+        <span className="min-w-0 flex-1 font-bold">Tu peux annuler la dernière action.</span>
+      )}
+      {undo ? (
+        <button
+          type="button"
+          onClick={undoLastAction}
+          className="flex-none rounded-full border border-border-input px-3 py-1 font-bold text-forest transition hover:bg-white"
+        >
+          Annuler
+        </button>
+      ) : null}
+      {report ? (
+        <button
+          type="button"
+          onClick={dismissReport}
+          aria-label="Masquer le bilan"
+          className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-ink"
+        >
+          <Icon.Close size={15} />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 function MailWorkspace() {
   const { activeMailboxId, activeFolderId, activeThread } = useMail();
   const [railOpen, setRailOpen] = useState(false);
@@ -127,6 +199,7 @@ function MailWorkspace() {
         </button>
       </header>
       <ErrorBanner />
+      <ActionBanner />
       <div className="relative flex min-h-0 flex-1">
         {railOpen ? (
           <div

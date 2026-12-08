@@ -16,6 +16,27 @@ const MailContext = createContext(null);
 const PAGE_SIZE = 30;
 let composeSeed = 0;
 
+/**
+ * Commandes métier uniques de la sélection, du menu de ligne, du menu clavier et
+ * du fil : toutes passent par `POST /mail/messages/actions`.
+ */
+export const ACTION_LABELS = {
+  read: "marquer comme lu",
+  unread: "marquer comme non lu",
+  star: "ajouter une étoile",
+  unstar: "retirer l’étoile",
+  archive: "archiver",
+  inbox: "remettre en réception",
+  trash: "mettre à la corbeille",
+  restore: "restaurer",
+  spam: "marquer comme indésirable",
+  unspam: "retirer des indésirables",
+  delete: "supprimer définitivement",
+};
+
+/** Actions qui font sortir le message de sa vue courante (le fil ouvert se referme). */
+const REMOVING_ACTIONS = new Set(["archive", "trash", "spam", "delete"]);
+
 function emptyCompose(mailboxId) {
   composeSeed += 1;
   return {
@@ -74,6 +95,9 @@ export function MailProvider({ children }) {
   const [error, setError] = useState("");
   const [composes, setComposes] = useState([]);
   const [reloadToken, setReloadToken] = useState(0);
+  const [selection, setSelection] = useState([]);
+  const [undo, setUndo] = useState(null);
+  const [report, setReport] = useState(null);
   const accountsRequested = useRef(false);
 
   // --- Navigation dérivée de l'URL -----------------------------------------
@@ -186,6 +210,12 @@ export function MailProvider({ children }) {
       active = false;
     };
   }, [activeMailboxId, activeFolderId, query, page, reloadToken]);
+
+  // La sélection appartient à la portée affichée : changer de dossier, de
+  // recherche ou de page la vide, pour ne jamais agir sur des lignes invisibles.
+  useEffect(() => {
+    setSelection([]);
+  }, [activeMailboxId, activeFolderId, query, page]);
 
   // Conversation ouverte : détail, puis marquage lu du premier message non lu.
   useEffect(() => {
@@ -300,6 +330,97 @@ export function MailProvider({ children }) {
     },
     [activeMailboxId]
   );
+
+  // --- Sélection et actions de masse ---------------------------------------
+
+  /** Boîte propriétaire d'une conversation (préfixe `mailbox_id:` en vue unifiée). */
+  const mailboxTarget = useCallback(
+    (threadId) => {
+      if (activeMailboxId !== "all") return activeMailboxId;
+      const owner = Number((threadId || "").split(":")[0]);
+      return Number.isFinite(owner) && owner > 0 ? owner : accounts[0]?.id ?? null;
+    },
+    [accounts, activeMailboxId]
+  );
+
+  const toggleSelected = useCallback((threadId) => {
+    setSelection((current) =>
+      current.includes(threadId)
+        ? current.filter((value) => value !== threadId)
+        : [...current, threadId]
+    );
+  }, []);
+
+  const setSelectionTo = useCallback((ids) => setSelection([...ids]), []);
+  const clearSelection = useCallback(() => setSelection([]), []);
+  const dismissReport = useCallback(() => setReport(null), []);
+
+  /**
+   * Applique une commande métier. `threads` cible des conversations explicites
+   * (sélection, ligne, fil) ; `scope` étend l'action à *tous les résultats* de la
+   * recherche courante, périmètre que le serveur fige au moment de l'appel.
+   */
+  const runAction = useCallback(
+    async (action, { scope = false, threads = null } = {}) => {
+      if (activeMailboxId === null) return null;
+      const targets = threads ?? selection;
+      const body = { action };
+      if (scope) {
+        body.mailbox_id = activeMailboxId === "all" ? "all" : activeMailboxId;
+        body.scope = { folder_id: activeFolderId, q: query };
+      } else {
+        body.threads = targets
+          .map((threadId) => ({ mailbox_id: mailboxTarget(threadId), thread_id: threadId }))
+          .filter((target) => target.mailbox_id !== null);
+      }
+      setError("");
+      try {
+        const result = await api.post("/mail/messages/actions", body);
+        const states = result.undo || [];
+        setUndo(states.length ? { action: result.action, states } : null);
+        setReport({ action: result.action, results: result.results || [] });
+        setSelection([]);
+        if (!scope && REMOVING_ACTIONS.has(action)) {
+          setThreads((current) => ({
+            ...current,
+            total: Math.max(0, current.total - targets.length),
+            items: current.items.filter((item) => !targets.includes(item.thread_id)),
+          }));
+        }
+        if (
+          REMOVING_ACTIONS.has(action) &&
+          activeThread &&
+          targets.includes(activeThread.thread_id)
+        ) {
+          setActiveThread(null);
+          updateSearch({ thread: null });
+        }
+        setReloadToken((token) => token + 1);
+        return result;
+      } catch (failure) {
+        setError(failure?.detail || "L’action n’a pas pu être appliquée.");
+        return null;
+      }
+    },
+    [activeMailboxId, activeFolderId, query, selection, mailboxTarget, activeThread, updateSearch]
+  );
+
+  /** Rétablit l'état antérieur des messages touchés par la dernière action. */
+  const undoLastAction = useCallback(async () => {
+    if (!undo) return;
+    setError("");
+    try {
+      const result = await api.post("/mail/messages/actions", {
+        action: "undo",
+        states: undo.states,
+      });
+      setReport({ action: "undo", results: result.results || [] });
+      setUndo(null);
+      setReloadToken((token) => token + 1);
+    } catch (failure) {
+      setError(failure?.detail || "L’annulation n’a pas pu être appliquée.");
+    }
+  }, [undo]);
 
   const openCompose = useCallback(
     (partial = {}) => {
@@ -424,6 +545,9 @@ export function MailProvider({ children }) {
       error,
       setError,
       composes,
+      selection,
+      undo,
+      report,
       selectMailbox,
       selectFolder,
       openThread,
@@ -431,6 +555,12 @@ export function MailProvider({ children }) {
       goToPage,
       refresh,
       patchMessage,
+      toggleSelected,
+      setSelectionTo,
+      clearSelection,
+      runAction,
+      undoLastAction,
+      dismissReport,
       openCompose,
       updateCompose,
       closeCompose,
@@ -453,6 +583,9 @@ export function MailProvider({ children }) {
       loadingThread,
       error,
       composes,
+      selection,
+      undo,
+      report,
       selectMailbox,
       selectFolder,
       openThread,
@@ -460,6 +593,12 @@ export function MailProvider({ children }) {
       goToPage,
       refresh,
       patchMessage,
+      toggleSelected,
+      setSelectionTo,
+      clearSelection,
+      runAction,
+      undoLastAction,
+      dismissReport,
       openCompose,
       updateCompose,
       closeCompose,

@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import Icon from "../components/Icon.jsx";
 import Avatar from "../components/Avatar.jsx";
 import { displayName, listDate, pluralize } from "../lib/format.js";
@@ -14,23 +16,114 @@ function StarMark({ starred }) {
   );
 }
 
-function ThreadRow({ item, account, active, onOpen }) {
+/** Case de sélection : n'ouvre pas la conversation (arrêt de la propagation). */
+function SelectionCheckbox({ checked, onChange, label }) {
+  return (
+    <span
+      className="flex h-8 w-6 flex-none items-center justify-center"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={onChange}
+        aria-label={label}
+        className="h-4 w-4 cursor-pointer rounded border-line accent-[#568B47]"
+      />
+    </span>
+  );
+}
+
+/** Menu « … » d'une ligne : mêmes commandes métier que la barre d'actions. */
+function RowMenu({ item, onCommand, onClose }) {
+  const entries = [
+    {
+      action: item.is_unread ? "read" : "unread",
+      icon: Icon.Inbox,
+      label: item.is_unread ? "Marquer comme lu" : "Marquer comme non lu",
+    },
+    {
+      action: item.is_starred ? "unstar" : "star",
+      icon: Icon.Star,
+      label: item.is_starred ? "Retirer l’étoile" : "Ajouter une étoile",
+    },
+    { action: "archive", icon: Icon.Archive, label: "Archiver" },
+    { action: "inbox", icon: Icon.Inbox, label: "Remettre en réception" },
+    { action: "trash", icon: Icon.Trash, label: "Mettre à la corbeille" },
+    { action: "spam", icon: Icon.Alert, label: "Marquer comme indésirable" },
+    { action: "delete", icon: Icon.Trash, label: "Supprimer définitivement", danger: true },
+  ];
+  return (
+    <>
+      <div className="fixed inset-0 z-20" onClick={onClose} aria-hidden="true" />
+      <div
+        role="menu"
+        className="absolute right-2 top-11 z-30 w-60 overflow-hidden rounded-card border border-line bg-white py-1 shadow-card"
+      >
+        {entries.map((entry) => (
+          <button
+            key={entry.action}
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onClose();
+              onCommand(entry.action, [item.thread_id]);
+            }}
+            className={`flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-bold transition hover:bg-cream ${
+              entry.danger ? "text-status-err" : "text-ink"
+            }`}
+          >
+            <entry.icon size={15} className={entry.danger ? "" : "text-muted"} />
+            {entry.label}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function ThreadRow({ item, account, active, selected, unified, onOpen, onToggleSelect, onCommand }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  // « Menu clavier » : la ligne focalisée répond aux mêmes commandes.
+  const shortcuts = {
+    x: () => onToggleSelect(item.thread_id),
+    e: () => onCommand("archive", [item.thread_id]),
+    s: () => onCommand(item.is_starred ? "unstar" : "star", [item.thread_id]),
+    u: () => onCommand(item.is_unread ? "read" : "unread", [item.thread_id]),
+    "#": () => onCommand("delete", [item.thread_id]),
+    Delete: () => onCommand("delete", [item.thread_id]),
+  };
+
   return (
     <li>
       <div
         role="button"
         tabIndex={0}
+        aria-selected={selected}
         onClick={() => onOpen(item.thread_id)}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             onOpen(item.thread_id);
+            return;
+          }
+          const command = shortcuts[event.key];
+          if (command) {
+            event.preventDefault();
+            command();
           }
         }}
-        className={`flex cursor-pointer items-start gap-3 border-b border-line px-4 py-3 transition ${
-          active ? "bg-soft" : "bg-white hover:bg-cream"
+        className={`relative flex cursor-pointer items-start gap-2 border-b border-line px-2 py-3 transition ${
+          active ? "bg-soft" : selected ? "bg-cream" : "bg-white hover:bg-cream"
         }`}
       >
+        <SelectionCheckbox
+          checked={selected}
+          onChange={() => onToggleSelect(item.thread_id)}
+          label={`Sélectionner ${displayName(item.from) || "cette conversation"}`}
+        />
         <Avatar person={item.from} color={account?.color_tag || "#568b47"} size="md" className="mt-0.5" />
 
         <div className="min-w-0 flex-1">
@@ -96,6 +189,26 @@ function ThreadRow({ item, account, active, onOpen }) {
         </div>
 
         <StarMark starred={item.is_starred} />
+
+        <button
+          type="button"
+          aria-label="Autres actions"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          title="Autres actions"
+          onClick={(event) => {
+            event.stopPropagation();
+            setMenuOpen((value) => !value);
+          }}
+          onKeyDown={(event) => event.stopPropagation()}
+          className="flex h-8 w-8 flex-none items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-ink"
+        >
+          <Icon.Menu size={16} />
+        </button>
+
+        {menuOpen ? (
+          <RowMenu item={item} onCommand={onCommand} onClose={() => setMenuOpen(false)} />
+        ) : null}
       </div>
     </li>
   );
@@ -153,7 +266,63 @@ function UnavailableBanner({ entries, accounts, onRetry, loading }) {
   );
 }
 
-/** Liste des conversations de la portée courante + pagination et recherche. */
+/** Confirmation d'un niveau supérieur pour la suppression définitive (irréversible). */
+function ConfirmDelete({ count, onCancel, onConfirm }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4">
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-label="Confirmer la suppression définitive"
+        className="w-full max-w-sm rounded-card border border-line bg-white p-5 shadow-card"
+      >
+        <h2 className="text-base font-extrabold tracking-[-0.02em] text-ink">
+          Supprimer définitivement ?
+        </h2>
+        <p className="mt-2 text-sm text-muted">
+          {pluralize(count, "conversation")} ser{count > 1 ? "ont" : "a"} retiré
+          {count > 1 ? "es" : "e"} pour de bon. Cette action ne peut pas être annulée.
+        </p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-full border border-border-input px-4 py-2 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
+          >
+            Annuler
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            className="rounded-full bg-status-err px-4 py-2 text-xs font-bold text-white transition hover:opacity-90"
+          >
+            Supprimer définitivement
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Bouton compact de la barre d'actions de masse. */
+function ToolbarButton({ icon: Glyph, label, danger, onClick }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex flex-none items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-bold transition ${
+        danger
+          ? "border-status-err/40 text-status-err hover:bg-status-err-bg"
+          : "border-border-nav text-ink hover:border-forest hover:text-forest"
+      }`}
+    >
+      {Glyph ? <Glyph size={15} /> : null}
+      {label}
+    </button>
+  );
+}
+
+/** Liste des conversations de la portée courante + sélection, actions, pagination. */
 export default function ThreadList({ className = "flex" }) {
   const {
     accounts,
@@ -167,7 +336,15 @@ export default function ThreadList({ className = "flex" }) {
     activeThread,
     openThread,
     refresh,
+    selection,
+    toggleSelected,
+    setSelectionTo,
+    clearSelection,
+    runAction,
   } = useMail();
+
+  const [scopeExtended, setScopeExtended] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(null);
 
   const unified = activeMailboxId === "all";
   const totalPages = Math.max(1, Math.ceil(threads.total / 30));
@@ -175,10 +352,47 @@ export default function ThreadList({ className = "flex" }) {
   const unavailable = threads.unavailable || [];
   const accountById = (mailboxId) => accounts.find((box) => box.id === mailboxId);
 
+  const pageIds = threads.items.map((item) => item.thread_id);
+  const allSelected = hasItems && pageIds.every((id) => selection.includes(id));
+  const selecting = selection.length > 0 || scopeExtended;
+  const selectedCount = scopeExtended ? threads.total : selection.length;
+  const canExtend = allSelected && !scopeExtended && threads.total > threads.items.length;
+
+  // Vider la sélection remet l'extension « tous les résultats » à zéro.
+  useEffect(() => {
+    if (!selection.length) setScopeExtended(false);
+  }, [selection.length]);
+
+  const requestCommand = (action, targets) => {
+    if (action === "delete") setPendingDelete({ action, targets, scope: false });
+    else runAction(action, { threads: targets });
+  };
+
+  /** Commandes de la barre : elles portent soit la page, soit tous les résultats. */
+  const runSelection = (action) => {
+    if (action === "delete") {
+      setPendingDelete({ action, targets: selection, scope: scopeExtended });
+    } else if (scopeExtended) {
+      runAction(action, { scope: true });
+    } else {
+      runAction(action, { threads: selection });
+    }
+  };
+
+  const confirmDelete = () => {
+    const pending = pendingDelete;
+    setPendingDelete(null);
+    if (!pending) return;
+    runAction("delete", pending.scope ? { scope: true } : { threads: pending.targets });
+  };
+
+  const togglePage = () => {
+    if (allSelected) clearSelection();
+    else setSelectionTo(pageIds);
+  };
+
   return (
-    <section
-      className={`min-w-0 flex-1 flex-col border-r border-line bg-white ${className}`}
-    >
+    <section className={`min-w-0 flex-1 flex-col border-r border-line bg-white ${className}`}>
       <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3">
         <div className="flex min-w-0 flex-1 items-center gap-2 rounded-full border border-border-nav bg-surface-warm px-3 py-2">
           <Icon.Search size={17} className="flex-none text-muted" />
@@ -209,7 +423,20 @@ export default function ThreadList({ className = "flex" }) {
         </button>
       </header>
 
-      <div className="flex items-center justify-between border-b border-line px-4 py-2">
+      <div className="flex items-center gap-2 border-b border-line px-4 py-2">
+        <label className="flex h-7 w-7 flex-none items-center justify-center">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            ref={(node) => {
+              if (node) node.indeterminate = selection.length > 0 && !allSelected;
+            }}
+            onChange={togglePage}
+            disabled={!hasItems}
+            aria-label="Sélectionner la page"
+            className="h-4 w-4 cursor-pointer rounded border-line accent-[#568B47] disabled:opacity-40"
+          />
+        </label>
         <span className="text-xs text-muted">
           {loadingThreads
             ? hasItems
@@ -217,7 +444,7 @@ export default function ThreadList({ className = "flex" }) {
               : "Chargement…"
             : pluralize(threads.total, "conversation")}
         </span>
-        <div className="flex items-center gap-1 text-xs">
+        <div className="ml-auto flex items-center gap-1 text-xs">
           <button
             type="button"
             disabled={page <= 1}
@@ -242,6 +469,45 @@ export default function ThreadList({ className = "flex" }) {
         </div>
       </div>
 
+      {selecting ? (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-soft px-4 py-2">
+          <button
+            type="button"
+            onClick={() => (scopeExtended ? setScopeExtended(false) : clearSelection())}
+            aria-label="Vider la sélection"
+            className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-ink"
+          >
+            <Icon.Close size={15} />
+          </button>
+          <span className="text-xs font-bold text-ink">
+            {pluralize(selectedCount, "conversation")} sélectionnée
+            {selectedCount > 1 ? "s" : ""}
+            {scopeExtended ? " (tous les résultats)" : ""}
+          </span>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <ToolbarButton icon={Icon.Inbox} label="Lu" onClick={() => runSelection("read")} />
+            <ToolbarButton icon={Icon.Inbox} label="Non lu" onClick={() => runSelection("unread")} />
+            <ToolbarButton icon={Icon.Star} label="Étoile" onClick={() => runSelection("star")} />
+            <ToolbarButton icon={Icon.Archive} label="Archiver" onClick={() => runSelection("archive")} />
+            <ToolbarButton icon={Icon.Inbox} label="Réception" onClick={() => runSelection("inbox")} />
+            <ToolbarButton icon={Icon.Alert} label="Indésirable" onClick={() => runSelection("spam")} />
+            <ToolbarButton icon={Icon.Trash} label="Corbeille" onClick={() => runSelection("trash")} />
+            <ToolbarButton icon={Icon.Trash} label="Supprimer" danger onClick={() => runSelection("delete")} />
+          </div>
+        </div>
+      ) : null}
+
+      {canExtend ? (
+        <button
+          type="button"
+          onClick={() => setScopeExtended(true)}
+          className="border-b border-line bg-surface-warm px-4 py-2 text-left text-xs font-bold text-forest-dark transition hover:bg-cream"
+        >
+          Sélectionner les {threads.total} conversations correspondant à cette vue
+          {query ? ` (recherche « ${query} »)` : ""}
+        </button>
+      ) : null}
+
       {unavailable.length ? (
         <UnavailableBanner
           entries={unavailable}
@@ -261,7 +527,11 @@ export default function ThreadList({ className = "flex" }) {
                   item={item}
                   account={unified ? accountById(item.mailbox_id) : null}
                   active={activeThread?.thread_id === item.thread_id}
+                  selected={selection.includes(item.thread_id)}
+                  unified={unified}
                   onOpen={openThread}
+                  onToggleSelect={toggleSelected}
+                  onCommand={requestCommand}
                 />
               ))}
             </ul>
@@ -273,6 +543,14 @@ export default function ThreadList({ className = "flex" }) {
           <EmptyState loading={loadingThreads} query={query} />
         )}
       </div>
+
+      {pendingDelete ? (
+        <ConfirmDelete
+          count={pendingDelete.scope ? threads.total : pendingDelete.targets.length}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={confirmDelete}
+        />
+      ) : null}
     </section>
   );
 }

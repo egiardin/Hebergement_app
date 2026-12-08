@@ -248,6 +248,7 @@ class JMAPClient:
         limit: int,
         *,
         calculate_total: bool,
+        collapse_threads: bool = True,
     ) -> dict[str, Any]:
         """Interroge `Email/query` sur un dossier (`str`) ou un filtre JMAP (`dict`).
 
@@ -277,7 +278,7 @@ class JMAPClient:
             "Email/query",
             filter=query_filter,
             sort=[{"property": "receivedAt", "isAscending": False}],
-            collapseThreads=True,
+            collapseThreads=collapse_threads,
             position=position,
             limit=limit,
             calculateTotal=calculate_total,
@@ -337,6 +338,60 @@ class JMAPClient:
     async def patch_email(self, message_id: str, patch: dict[str, Any]) -> None:
         result = await self.call("Email/set", update={message_id: patch})
         self._set_item(result, "updated", message_id)
+
+    async def _set_ceiling(self) -> int:
+        session = await self.session()
+        maximum = session["capabilities"][CORE].get("maxObjectsInSet", 500)
+        if type(maximum) is not int or maximum < 1:
+            raise JMAPError("invalidResponse")
+        return maximum
+
+    async def patch_emails(
+        self, updates: dict[str, dict[str, Any]]
+    ) -> dict[str, str | None]:
+        """Applique plusieurs correctifs en un `Email/set` par paquets.
+
+        Renvoie, par identifiant, le type d'échec JMAP ou `None` si le message a
+        bien été mis à jour. Un échec sur un message n'empêche pas les autres :
+        Stalwart traite chaque `update` indépendamment.
+        """
+        if not updates:
+            return {}
+        ceiling = await self._set_ceiling()
+        outcome: dict[str, str | None] = {}
+        ids = list(updates)
+        for start in range(0, len(ids), ceiling):
+            chunk = {key: updates[key] for key in ids[start : start + ceiling]}
+            result = await self.call("Email/set", update=chunk)
+            failed = result.get("notUpdated") or {}
+            applied = result.get("updated") or {}
+            for message_id in chunk:
+                if message_id in failed:
+                    outcome[message_id] = (failed[message_id] or {}).get("type") or "setError"
+                elif message_id in applied:
+                    outcome[message_id] = None
+                else:
+                    outcome[message_id] = "invalidResponse"
+        return outcome
+
+    async def destroy_emails(self, ids: list[str]) -> dict[str, str | None]:
+        """Supprime définitivement des messages (`destroy`), échec par message."""
+        if not ids:
+            return {}
+        ceiling = await self._set_ceiling()
+        outcome: dict[str, str | None] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), ceiling):
+            chunk = unique[start : start + ceiling]
+            result = await self.call("Email/set", destroy=chunk)
+            failed = result.get("notDestroyed") or {}
+            for message_id in chunk:
+                outcome[message_id] = (
+                    (failed[message_id] or {}).get("type") or "setError"
+                    if message_id in failed
+                    else None
+                )
+        return outcome
 
     async def identity_id(self, address: str) -> str:
         result, _ = await self._call(

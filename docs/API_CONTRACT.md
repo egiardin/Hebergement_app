@@ -70,6 +70,11 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `POST /api/mail/drafts` -> sauvegarde ou met à jour un brouillon (auto-save 10s).
 - `PATCH /api/mail/messages/{message_id}`
   - Body : `{ "mailbox_id": 1, "is_unread": false, "is_starred": true, "move_to_folder_id": null }`
+- `POST /api/mail/messages/actions` — commande métier unique de la sélection, des menus et du fil (T08).
+  - Body : `{ "action": "read|unread|star|unstar|archive|inbox|trash|restore|spam|unspam|delete|undo", "mailbox_id": 1 | "all", "threads": [{ "mailbox_id": 1, "thread_id": "t1" }], "messages": [{ "mailbox_id": 1, "message_id": "m1" }], "scope": { "folder_id": "inbox_id", "q": "" }, "states": [{ "mailbox_id": 1, "message_id": "m1", "is_unread": true, "is_starred": false, "mailbox_ids": ["inbox_id"] }] }`
+  - Cibles : `threads` (sélection / ligne / fil), `messages` (message précis) ou `scope` (dossier + recherche) résolu **côté serveur au moment de la confirmation** (« tous les résultats »).
+  - Réponse 200 : `{ "action": "archive", "results": [{ "mailbox_id": 1, "status": "ok|partial|error", "count": 12, "failed": 0, "kind": "unavailable", "reason": "..." }], "undo": [{ "mailbox_id": 1, "message_id": "m1", "is_unread": true, "is_starred": false, "mailbox_ids": ["inbox_id"] }] }`
+  - Chaque boîte est traitée séparément : une adresse en échec devient une entrée `results` (`status: "error"`) sans bloquer les autres. `undo` porte l'état antérieur exact de chaque message modifié ; `action: "undo"` avec `states` le rétablit à l'identique.
 - `POST /api/mail/attachments` (multipart upload) -> `{ "blob_id": "b1", "name": "...", "size": 1234 }`
 - `GET /api/mail/attachments/{blob_id}?mailbox_id=1` -> stream du fichier.
 - `PATCH /api/mail/accounts/{mailbox_id}/settings`
