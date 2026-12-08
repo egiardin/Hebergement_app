@@ -157,7 +157,7 @@ async def _scenario() -> None:
         folders = await capture.folders()
         capture_inbox = next(folder["id"] for folder in folders if folder["role"] == "inbox")
         query = await capture.email_query(
-            capture_inbox, marker, 0, 20, calculate_total=True
+            capture_inbox, {"text": marker}, 0, 20, calculate_total=True
         )
         assert query["total"] == 1, query
         received = await capture.emails(query["ids"], ["id", "subject", "from", "to"])

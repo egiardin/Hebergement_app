@@ -32,6 +32,8 @@ export const ACTION_LABELS = {
   spam: "marquer comme indésirable",
   unspam: "retirer des indésirables",
   delete: "supprimer définitivement",
+  label: "appliquer un libellé",
+  unlabel: "retirer le libellé",
 };
 
 /** Actions qui font sortir le message de sa vue courante (le fil ouvert se referme). */
@@ -183,6 +185,18 @@ export function MailProvider({ children }) {
     });
   }, [activeMailboxId, activeFolderId, folders, mailboxSegment, navigate]);
 
+  // Libellé supprimé alors qu'il était ouvert : retour à la Réception.
+  useEffect(() => {
+    if (activeMailboxId === null || !activeFolderId || !folders.length) return;
+    if (folders.some((folder) => folder.id === activeFolderId)) return;
+    const inbox = folders.find((folder) => folder.role === "inbox") || folders[0];
+    if (inbox) {
+      navigate(`/messagerie/${mailboxSegment}/${encodeURIComponent(inbox.id)}`, {
+        replace: true,
+      });
+    }
+  }, [activeMailboxId, activeFolderId, folders, mailboxSegment, navigate]);
+
   // Conversations de la portée courante.
   useEffect(() => {
     if (activeMailboxId === null || !activeFolderId) return undefined;
@@ -331,6 +345,105 @@ export function MailProvider({ children }) {
     [activeMailboxId]
   );
 
+  // --- Libellés -------------------------------------------------------------
+
+  /**
+   * Un libellé est une boîte sans rôle standard : il arrive donc déjà dans
+   * `folders` (avec `parent_id` et `color`). La section « Libellés » et l'étiquetage
+   * partagent ainsi une seule source de vérité, sans requête supplémentaire.
+   */
+  const labels = useMemo(() => folders.filter((folder) => folder.role === "custom"), [folders]);
+
+  /** Recharge les dossiers puis les conversations après une mutation de libellé. */
+  const reloadFolders = useCallback(async () => {
+    if (activeMailboxId === null) return;
+    try {
+      const list = await api.get(`/mail/folders?mailbox_id=${activeMailboxId}`);
+      setFolders(list);
+    } catch (failure) {
+      setError(failure?.detail || "Impossible de charger les dossiers.");
+    }
+  }, [activeMailboxId]);
+
+  // Créer, renommer, imbriquer et supprimer un libellé n'ont de sens que sur une
+  // adresse précise : en vue unifiée, l'édition est désactivée côté interface.
+  const labelBase = activeMailboxId === "all" ? null : activeMailboxId;
+
+  const createLabel = useCallback(
+    async (name, parentId = null) => {
+      if (labelBase === null) return null;
+      setError("");
+      try {
+        const created = await api.post(`/mail/labels?mailbox_id=${labelBase}`, {
+          name,
+          parent_id: parentId,
+        });
+        await reloadFolders();
+        return created;
+      } catch (failure) {
+        setError(failure?.detail || "Le libellé n’a pas pu être créé.");
+        return null;
+      }
+    },
+    [labelBase, reloadFolders]
+  );
+
+  const renameLabel = useCallback(
+    async (labelId, name) => {
+      if (labelBase === null) return false;
+      setError("");
+      try {
+        await api.patch(`/mail/labels/${encodeURIComponent(labelId)}?mailbox_id=${labelBase}`, {
+          name,
+        });
+        await reloadFolders();
+        return true;
+      } catch (failure) {
+        setError(failure?.detail || "Le libellé n’a pas pu être renommé.");
+        return false;
+      }
+    },
+    [labelBase, reloadFolders]
+  );
+
+  const moveLabel = useCallback(
+    async (labelId, parentId) => {
+      if (labelBase === null) return false;
+      setError("");
+      try {
+        await api.patch(`/mail/labels/${encodeURIComponent(labelId)}?mailbox_id=${labelBase}`, {
+          move: true,
+          parent_id: parentId,
+        });
+        await reloadFolders();
+        return true;
+      } catch (failure) {
+        setError(failure?.detail || "Le libellé n’a pas pu être déplacé.");
+        return false;
+      }
+    },
+    [labelBase, reloadFolders]
+  );
+
+  const deleteLabel = useCallback(
+    async (labelId) => {
+      if (labelBase === null) return null;
+      setError("");
+      try {
+        const result = await api.delete(
+          `/mail/labels/${encodeURIComponent(labelId)}?mailbox_id=${labelBase}`
+        );
+        await reloadFolders();
+        setReloadToken((token) => token + 1);
+        return result;
+      } catch (failure) {
+        setError(failure?.detail || "Le libellé n’a pas pu être supprimé.");
+        return null;
+      }
+    },
+    [labelBase, reloadFolders]
+  );
+
   // --- Sélection et actions de masse ---------------------------------------
 
   /** Boîte propriétaire d'une conversation (préfixe `mailbox_id:` en vue unifiée). */
@@ -361,10 +474,11 @@ export function MailProvider({ children }) {
    * recherche courante, périmètre que le serveur fige au moment de l'appel.
    */
   const runAction = useCallback(
-    async (action, { scope = false, threads = null } = {}) => {
+    async (action, { scope = false, threads = null, labelId = null } = {}) => {
       if (activeMailboxId === null) return null;
       const targets = threads ?? selection;
       const body = { action };
+      if (labelId) body.label_id = labelId;
       if (scope) {
         body.mailbox_id = activeMailboxId === "all" ? "all" : activeMailboxId;
         body.scope = { folder_id: activeFolderId, q: query };
@@ -534,6 +648,7 @@ export function MailProvider({ children }) {
       activeMailboxId,
       activeMailbox,
       folders,
+      labels,
       activeFolderId,
       query,
       setQuery,
@@ -555,6 +670,10 @@ export function MailProvider({ children }) {
       goToPage,
       refresh,
       patchMessage,
+      createLabel,
+      renameLabel,
+      moveLabel,
+      deleteLabel,
       toggleSelected,
       setSelectionTo,
       clearSelection,
@@ -573,6 +692,7 @@ export function MailProvider({ children }) {
       activeMailboxId,
       activeMailbox,
       folders,
+      labels,
       activeFolderId,
       query,
       setQuery,
@@ -593,6 +713,10 @@ export function MailProvider({ children }) {
       goToPage,
       refresh,
       patchMessage,
+      createLabel,
+      renameLabel,
+      moveLabel,
+      deleteLabel,
       toggleSelected,
       setSelectionTo,
       clearSelection,

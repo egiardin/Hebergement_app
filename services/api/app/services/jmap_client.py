@@ -20,7 +20,9 @@ logger = logging.getLogger(__name__)
 JMAP_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
 TEMPLATE_VARIABLE = re.compile(r"\{([^{}]+)\}")
 
-FOLDER_PROPERTIES = ["id", "name", "role", "unreadEmails", "totalEmails"]
+FOLDER_PROPERTIES = [
+    "id", "name", "role", "parentId", "unreadEmails", "totalEmails",
+]
 
 
 class JMAPError(Exception):
@@ -225,6 +227,57 @@ class JMAPClient:
         )
         return result["list"]
 
+    async def create_label(
+        self, name: str, parent_id: str | None = None
+    ) -> dict[str, Any]:
+        """Crée un libellé : une boîte JMAP sans rôle, éventuellement imbriquée."""
+        message: dict[str, Any] = {"name": name, "isSubscribed": True}
+        if parent_id is not None:
+            message["parentId"] = parent_id
+        result = await self.call("Mailbox/set", create={"label": message})
+        created = self._set_item(result, "created", "label")
+        if not isinstance(created.get("id"), str):
+            raise JMAPError("invalidResponse", uncertain=True)
+        return created
+
+    async def update_label(
+        self,
+        label_id: str,
+        *,
+        name: str | None = None,
+        parent_id: str | None = None,
+        move: bool = False,
+    ) -> None:
+        """Renomme (`name`) ou déplace (`parent_id`, avec `move=True`) un libellé."""
+        patch: dict[str, Any] = {}
+        if name is not None:
+            patch["name"] = name
+        if move:
+            patch["parentId"] = parent_id
+        if not patch:
+            return
+        result = await self.call("Mailbox/set", update={label_id: patch})
+        self._set_item(result, "updated", label_id)
+
+    async def destroy_mailboxes(self, ids: list[str]) -> dict[str, str | None]:
+        """Supprime des boîtes (`Mailbox/set destroy`), échec par identifiant."""
+        if not ids:
+            return {}
+        ceiling = await self._set_ceiling()
+        outcome: dict[str, str | None] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), ceiling):
+            chunk = unique[start : start + ceiling]
+            result = await self.call("Mailbox/set", destroy=chunk)
+            failed = result.get("notDestroyed") or {}
+            for label_id in chunk:
+                outcome[label_id] = (
+                    (failed[label_id] or {}).get("type") or "setError"
+                    if label_id in failed
+                    else None
+                )
+        return outcome
+
     async def threads(self, ids: list[str]) -> dict[str, dict[str, Any]]:
         return await self._get("Thread/get", ids, properties=["id", "emailIds"])
 
@@ -243,7 +296,7 @@ class JMAPClient:
     async def email_query(
         self,
         mailbox_filter: str | dict[str, Any],
-        search: str,
+        search_filter: dict[str, Any] | None,
         position: int,
         limit: int,
         *,
@@ -253,10 +306,10 @@ class JMAPClient:
         """Interroge `Email/query` sur un dossier (`str`) ou un filtre JMAP (`dict`).
 
         Un identifiant de dossier est converti en `inMailbox` ; un filtre déjà
-        construit (par exemple `NOT inMailbox corbeille`) est utilisé tel quel. La
-        recherche texte est combinée par un `AND` plutôt que fusionnée à la
-        condition, car un filtre peut être un opérateur (`NOT`, `AND`) et non un
-        simple ensemble de champs.
+        construit (par exemple `NOT inMailbox corbeille`) est utilisé tel quel. Le
+        filtre de recherche issu du parseur (`mail_search.to_jmap`) est combiné par
+        un `AND` plutôt que fusionné à la condition, car un filtre peut être un
+        opérateur (`NOT`, `OR`) et non un simple ensemble de champs.
         """
         base = (
             {"inMailbox": mailbox_filter}
@@ -265,7 +318,7 @@ class JMAPClient:
         )
         conditions = [
             condition
-            for condition in (base, {"text": search} if search else None)
+            for condition in (base, search_filter)
             if condition
         ]
         if not conditions:

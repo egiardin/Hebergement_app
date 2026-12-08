@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
 import Avatar from "../components/Avatar.jsx";
 import { displayName, listDate, pluralize } from "../lib/format.js";
 import { useMail } from "./MailProvider.jsx";
+import AdvancedSearch from "./AdvancedSearch.jsx";
 
 function StarMark({ starred }) {
   return (
@@ -36,7 +37,7 @@ function SelectionCheckbox({ checked, onChange, label }) {
 }
 
 /** Menu « … » d'une ligne : mêmes commandes métier que la barre d'actions. */
-function RowMenu({ item, onCommand, onClose }) {
+function RowMenu({ item, onCommand, onLabels, onClose }) {
   const entries = [
     {
       action: item.is_unread ? "read" : "unread",
@@ -48,6 +49,7 @@ function RowMenu({ item, onCommand, onClose }) {
       icon: Icon.Star,
       label: item.is_starred ? "Retirer l’étoile" : "Ajouter une étoile",
     },
+    { action: "label", icon: Icon.Tag, label: "Étiqueter" },
     { action: "archive", icon: Icon.Archive, label: "Archiver" },
     { action: "inbox", icon: Icon.Inbox, label: "Remettre en réception" },
     { action: "trash", icon: Icon.Trash, label: "Mettre à la corbeille" },
@@ -68,7 +70,8 @@ function RowMenu({ item, onCommand, onClose }) {
             role="menuitem"
             onClick={() => {
               onClose();
-              onCommand(entry.action, [item.thread_id]);
+              if (entry.action === "label") onLabels();
+              else onCommand(entry.action, [item.thread_id]);
             }}
             className={`flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-bold transition hover:bg-cream ${
               entry.danger ? "text-status-err" : "text-ink"
@@ -83,8 +86,73 @@ function RowMenu({ item, onCommand, onClose }) {
   );
 }
 
-function ThreadRow({ item, account, active, selected, unified, onOpen, onToggleSelect, onCommand }) {
+/**
+ * Sélecteur de libellés : coche ceux déjà appliqués à toutes les conversations
+ * ciblées ; chaque clic applique ou retire le libellé à l'ensemble de la cible.
+ */
+function LabelPicker({ applied, targets, onDone, onClose, className = "" }) {
+  const { labels, runAction } = useMail();
+  const toggle = (label, checked) => {
+    runAction(checked ? "unlabel" : "label", { threads: targets, labelId: label.id });
+    onDone?.();
+  };
+  return (
+    <>
+      <div className="fixed inset-0 z-20" onClick={onClose} aria-hidden="true" />
+      <div
+        role="menu"
+        className={`absolute z-30 w-64 overflow-hidden rounded-card border border-line bg-white py-1 shadow-card ${className}`}
+      >
+        <p className="px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wide text-muted">
+          Libellés
+        </p>
+        {labels.length ? (
+          labels.map((label) => {
+            const checked = applied.has(label.name);
+            return (
+              <button
+                key={label.id}
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={checked}
+                onClick={() => toggle(label, checked)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-bold text-ink transition hover:bg-cream"
+              >
+                <span
+                  className="flex h-4 w-4 flex-none items-center justify-center rounded border"
+                  style={{
+                    borderColor: label.color || "#9ca3af",
+                    backgroundColor: checked ? label.color || "#9ca3af" : "transparent",
+                  }}
+                >
+                  {checked ? <Icon.Check size={11} className="text-white" /> : null}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{label.name}</span>
+              </button>
+            );
+          })
+        ) : (
+          <p className="px-3 py-2 text-xs text-muted">Aucun libellé. Crée-en dans la navigation.</p>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ThreadRow({
+  item,
+  account,
+  active,
+  selected,
+  unified,
+  colorFor,
+  onOpen,
+  onToggleSelect,
+  onCommand,
+}) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [labelOpen, setLabelOpen] = useState(false);
+  const appliedLabels = useMemo(() => new Set(item.labels || []), [item.labels]);
 
   // « Menu clavier » : la ligne focalisée répond aux mêmes commandes.
   const shortcuts = {
@@ -179,8 +247,12 @@ function ThreadRow({ item, account, active, selected, unified, onOpen, onToggleS
               {item.labels?.map((label) => (
                 <span
                   key={label}
-                  className="rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
+                  className="flex items-center gap-1.5 rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
                 >
+                  <span
+                    className="h-1.5 w-1.5 flex-none rounded-sm"
+                    style={{ backgroundColor: colorFor(label) || "#9ca3af" }}
+                  />
                   {label}
                 </span>
               ))}
@@ -207,7 +279,22 @@ function ThreadRow({ item, account, active, selected, unified, onOpen, onToggleS
         </button>
 
         {menuOpen ? (
-          <RowMenu item={item} onCommand={onCommand} onClose={() => setMenuOpen(false)} />
+          <RowMenu
+            item={item}
+            onCommand={onCommand}
+            onLabels={() => setLabelOpen(true)}
+            onClose={() => setMenuOpen(false)}
+          />
+        ) : null}
+
+        {labelOpen ? (
+          <LabelPicker
+            applied={appliedLabels}
+            targets={[item.thread_id]}
+            onDone={() => setLabelOpen(false)}
+            onClose={() => setLabelOpen(false)}
+            className="right-11 top-11"
+          />
         ) : null}
       </div>
     </li>
@@ -327,6 +414,7 @@ export default function ThreadList({ className = "flex" }) {
   const {
     accounts,
     activeMailboxId,
+    labels,
     threads,
     loadingThreads,
     page,
@@ -345,6 +433,8 @@ export default function ThreadList({ className = "flex" }) {
 
   const [scopeExtended, setScopeExtended] = useState(false);
   const [pendingDelete, setPendingDelete] = useState(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [toolbarLabels, setToolbarLabels] = useState(false);
 
   const unified = activeMailboxId === "all";
   const totalPages = Math.max(1, Math.ceil(threads.total / 30));
@@ -352,11 +442,30 @@ export default function ThreadList({ className = "flex" }) {
   const unavailable = threads.unavailable || [];
   const accountById = (mailboxId) => accounts.find((box) => box.id === mailboxId);
 
+  const colorByName = useMemo(
+    () => new Map(labels.map((label) => [label.name, label.color])),
+    [labels]
+  );
+  const colorFor = (name) => colorByName.get(name);
+
   const pageIds = threads.items.map((item) => item.thread_id);
   const allSelected = hasItems && pageIds.every((id) => selection.includes(id));
   const selecting = selection.length > 0 || scopeExtended;
   const selectedCount = scopeExtended ? threads.total : selection.length;
   const canExtend = allSelected && !scopeExtended && threads.total > threads.items.length;
+
+  // Libellés communs à toute la sélection (pour cocher le sélecteur) : on ne
+  // dispose que des conversations de la page courante.
+  const commonLabels = useMemo(() => {
+    const rows = threads.items.filter((item) => selection.includes(item.thread_id));
+    if (!rows.length) return new Set();
+    let common = new Set(rows[0].labels || []);
+    for (const row of rows.slice(1)) {
+      const names = new Set(row.labels || []);
+      common = new Set([...common].filter((name) => names.has(name)));
+    }
+    return common;
+  }, [threads.items, selection]);
 
   // Vider la sélection remet l'extension « tous les résultats » à zéro.
   useEffect(() => {
@@ -415,6 +524,18 @@ export default function ThreadList({ className = "flex" }) {
         </div>
         <button
           type="button"
+          onClick={() => setAdvancedOpen((value) => !value)}
+          aria-label="Recherche avancée"
+          aria-expanded={advancedOpen}
+          title="Recherche avancée"
+          className={`flex h-9 w-9 flex-none items-center justify-center rounded-full border transition hover:border-forest hover:text-forest ${
+            advancedOpen ? "border-forest text-forest" : "border-border-nav text-muted"
+          }`}
+        >
+          <Icon.Filter size={17} />
+        </button>
+        <button
+          type="button"
           onClick={() => refresh()}
           aria-label="Rafraîchir"
           className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-border-nav text-muted transition hover:border-forest hover:text-forest"
@@ -422,6 +543,8 @@ export default function ThreadList({ className = "flex" }) {
           <Icon.Refresh size={17} className={loadingThreads ? "animate-spin" : ""} />
         </button>
       </header>
+
+      {advancedOpen ? <AdvancedSearch onClose={() => setAdvancedOpen(false)} /> : null}
 
       <div className="flex items-center gap-2 border-b border-line px-4 py-2">
         <label className="flex h-7 w-7 flex-none items-center justify-center">
@@ -484,15 +607,32 @@ export default function ThreadList({ className = "flex" }) {
             {selectedCount > 1 ? "s" : ""}
             {scopeExtended ? " (tous les résultats)" : ""}
           </span>
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <div className="relative ml-auto flex flex-wrap items-center gap-1.5">
             <ToolbarButton icon={Icon.Inbox} label="Lu" onClick={() => runSelection("read")} />
             <ToolbarButton icon={Icon.Inbox} label="Non lu" onClick={() => runSelection("unread")} />
             <ToolbarButton icon={Icon.Star} label="Étoile" onClick={() => runSelection("star")} />
+            {labels.length && !scopeExtended ? (
+              <ToolbarButton
+                icon={Icon.Tag}
+                label="Étiqueter"
+                onClick={() => setToolbarLabels((value) => !value)}
+              />
+            ) : null}
             <ToolbarButton icon={Icon.Archive} label="Archiver" onClick={() => runSelection("archive")} />
             <ToolbarButton icon={Icon.Inbox} label="Réception" onClick={() => runSelection("inbox")} />
             <ToolbarButton icon={Icon.Alert} label="Indésirable" onClick={() => runSelection("spam")} />
             <ToolbarButton icon={Icon.Trash} label="Corbeille" onClick={() => runSelection("trash")} />
             <ToolbarButton icon={Icon.Trash} label="Supprimer" danger onClick={() => runSelection("delete")} />
+
+            {toolbarLabels ? (
+              <LabelPicker
+                applied={commonLabels}
+                targets={selection}
+                onDone={() => setToolbarLabels(false)}
+                onClose={() => setToolbarLabels(false)}
+                className="right-0 top-10"
+              />
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -529,6 +669,7 @@ export default function ThreadList({ className = "flex" }) {
                   active={activeThread?.thread_id === item.thread_id}
                   selected={selection.includes(item.thread_id)}
                   unified={unified}
+                  colorFor={colorFor}
                   onOpen={openThread}
                   onToggleSelect={toggleSelected}
                   onCommand={requestCommand}

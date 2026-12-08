@@ -421,6 +421,96 @@ d'états hétérogènes, bilan par adresse avec une boîte en panne, résolution
 périmètre « tous les résultats », page vide après la dernière action, suppression définitive).
 `python3 -m pytest services/api/tests/test_mail.py` : 35 passés ; `npm run build` vert.
 
+### 5.8 Libellés et recherche (T09 — livré)
+
+#### Libellés
+
+Un libellé Pierre est une **boîte JMAP sans rôle standard** (`role: null`), imbriquée par
+`parentId`. Stalwart ne persiste **aucune couleur** : la couleur est **déduite du nom**
+(`sha256(name.casefold())` → palette stable de 8 teintes), donc identique côté serveur et
+côté client sans stockage supplémentaire.
+
+| Route | Effet |
+|---|---|
+| `GET /mail/labels?mailbox_id=` | libellés (union des adresses en vue unifiée, ids préfixés) |
+| `POST /mail/labels` (201) | crée `{name, parent_id?}` ; nom obligatoire (trim), **unicité** insensible à la casse au même niveau (409), parent validé (404) |
+| `PATCH /mail/labels/{id}` (204) | renomme (`{name}`) ou déplace (`{move:true, parent_id}`) ; refus de placer un libellé sous lui-même ou un descendant (422) |
+| `DELETE /mail/labels/{id}` | supprime le libellé **et ses descendants** ; réponse `{deleted, preserved}` |
+
+- **Imbrication** : `parent_id` porte l'arbre ; la suppression détruit du plus profond au plus
+  haut (Stalwart refuse une boîte ayant encore des enfants : `mailboxHasChild`).
+- **Préservation des messages** : à la suppression, les messages dont le libellé était le
+  **dernier rattachement** sont d'abord replacés dans la Réception (ou l'Archive) ; Stalwart
+  retire ensuite le libellé des messages qui subsistent ailleurs. Un message n'est jamais
+  laissé orphelin (au moins une boîte reste obligatoire).
+- **Appliquer / retirer** : `POST /mail/messages/actions` avec `action: label|unlabel` et
+  `label_id`. Retirer le **dernier** rattachement est **refusé** (le message reste dans son
+  libellé). Le libellé est propre à chaque adresse : absent d'une boîte, cette boîte le
+  signale dans son bilan `results`, les autres aboutissent.
+- **Application à tout un fil** : la commande résout le fil en **tous ses messages**
+  (`Thread/get.emailIds`) et applique le libellé à chacun d'eux. Les **réponses ultérieures
+  ne sont pas étiquetées automatiquement** (pas de propagation « à la Gmail » dans ce lot).
+- **Frontend** : `FolderList.jsx` affiche la section « Libellés » (arbre, pastille de couleur,
+  compteur) avec création/renommage/sous-libellé/déplacement à la racine/suppression ;
+  `ThreadList.jsx` colore les puces de libellé et propose l'étiquetage depuis la barre de
+  sélection et le menu de ligne.
+
+#### Recherche
+
+Un **parseur unique** (`app/services/mail_search.py`) est partagé par la barre de saisie
+libre et par le formulaire avancé : `parse()` analyse la requête, `build_query()` reconstruit
+la requête du formulaire, `to_jmap()` la traduit en filtre `Email/query`. La saisie libre et
+le formulaire produisent donc **la même requête**, donc les mêmes identifiants de résultats
+(prouvé par les tests du module).
+
+- **Grammaire livrée** : texte libre, `"expression entre guillemets"`, `from:`, `to:`, `cc:`,
+  `bcc:`, `subject:`, `body:`, `label:`, `in:`, `is:read|unread|starred`, `has:attachment`,
+  `after:`, `before:`, négation `-terme`, opérateur `OR`, ET implicite. Un opérateur inconnu
+  (`category:x`) est **conservé comme texte libre** (comportement Gmail) plutôt que de faire
+  échouer la recherche.
+- **Bornes, fuseaux, dossiers** : une date seule (`AAAA-MM-JJ` ou `AAAA/MM/JJ`) est
+  interprétée à `00:00:00` **UTC** ; une horodate explicite est convertie en UTC ; `after` est
+  **inclusif** et `before` **exclusif** (RFC 8621). `in:anywhere|all|tous|partout` = aucune
+  contrainte de dossier. Les dossiers couverts sont ceux de la boîte (Réception, Envoyés,
+  Brouillons, Archives, Indésirables, Corbeille) et les libellés, via `in:`/`label:` ;
+  `label:` et `in:` sont résolus **par boîte**, une cible absente valant 422 en mono-boîte et
+  écartant simplement l'adresse en vue unifiée.
+- **Portée** : la recherche porte sur la **boîte complète**, pas seulement la page affichée
+  (`Email/query` + `collapseThreads` + `calculate_total`), `q` étant combiné par `AND` au
+  dossier courant.
+
+**`filename:`** est **reconnu mais indisponible** (422 explicite) : Stalwart 1.2.4 n'expose
+aucun filtre par nom de pièce jointe (`unsupportedFilter`). Inventaire des autres opérateurs
+Gmail officiels et de leur prise en charge :
+
+| Opérateur Gmail | Prise en charge | Comportement Pierre |
+|---|---|---|
+| texte libre, `"expression"` | ✅ | recherche plein texte |
+| `from:` `to:` `cc:` `bcc:` `subject:` `body:` | ✅ | filtre JMAP homonyme |
+| `label:` | ✅ | résolu par nom (espaces via guillemets) |
+| `in:` (`inbox`/`sent`/`drafts`/`trash`/`junk`/`spam`/`archive`/`anywhere`) | ✅ | dossier ou libellé ; `anywhere` = tout |
+| `is:read` `is:unread` `is:starred` | ✅ | `$seen` / `$flagged` |
+| `has:attachment` | ✅ | `hasAttachment` |
+| `after:` `before:` | ✅ | dates UTC, `after` inclusif / `before` exclusif |
+| `-` négation, `OR`, ET implicite | ✅ | `NOT` / `OR` / `AND` |
+| `filename:` | ⚠️ reconnu, **indisponible** | 422 (Stalwart `unsupportedFilter`) |
+| `category:`, `is:important`, `is:muted` | ✗ | replié en texte libre (non interprété) |
+| `older:` `newer:` `older_than:` `newer_than:` | ✗ | texte libre (non livré) |
+| `size:` `larger:` `smaller:` | ✗ | texte libre (non livré) |
+| `{ }` `( )` `AROUND`, `+mot` | ✗ | texte libre (non livré) |
+| `has:drive` `has:document` `has:spreadsheet` `has:presentation` `has:youtube` | ✗ | sans objet (pas de Drive) |
+| `deliveredto:` `list:` `header:` `rfc822msgid` `has:userlabels` | ✗ | texte libre (non livré) |
+
+Vérification : `services/api/tests/test_mail_search.py` (22 tests du parseur : texte, accents,
+expression citée, ET/OR/négation, dates et fuseaux, `filename:` refusé, équivalence
+texte ↔ formulaire, mapping JMAP) et 18 tests d'intégration T09 dans `test_mail.py`
+(création/unicité/parent, section `GET /labels` sans dossiers standard, renommage + imbrication,
+interdiction d'imbriquer sous un descendant, suppression préservant les messages, suppression en
+profondeur d'abord, `label`/`unlabel`, non-orphelinage, recherche sur la boîte entière au-delà
+de la page, par libellé, dans les indésirables, négation + `OR`, expression accentuée citée,
+bornes de dates, libellé inconnu en mono-boîte, cible absente en vue unifiée). `npm run build`
+vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -438,9 +528,9 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Répondre au bon message | [1] | La réponse au 1ᵉʳ message d'un fil utilise ses destinataires et sa référence | `in_reply_to` → `Email/get`(messageId/references) | T07 | livré | `Reply-To` (en-tête) sera pris en compte en T10 |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `POST /mail/messages/actions` (`archive`) | T08 | livré | autres libellés conservés ; repli sur le dossier Archive si le message n'avait plus de libellé |
 | Sélection & actions de masse | [2] | Sélection simple/multiple/page/tous-résultats ; lu, étoile, archive, réception, corbeille, spam, suppression + annulation | `POST /mail/messages/actions` | T08 | livré | commande unique pour barre, menus (souris + clavier) et fil ; périmètre « tous les résultats » figé serveur |
-| Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | — | T09 | dépendance ouverte | extension API requise |
+| Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | `GET/POST/PATCH/DELETE /mail/labels`, `actions label/unlabel` | T09 | livré | couleur **déduite du nom** (Stalwart n'en persiste aucune) ; suppression préserve les messages et retire les sous-libellés ; réponses ultérieures non étiquetées automatiquement |
 | Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `POST /mail/messages/actions` (`trash`/`restore`/`undo`) | T08 | livré | rétention réelle 30 j Stalwart à vérifier (T15) |
-| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` puis extension | T09 | partiel | champ `q` et états de recherche livrés (6b) ; opérateurs et formulaire restent en T09 |
+| Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` (parseur `mail_search`) | T09 | livré | grammaire T09 livrée (texte, guillemets, `from/to/cc/subject/label/in/is/has/after/before`, négation, `OR`) ; `filename:` reconnu mais indisponible (422) ; autres opérateurs Gmail repliés en texte libre (§5.8) |
 | Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | partiel | rédaction flottante + plein écran mobile livrés (T05, 6b) ; signature et identité (T16) |
 | Brouillons | contrat §5 | Autosauvegarde 10 s, reprise après rechargement | `POST /mail/drafts` | T11 | partiel | autosauvegarde livrée (T05) ; reprise après rechargement (T11) |
 | Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression (T12) |
@@ -538,4 +628,17 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   erreur HTTP) ; distinction fils (`total`) / messages (`message_count`) portée au contrat §5.
   Transport JMAP simulé étendu (`Email/query`, `Thread/get`, `Email/get`, `Email/set`) ;
   12 tests T06 (`test_mail.py` : 25 passés). `./scripts/verify.sh` vert.
+- **2026-12-08 (T09)** : libellés et recherche. Libellés = boîtes JMAP sans rôle (imbrication
+  `parentId`, couleur **déduite du nom**, Stalwart n'en persistant aucune) ; routes
+  `GET/POST/PATCH/DELETE /mail/labels` (unicité par niveau, refus de s'imbriquer sous un
+  descendant, suppression **préservant les messages** et retirant les sous-libellés du plus
+  profond au plus haut) ; `label`/`unlabel` dans la commande d'actions (jamais d'orphelin,
+  réponse ultérieure non étiquetée). Parseur unique `mail_search.py` partagé par la saisie
+  libre et le formulaire avancé (`parse`/`build_query`/`to_jmap`) : texte, guillemets,
+  `from/to/cc/bcc/subject/body/label/in/is/has/after/before`, négation, `OR` ; `filename:`
+  reconnu mais indisponible (422) ; opérateurs Gmail non couverts repliés en texte libre
+  (§5.8). Frontend : section « Libellés » éditable dans `FolderList.jsx`, puces colorées et
+  étiquetage dans `ThreadList.jsx`, formulaire de recherche avancée (`AdvancedSearch.jsx` +
+  `lib/mailSearch.js`). Tests : `test_mail_search.py` (22) + 18 intégration T09 ;
+  `python3 -m pytest` vert (113 passés, 1 ignoré) ; `npm run build` vert.
 

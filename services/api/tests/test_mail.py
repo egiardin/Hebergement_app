@@ -196,6 +196,14 @@ def detail_row(
     return row
 
 
+def address_haystack(message: dict, *fields: str) -> str:
+    return " ".join(
+        f"{part.get('name', '')} {part.get('email', '')}"
+        for field in fields
+        for part in message.get(field) or []
+    )
+
+
 def matches_filter(message: dict, condition: dict) -> bool:
     """Évalue un filtre JMAP sur un message (sous-ensemble utilisé par le routeur)."""
     if not condition:
@@ -214,11 +222,31 @@ def matches_filter(message: dict, condition: dict) -> bool:
         return condition["inMailbox"] in (message.get("mailboxIds") or {})
     if "hasKeyword" in condition:
         return bool((message.get("keywords") or {}).get(condition["hasKeyword"]))
+    if "notKeyword" in condition:
+        return not (message.get("keywords") or {}).get(condition["notKeyword"])
+    if "hasAttachment" in condition:
+        return bool(message.get("hasAttachment")) == condition["hasAttachment"]
+    if "after" in condition:
+        return jmap_timestamp(message["receivedAt"]) > jmap_timestamp(condition["after"])
+    if "before" in condition:
+        return jmap_timestamp(message["receivedAt"]) < jmap_timestamp(condition["before"])
+    if "from" in condition:
+        return condition["from"].casefold() in address_haystack(message, "from").casefold()
+    if "to" in condition:
+        return condition["to"].casefold() in address_haystack(message, "to").casefold()
+    if "cc" in condition:
+        return condition["cc"].casefold() in address_haystack(message, "cc").casefold()
+    if "bcc" in condition:
+        return condition["bcc"].casefold() in address_haystack(message, "bcc").casefold()
+    if "subject" in condition:
+        return condition["subject"].casefold() in (message.get("subject") or "").casefold()
+    if "body" in condition:
+        return condition["body"].casefold() in (message.get("preview") or "").casefold()
     if "text" in condition:
         haystack = " ".join((
             message.get("subject", ""),
             message.get("preview", ""),
-            " ".join(part.get("email", "") for part in message.get("from") or []),
+            address_haystack(message, "from", "to", "cc", "bcc"),
         )).casefold()
         return condition["text"].casefold() in haystack
     raise AssertionError(f"filtre non simulé : {condition}")
@@ -324,15 +352,84 @@ def destroy_result(store: dict[str, list[dict]], principal: str, arguments: dict
     return sorted(targets)
 
 
+def label_row(label_id: str, name: str, parent_id: str | None = None, **extra) -> dict:
+    """Une boîte JMAP sans rôle standard : la représentation d'un libellé."""
+    return {
+        "id": label_id,
+        "name": name,
+        "role": None,
+        "parentId": parent_id,
+        "unreadEmails": 0,
+        "totalEmails": 0,
+        "isSubscribed": True,
+        **extra,
+    }
+
+
+def mailbox_set_result(store: list[dict], messages: list[dict], seq: list[int],
+                       arguments: dict) -> dict:
+    """Exécute `Mailbox/set` sur les libellés d'une boîte, avec les règles Stalwart.
+
+    Une boîte ayant encore des enfants est refusée (`mailboxHasChild`) ; une boîte
+    dont un message ne tiendrait plus aucun rattachement est refusée
+    (`mailboxHasEmail`). Détruire un libellé encore référencé par un message qui
+    appartient **aussi** à un autre dossier le retire simplement du message.
+    """
+    index = {folder["id"]: folder for folder in store}
+    result: dict = {
+        "created": {}, "updated": {}, "destroyed": [],
+        "notCreated": {}, "notUpdated": {}, "notDestroyed": {},
+    }
+    for key, payload in (arguments.get("create") or {}).items():
+        seq[0] += 1
+        new_id = f"lbl-{seq[0]}"
+        entry = label_row(new_id, payload["name"], payload.get("parentId"))
+        store.append(entry)
+        index[new_id] = entry
+        result["created"][key] = {"id": new_id}
+    for label_id, patch in (arguments.get("update") or {}).items():
+        folder = index.get(label_id)
+        if folder is None:
+            result["notUpdated"][label_id] = {"type": "notFound"}
+            continue
+        if "name" in patch:
+            folder["name"] = patch["name"]
+        if "parentId" in patch:
+            folder["parentId"] = patch["parentId"]
+        result["updated"][label_id] = {}
+    for label_id in (arguments.get("destroy") or []):
+        folder = index.get(label_id)
+        if folder is None:
+            result["notDestroyed"][label_id] = {"type": "notFound"}
+            continue
+        if any(item.get("parentId") == label_id for item in store):
+            result["notDestroyed"][label_id] = {"type": "mailboxHasChild"}
+            continue
+        if any(set(message.get("mailboxIds") or {}) == {label_id} for message in messages):
+            result["notDestroyed"][label_id] = {"type": "mailboxHasEmail"}
+            continue
+        for message in messages:
+            (message.get("mailboxIds") or {}).pop(label_id, None)
+        store.remove(folder)
+        del index[label_id]
+        result["destroyed"].append(label_id)
+    return result
+
+
 def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = None,
-                   records: list | None = None) -> httpx.MockTransport:
+                   records: list | None = None,
+                   labels: dict[str, list[dict]] | None = None) -> httpx.MockTransport:
     """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
 
     `failing` nomme les adresses injoignables : leurs requêtes lèvent une erreur
     de connexion, ce qui permet d'éprouver l'indisponibilité partielle.
+    `labels` porte les libellés mutables d'une boîte (`Mailbox/set`), créés au fil
+    du test comme le ferait Stalwart.
     """
     log = records if records is not None else []
     failing = failing or set()
+    labels = labels if labels is not None else {}
+    seq = [0]
 
     def handler(request: httpx.Request) -> httpx.Response:
         log.append(request)
@@ -345,7 +442,13 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
         method, arguments, _ = payload["methodCalls"][0]
         messages = store.get(principal, [])
         if method == "Mailbox/get":
-            return jmap_ok("Mailbox/get", {"accountId": "c", "list": mailbox_list(messages)})
+            listing = mailbox_list(messages) + labels.get(principal, [])
+            return jmap_ok("Mailbox/get", {"accountId": "c", "list": listing})
+        if method == "Mailbox/set":
+            result = mailbox_set_result(
+                labels.setdefault(principal, []), messages, seq, arguments
+            )
+            return jmap_ok("Mailbox/set", {"accountId": "c", **result})
         if method == "Email/query":
             return jmap_ok("Email/query", {"accountId": "c", **query_result(messages, arguments)})
         if method == "Thread/get":
@@ -1086,3 +1189,284 @@ def test_delete_destroys_messages_permanently(mail_app):
     assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
     assert body["undo"] == []
     assert store[CONTACT] == []
+
+
+# --- T09 : libellés et recherche ---------------------------------------------
+
+def test_create_label_trims_name_and_derives_color(mail_app):
+    labels: dict[str, list] = {}
+    client = mail_app.install_per_request(mail_transport({}, labels=labels))
+    response = client.post(
+        "/api/mail/labels", params={"mailbox_id": 1}, json={"name": "  Clients  "}
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["name"] == "Clients"
+    assert body["parent_id"] is None
+    assert body["color"] == mail_router.label_color("Clients")
+    assert labels[CONTACT][0]["name"] == "Clients"
+
+
+def test_create_label_rejects_duplicate_at_same_level(mail_app):
+    client = mail_app.install_per_request(mail_transport({}, labels={}))
+    assert client.post(
+        "/api/mail/labels", params={"mailbox_id": 1}, json={"name": "Clients"}
+    ).status_code == 201
+    duplicate = client.post(
+        "/api/mail/labels", params={"mailbox_id": 1}, json={"name": "clients"}
+    )
+    assert duplicate.status_code == 409
+
+
+def test_create_label_under_a_missing_parent_is_not_found(mail_app):
+    client = mail_app.install_per_request(mail_transport({}, labels={}))
+    response = client.post(
+        "/api/mail/labels",
+        params={"mailbox_id": 1},
+        json={"name": "Enfant", "parent_id": "lbl-99"},
+    )
+    assert response.status_code == 404
+
+
+def test_labels_endpoint_excludes_standard_folders(mail_app):
+    labels = {CONTACT: [label_row("lbl-1", "Clients")]}
+    client = mail_app.install(mail_transport({}, labels=labels))
+    body = client.get("/api/mail/labels", params={"mailbox_id": 1}).json()
+    ids = [item["id"] for item in body]
+    assert "f-inbox" not in ids
+    assert "lbl-1" in ids
+
+
+def test_rename_then_nest_a_label(mail_app):
+    labels: dict[str, list] = {CONTACT: []}
+    client = mail_app.install_per_request(mail_transport({}, labels=labels))
+    first = client.post(
+        "/api/mail/labels", params={"mailbox_id": 1}, json={"name": "Clients"}
+    ).json()
+    second = client.post(
+        "/api/mail/labels", params={"mailbox_id": 1}, json={"name": "Pro"}
+    ).json()
+
+    renamed = client.patch(
+        f"/api/mail/labels/{second['id']}", params={"mailbox_id": 1},
+        json={"name": "Pro Plus"},
+    )
+    assert renamed.status_code == 204
+    nested = client.patch(
+        f"/api/mail/labels/{second['id']}", params={"mailbox_id": 1},
+        json={"parent_id": first["id"], "move": True},
+    )
+    assert nested.status_code == 204
+
+    listing = {
+        item["id"]: item
+        for item in client.get("/api/mail/labels", params={"mailbox_id": 1}).json()
+    }
+    assert listing[second["id"]]["name"] == "Pro Plus"
+    assert listing[second["id"]]["parent_id"] == first["id"]
+
+
+def test_label_cannot_be_nested_under_its_own_descendant(mail_app):
+    client = mail_app.install_per_request(mail_transport({}, labels={CONTACT: []}))
+    parent = client.post(
+        "/api/mail/labels", params={"mailbox_id": 1}, json={"name": "A"}
+    ).json()
+    child = client.post(
+        "/api/mail/labels", params={"mailbox_id": 1},
+        json={"name": "B", "parent_id": parent["id"]},
+    ).json()
+    response = client.patch(
+        f"/api/mail/labels/{parent['id']}", params={"mailbox_id": 1},
+        json={"parent_id": child["id"], "move": True},
+    )
+    assert response.status_code == 422
+
+
+def test_delete_label_preserves_messages(mail_app):
+    """Supprimer un libellé ne perd aucun message : les orphelins rejoignent la
+    Réception, les autres survivent avec leurs libellés restants."""
+    store = {
+        CONTACT: [
+            labeled_row("only", "t-only", {"lbl-1": True}, "2026-12-07T10:00:00Z"),
+            labeled_row("both", "t-both", {"f-inbox": True, "lbl-1": True},
+                        "2026-12-07T09:00:00Z"),
+        ],
+    }
+    labels = {CONTACT: [label_row("lbl-1", "Clients")]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+
+    body = client.delete("/api/mail/labels/lbl-1", params={"mailbox_id": 1}).json()
+    assert body == {"deleted": 1, "preserved": 1}
+    state = {message["id"]: set(message["mailboxIds"]) for message in store[CONTACT]}
+    assert state["only"] == {"f-inbox"}
+    assert state["both"] == {"f-inbox"}
+    assert labels[CONTACT] == []
+
+
+def test_delete_label_removes_descendants_deepest_first(mail_app):
+    """Stalwart refuse de supprimer une boîte ayant des enfants : l'ordre compte."""
+    labels = {CONTACT: [
+        label_row("lbl-1", "A"),
+        label_row("lbl-2", "A/B", parent_id="lbl-1"),
+        label_row("lbl-3", "A/B/C", parent_id="lbl-2"),
+    ]}
+    client = mail_app.install_per_request(mail_transport({}, labels=labels))
+    body = client.delete("/api/mail/labels/lbl-1", params={"mailbox_id": 1}).json()
+    assert body == {"deleted": 3, "preserved": 0}
+    assert labels[CONTACT] == []
+
+
+def test_label_and_unlabel_actions_update_mailbox_ids(mail_app):
+    store = {CONTACT: [message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z")]}
+    labels = {CONTACT: [label_row("lbl-1", "Clients")]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+
+    def run(action):
+        return client.post("/api/mail/messages/actions", json={
+            "action": action, "label_id": "lbl-1",
+            "threads": [{"mailbox_id": 1, "thread_id": "t1"}],
+        }).json()
+
+    assert run("label")["results"] == [
+        {"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}
+    ]
+    assert set(store[CONTACT][0]["mailboxIds"]) == {"f-inbox", "lbl-1"}
+    assert run("unlabel")["results"] == [
+        {"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}
+    ]
+    assert set(store[CONTACT][0]["mailboxIds"]) == {"f-inbox"}
+
+
+def test_unlabel_never_orphans_a_message(mail_app):
+    """Un message doit garder au moins une boîte : retirer son dernier libellé
+    ne le laisse pas sans rattachement."""
+    store = {CONTACT: [labeled_row("m1", "t1", {"lbl-1": True}, "2026-12-07T10:00:00Z")]}
+    labels = {CONTACT: [label_row("lbl-1", "Clients")]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+    body = client.post("/api/mail/messages/actions", json={
+        "action": "unlabel", "label_id": "lbl-1",
+        "threads": [{"mailbox_id": 1, "thread_id": "t1"}],
+    }).json()
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 0, "failed": 0}]
+    assert set(store[CONTACT][0]["mailboxIds"]) == {"lbl-1"}
+
+
+def test_search_covers_the_whole_mailbox_beyond_the_page(mail_app):
+    """Le total reflète la boîte entière, pas seulement la page affichée."""
+    store = {CONTACT: [
+        message_row(f"m-{index}", f"t-{index}", "f-inbox",
+                    f"2026-12-07T0{index}:00:00Z", subject="Facture")
+        for index in range(1, 6)
+    ]}
+    client = mail_app.install(mail_transport(store))
+    body = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "q": "Facture", "limit": 2}
+    ).json()
+    assert body["total"] == 5
+    assert len(body["items"]) == 2
+
+
+def test_search_by_label_hits_only_labeled_messages(mail_app):
+    store = {CONTACT: [
+        labeled_row("m1", "t1", {"f-inbox": True, "lbl-1": True}, "2026-12-07T10:00:00Z"),
+        message_row("m2", "t2", "f-inbox", "2026-12-07T09:00:00Z"),
+    ]}
+    labels = {CONTACT: [label_row("lbl-1", "Clients")]}
+    client = mail_app.install(mail_transport(store, labels=labels))
+    body = client.get("/api/mail/threads", params={
+        "mailbox_id": 1, "folder_id": "f-inbox", "q": 'label:"Clients"',
+    }).json()
+    assert body["total"] == 1
+    assert body["items"][0]["thread_id"] == "t1"
+
+
+def test_search_works_inside_spam(mail_app):
+    """La recherche porte aussi sur Indésirables et Corbeille, sans les mélanger."""
+    store = {CONTACT: [
+        message_row("m-junk", "t-junk", "f-junk", "2026-12-07T10:00:00Z",
+                    subject="Gagnez un voyage"),
+        message_row("m-inbox", "t-inbox", "f-inbox", "2026-12-07T09:00:00Z",
+                    subject="Gagnez un voyage"),
+    ]}
+    client = mail_app.install(mail_transport(store))
+    junk = client.get(
+        "/api/mail/threads",
+        params={"mailbox_id": 1, "folder_id": "f-junk", "q": "Gagnez"},
+    ).json()
+    assert junk["total"] == 1
+    assert junk["items"][0]["thread_id"] == "t-junk"
+
+
+def test_search_applies_negation_and_or(mail_app):
+    store = {CONTACT: [
+        message_row("m-a", "t-a", "f-inbox", "2026-12-07T10:00:00Z",
+                    sender=[{"name": "Alice", "email": "alice@ex.fr"}]),
+        message_row("m-b", "t-b", "f-inbox", "2026-12-07T09:00:00Z",
+                    sender=[{"name": "Bob", "email": "bob@ex.fr"}]),
+    ]}
+    client = mail_app.install(mail_transport(store))
+    without_alice = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "q": "-from:alice@ex.fr"}
+    ).json()
+    assert [item["thread_id"] for item in without_alice["items"]] == ["t-b"]
+
+    either = client.get(
+        "/api/mail/threads",
+        params={"mailbox_id": 1, "q": "from:alice@ex.fr OR from:bob@ex.fr"},
+    ).json()
+    assert either["total"] == 2
+
+
+def test_search_matches_accented_quoted_expression(mail_app):
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                    subject="Félicitations pour votre séjour"),
+        message_row("m2", "t2", "f-inbox", "2026-12-07T09:00:00Z", subject="Facture"),
+    ]}
+    client = mail_app.install(mail_transport(store))
+    body = client.get("/api/mail/threads", params={
+        "mailbox_id": 1, "q": '"Félicitations pour votre séjour"',
+    }).json()
+    assert body["total"] == 1
+    assert body["items"][0]["thread_id"] == "t1"
+
+
+def test_search_date_bounds(mail_app):
+    store = {CONTACT: [
+        message_row("old", "t-old", "f-inbox", "2026-12-06T10:00:00Z"),
+        message_row("new", "t-new", "f-inbox", "2026-12-08T10:00:00Z"),
+    ]}
+    client = mail_app.install(mail_transport(store))
+    body = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "q": "after:2026-12-07"}
+    ).json()
+    assert body["total"] == 1
+    assert body["items"][0]["thread_id"] == "t-new"
+
+
+def test_unknown_label_in_single_mailbox_fails_the_search(mail_app):
+    store = {CONTACT: [message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z")]}
+    client = mail_app.install(mail_transport(store))
+    response = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "q": 'label:"Absent"'}
+    )
+    assert response.status_code == 422
+
+
+def test_unified_search_skips_mailboxes_missing_the_target(mail_app):
+    """Un libellé n'existe que dans une adresse : les autres ne renvoient rien mais
+    ne font pas échouer la vue unifiée."""
+    store = {
+        CONTACT: [labeled_row("c-1", "tc-1", {"f-inbox": True, "lbl-1": True},
+                              "2026-12-07T10:00:00Z")],
+        RESERVATIONS: [message_row("r-1", "tr-1", "f-inbox", "2026-12-07T09:00:00Z")],
+        DIRECTION: [message_row("d-1", "td-1", "f-inbox", "2026-12-07T08:00:00Z")],
+    }
+    labels = {CONTACT: [label_row("lbl-1", "Clients")]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+    body = client.get("/api/mail/threads", params={
+        "mailbox_id": "all", "q": 'label:"Clients"',
+    }).json()
+    assert body["total"] == 1
+    assert body["items"][0]["thread_id"] == "1:tc-1"
+    assert body["unavailable"] == []

@@ -79,3 +79,17 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `GET /api/mail/attachments/{blob_id}?mailbox_id=1` -> stream du fichier.
 - `PATCH /api/mail/accounts/{mailbox_id}/settings`
   - Body : `{ "display_name": "Direction Hôtel A", "signature_html": "<p>Cordialement...</p>", "color_tag": "#0f766e" }`
+- `GET /api/mail/labels?mailbox_id=1` — libellés de la boîte (union des adresses, ids préfixés `"<mailbox_id>:"`, en vue unifiée).
+  - Réponse 200 : `[{ "id": "l1", "name": "Clients", "parent_id": null, "color": "#568b47", "unread_count": 2, "total_count": 12 }]`
+  - Un libellé est une boîte JMAP sans rôle standard ; `parent_id` porte l'imbrication. La **couleur est déduite du nom** (Stalwart n'en persiste aucune) : stable, jamais modifiable.
+- `POST /api/mail/labels?mailbox_id=1` — crée un libellé (`mailbox_id` obligatoire, pas de vue unifiée).
+  - Body : `{ "name": "Clients", "parent_id": null }`
+  - Réponse 201 : objet libellé ci-dessus. Nom obligatoire (espaces retirés) ; **409** si un libellé de même nom existe déjà au même niveau ; **404** si `parent_id` est introuvable ; **422** si le nom est vide.
+- `PATCH /api/mail/labels/{label_id}?mailbox_id=1` — renomme ou (dé)imbrique ; réponse 204.
+  - Body : `{ "name": "Clients 2026" }` (renommage) et/ou `{ "move": true, "parent_id": "l0" }` (déplacement ; `parent_id: null` replace à la racine).
+  - **422** si le nom est vide, ou si le libellé est placé sous lui-même ou un de ses descendants.
+- `DELETE /api/mail/labels/{label_id}?mailbox_id=1` — supprime le libellé **et ses sous-libellés** en **préservant les messages**.
+  - Réponse 200 : `{ "deleted": 3, "preserved": 5 }` (`deleted` = boîtes supprimées ; `preserved` = messages replacés, dont le libellé était le dernier rattachement, vers la Réception/Archives).
+- `POST /api/mail/messages/actions` — actions `label` et `unlabel` :
+  - Body : `{ "action": "label", "label_id": "l1", "threads": [{ "mailbox_id": 1, "thread_id": "t1" }] }`
+  - Applique/retire le libellé à **tous les messages** du fil. Retirer le dernier rattachement d'un message est refusé (le message reste dans son libellé). Libellé absent d'une boîte ⇒ cette adresse renvoie `kind: "notFound"` dans `results`, les autres aboutissent.

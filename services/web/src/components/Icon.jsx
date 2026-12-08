@@ -170,6 +170,36 @@ export const Icon = {
       <path d="m4 18 5-5 3 3 4-4 4 4" />
     </Svg>
   ),
+  Tag: (props) => (
+    <Svg {...props}>
+      <path d="M3 11V5a2 2 0 0 1 2-2h6l9 9a2 2 0 0 1 0 3l-6 6a2 2 0 0 1-3 0z" />
+      <circle cx="7.5" cy="7.5" r="1.3" />
+    </Svg>
+  ),
+  Plus: (props) => (
+    <Svg {...props}>
+      <path d="M12 5v14" />
+      <path d="M5 12h14" />
+    </Svg>
+  ),
+  Pencil: (props) => (
+    <Svg {...props}>
+      <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z" />
+      <path d="M4 20h4" />
+    </Svg>
+  ),
+  Check: (props) => (
+    <Svg {...props}>
+      <path d="m5 13 4 4L19 7" />
+    </Svg>
+  ),
+  Filter: (props) => (
+    <Svg {...props}>
+      <path d="M3 5h18" />
+      <path d="M6 12h12" />
+      <path d="M10 19h4" />
+    </Svg>
+  ),
 };
 
 export default Icon;

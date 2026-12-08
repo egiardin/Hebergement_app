@@ -36,12 +36,14 @@ from starlette.datastructures import FormData, UploadFile
 from starlette.responses import Response, StreamingResponse
 
 from app.deps import get_current_user, get_db
+from app.services import mail_search
 from app.services.jmap_client import (
     DEFAULT_SESSION_URL,
     JMAP_ID,
     JMAPClient,
     JMAPError,
 )
+from app.services.mail_search import SearchError, UnknownTarget
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +65,26 @@ VIRTUAL_FOLDERS = {
 FOLDER_ORDER = ["inbox", "starred", "sent", "drafts", "all-mail", "junk", "trash"]
 # Commandes métier uniques de la sélection, des menus de ligne/clavier et du fil.
 # `undo` (rétablir l'état antérieur) est traité à part : il porte des états, pas des cibles.
+# `label`/`unlabel` appliquent ou retirent un libellé (`label_id`) sur les cibles.
 MASS_ACTIONS = frozenset({
     "read", "unread", "star", "unstar", "archive", "inbox",
-    "trash", "restore", "spam", "unspam", "delete",
+    "trash", "restore", "spam", "unspam", "delete", "label", "unlabel",
 })
+# Couleur des libellés : Stalwart n'en persiste aucune, on la déduit du nom pour
+# qu'elle soit stable, identique d'un appareil à l'autre, sans changer le schéma.
+LABEL_PALETTE = (
+    "#568b47", "#103d2c", "#b45309", "#9d174d",
+    "#1d4ed8", "#0f766e", "#7c3aed", "#c2410c",
+)
+# Rôles JMAP visés par l'opérateur `in:` du parseur de recherche.
+IN_ROLES = {
+    "inbox": "inbox", "reception": "inbox", "réception": "inbox",
+    "sent": "sent", "envoyes": "sent", "envoyés": "sent",
+    "drafts": "drafts", "brouillons": "drafts",
+    "trash": "trash", "corbeille": "trash", "deleted": "trash",
+    "junk": "junk", "spam": "junk", "indesirables": "junk", "indésirables": "junk",
+    "archive": "archive", "archives": "archive",
+}
 SUMMARY_PROPERTIES = [
     "id", "threadId", "receivedAt", "subject", "preview", "from",
     "keywords", "hasAttachment", "mailboxIds",
@@ -290,6 +308,10 @@ class MailContext:
             self._folder_cache[mailbox_id] = await (await self.client(mailbox_id)).folders()
         return self._folder_cache[mailbox_id]
 
+    def invalidate_folders(self, mailbox_id: int) -> None:
+        """Oublie les dossiers d'une boîte après création/renommage/suppression."""
+        self._folder_cache.pop(mailbox_id, None)
+
     def attachment_ref(
         self, mailbox_id: int, blob_id: str, name: str, mime: str
     ) -> str:
@@ -399,6 +421,18 @@ class MassAction(StrictBody):
     scope: ActionScope | None = None
     states: list[RestoreState] = Field(default_factory=list)
     mailbox_ids: list[StrictInt] | None = None
+    label_id: StrictStr | None = None
+
+
+class LabelCreate(StrictBody):
+    name: StrictStr
+    parent_id: StrictStr | None = None
+
+
+class LabelPatch(StrictBody):
+    name: StrictStr | None = None
+    parent_id: StrictStr | None = None
+    move: StrictBool = False
 
 
 def positive_integer(value: str, field: str, maximum: int) -> int:
@@ -443,15 +477,77 @@ async def parallel(*operations):
     return results
 
 
+def label_color(name: str) -> str:
+    """Couleur stable d'un libellé, déduite de son nom (Stalwart n'en persiste aucune)."""
+    digest = hashlib.sha256(name.casefold().encode("utf-8")).digest()
+    return LABEL_PALETTE[digest[0] % len(LABEL_PALETTE)]
+
+
+def is_label(folder: Mapping[str, Any]) -> bool:
+    """Un libellé est une boîte JMAP sans rôle standard (imbrication par `parentId`).
+
+    `archive` porte un rôle JMAP standard (dossier Archive) : ce n'est pas un libellé.
+    """
+    role = folder.get("role")
+    return role not in FOLDER_NAMES and role != "archive"
+
+
 def folder_json(folder: dict[str, Any], public_id: str) -> dict[str, Any]:
     role = folder.get("role")
-    return {
+    item = {
         "id": public_id,
         "name": folder["name"],
         "role": role if role in FOLDER_NAMES else "custom",
         "unread_count": folder["unreadEmails"],
         "total_count": folder["totalEmails"],
     }
+    if is_label(folder):
+        # Un libellé se colore et s'imbrique ; un dossier standard, non.
+        item["parent_id"] = folder.get("parentId")
+        item["color"] = label_color(folder["name"])
+    return item
+
+
+def label_json(folder: dict[str, Any], mailbox_id: int | None = None) -> dict[str, Any]:
+    """Vue d'un libellé ; en vue unifiée, identifiants préfixés par la boîte."""
+    prefix = "" if mailbox_id is None else f"{mailbox_id}:"
+    parent = folder.get("parentId")
+    return {
+        "id": f"{prefix}{folder['id']}",
+        "name": folder["name"],
+        "parent_id": f"{prefix}{parent}" if parent else None,
+        "color": label_color(folder["name"]),
+        "unread_count": folder.get("unreadEmails", 0),
+        "total_count": folder.get("totalEmails", 0),
+    }
+
+
+def select_label(folders: list[dict[str, Any]], label_id: str) -> dict[str, Any]:
+    folder = select_folder(folders, label_id)
+    if folder is None or not is_label(folder):
+        raise fail(404, "Ce libellé est introuvable.")
+    return folder
+
+
+def label_descendants(folders: list[dict[str, Any]], root_id: str) -> list[str]:
+    """Libellés à supprimer avec `root_id` : lui-même et tous ses descendants.
+
+    Renvoyés du plus profond au plus haut, pour satisfaire `Mailbox/set`, qui refuse
+    de supprimer une boîte ayant encore des enfants.
+    """
+    children: dict[str | None, list[str]] = defaultdict(list)
+    for folder in folders:
+        if is_label(folder):
+            children[folder.get("parentId")].append(folder["id"])
+    ordered: list[str] = []
+    stack = [(root_id, 0)]
+    while stack:
+        current, depth = stack.pop()
+        ordered.append((current, depth))
+        for child in children.get(current, ()):
+            stack.append((child, depth + 1))
+    ordered.sort(key=lambda item: item[1], reverse=True)
+    return [label_id for label_id, _ in ordered]
 
 
 def role_folder(folders: list[dict[str, Any]], role: str) -> dict[str, Any] | None:
@@ -552,6 +648,163 @@ def ordered_folders(by_role: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         elif role in by_role:
             result.append(by_role[role])
     return result
+
+
+def labels_of(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [folder for folder in folders if is_label(folder)]
+
+
+@router.get("/labels")
+async def list_labels(request: Request, mail: MailContext = Depends(get_mail)):
+    """Libellés de la boîte (ou union des adresses en vue unifiée).
+
+    Un libellé est une boîte JMAP sans rôle standard ; l'imbrication passe par
+    `parent_id` et la couleur est déduite du nom (Stalwart n'en persiste aucune).
+    """
+    selector = mailbox_selector(request)
+    if selector != "all":
+        folders = await mail.folders(selector)
+        return [label_json(folder) for folder in labels_of(folders)]
+
+    rows = await mail.rows()
+    folder_lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
+    result = []
+    for mailbox_id, folders in zip(rows, folder_lists):
+        result.extend(label_json(folder, mailbox_id) for folder in labels_of(folders))
+    return result
+
+
+@router.post("/labels", status_code=201)
+async def create_label(
+    body: LabelCreate, request: Request, mail: MailContext = Depends(get_mail)
+):
+    selector = mailbox_selector(request, unified=False)
+    name = body.name.strip()
+    if not name:
+        raise fail(422, "Le nom du libellé est obligatoire.")
+    parent = jmap_id(body.parent_id) if body.parent_id else None
+    folders = await mail.folders(selector)
+    if parent is not None:
+        select_label(folders, parent)
+    if any(
+        folder["name"].casefold() == name.casefold()
+        and (folder.get("parentId") or None) == parent
+        for folder in labels_of(folders)
+    ):
+        raise fail(409, "Un libellé de ce nom existe déjà à cet emplacement.")
+    created = await (await mail.client(selector)).create_label(name, parent)
+    mail.invalidate_folders(selector)
+    return label_json({
+        "id": created["id"], "name": name, "parentId": parent,
+        "unreadEmails": 0, "totalEmails": 0,
+    })
+
+
+@router.patch("/labels/{label_id}", status_code=204)
+async def update_label(
+    label_id: str,
+    body: LabelPatch,
+    request: Request,
+    mail: MailContext = Depends(get_mail),
+):
+    """Renomme ou (dé)imbrique un libellé sans toucher aux messages."""
+    selector = mailbox_selector(request, unified=False)
+    target = jmap_id(label_id)
+    folders = await mail.folders(selector)
+    select_label(folders, target)
+
+    name = None
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise fail(422, "Le nom du libellé est obligatoire.")
+
+    parent = None
+    if body.move:
+        parent = jmap_id(body.parent_id) if body.parent_id else None
+        if parent is not None:
+            select_label(folders, parent)
+            if parent == target or parent in label_descendants(folders, target):
+                raise fail(422, "Un libellé ne peut pas être placé sous lui-même.")
+
+    await (await mail.client(selector)).update_label(
+        target, name=name, parent_id=parent, move=body.move
+    )
+    mail.invalidate_folders(selector)
+
+
+async def label_messages(
+    client: JMAPClient, label_ids: list[str]
+) -> list[str]:
+    """Messages rattachés à au moins un de ces libellés (état figé à cet instant)."""
+    conditions = [{"inMailbox": label_id} for label_id in label_ids]
+    query_filter: dict[str, Any] = (
+        conditions[0]
+        if len(conditions) == 1
+        else {"operator": "OR", "conditions": conditions}
+    )
+    ids: list[str] = []
+    while True:
+        result = await client.email_query(
+            query_filter, None, len(ids), 200,
+            calculate_total=False, collapse_threads=False,
+        )
+        batch = result["ids"]
+        if not batch:
+            break
+        ids.extend(batch)
+        if len(batch) < 200:
+            break
+    return ids
+
+
+@router.delete("/labels/{label_id}")
+async def delete_label(
+    label_id: str, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Supprime un libellé et ses sous-libellés **en préservant les messages**.
+
+    Les messages dont le libellé était le dernier point de rattachement sont
+    d'abord replacés dans la Réception (ou l'Archive) ; Stalwart retire ensuite le
+    libellé des messages qui subsistent ailleurs. Les boîtes sont détruites du plus
+    profond au plus haut, car une boîte ayant encore des enfants est refusée.
+    """
+    selector = mailbox_selector(request, unified=False)
+    client = await mail.client(selector)
+    folders = await mail.folders(selector)
+    target = jmap_id(label_id)
+    select_label(folders, target)
+
+    doomed = label_descendants(folders, target)
+    doomed_set = set(doomed)
+    messages = await client.emails(
+        await label_messages(client, doomed), ["id", "mailboxIds"]
+    )
+    fallback = role_folder(folders, "inbox") or role_folder(folders, "archive")
+    updates: dict[str, dict[str, Any]] = {}
+    for message_id, message in messages.items():
+        mailboxes = dict(message.get("mailboxIds") or {})
+        if set(mailboxes) - doomed_set:
+            continue  # le message survit ailleurs : rien à faire
+        if fallback is None:
+            raise fail(
+                409,
+                "Des messages n’appartiennent qu’à ce libellé et aucun dossier ne "
+                "peut les accueillir.",
+            )
+        mailboxes[fallback["id"]] = True
+        updates[message_id] = {"mailboxIds": mailboxes}
+    if updates:
+        outcome = await client.patch_emails(updates)
+        if any(outcome.get(message_id) for message_id in updates):
+            raise JMAPError("invalidProperties")
+
+    destroyed = await client.destroy_mailboxes(doomed)
+    failed = next((kind for kind in destroyed.values() if kind), None)
+    if failed is not None:
+        raise JMAPError(failed)
+    mail.invalidate_folders(selector)
+    return {"deleted": len(doomed), "preserved": len(updates)}
 
 
 def folder_source(mailbox_id: int, folder_id: str) -> "ThreadSource":
@@ -657,10 +910,98 @@ async def thread_sources(
     return sources, unavailable
 
 
+def parse_search(text: str) -> mail_search.Node:
+    """Analyse la requête libre ; toute erreur du parseur devient un `422`."""
+    try:
+        return mail_search.parse(text)
+    except SearchError as exc:
+        raise fail(422, str(exc)) from exc
+
+
+def search_resolver(folders: list[dict[str, Any]]):
+    """Résout `in:`/`label:` vers l'identifiant JMAP dans une boîte donnée.
+
+    Un opérateur `label:` porte sur les boîtes sans rôle, `in:` accepte un rôle
+    standard (`inbox`, `sent`…), un dossier ou un libellé nommé. Une cible absente
+    lève `UnknownTarget` : le routeur décide alors d'échouer (boîte unique) ou
+    d'ignorer l'adresse (vue unifiée).
+    """
+    by_role: dict[str, str] = {}
+    by_name: dict[str, str] = {}
+    for folder in folders:
+        role = folder.get("role")
+        if role in FOLDER_NAMES or role == "archive":
+            by_role.setdefault(role, folder["id"])
+        elif is_label(folder):
+            by_name.setdefault(folder["name"].casefold(), folder["id"])
+
+    def resolve(kind: str, name: str) -> str:
+        key = name.casefold()
+        folder_id = by_name.get(key)
+        if kind == "in" and folder_id is None:
+            role = IN_ROLES.get(key)
+            folder_id = by_role.get(role) if role else None
+        if folder_id is None:
+            label = "dossier" if kind == "in" else "libellé"
+            raise UnknownTarget(f"Le {label} « {name} » est introuvable.")
+        return folder_id
+
+    return resolve
+
+
+async def source_search_filter(
+    mail: MailContext, mailbox_id: int, node: mail_search.Node
+) -> dict[str, Any] | None:
+    """Filtre JMAP de la recherche pour une boîte ; `None` si la requête est vide."""
+    query = mail_search.to_jmap(node, search_resolver(await mail.folders(mailbox_id)))
+    return query or None
+
+
+async def search_filters(
+    mail: MailContext, sources: list["ThreadSource"], text: str
+) -> tuple[list["ThreadSource"], list[dict[str, Any] | None], list[dict[str, Any]]]:
+    """Filtre de recherche JMAP de chaque source, résolu dans sa propre boîte.
+
+    Un libellé ou un dossier se nomme différemment d'une adresse à l'autre : le
+    filtre est donc construit **par boîte**. Une cible (`in:`, `label:`) absente
+    d'une boîte l'écarte (aucun résultat pour cette adresse) ; sur une boîte unique,
+    elle fait échouer la recherche (`422`) pour que l'utilisateur sache que son
+    critère ne vise rien. Renvoie `(sources retenues, filtres alignés, indisponibles)`.
+    """
+    if not text.strip():
+        return sources, [None] * len(sources), []
+    node = parse_search(text)
+    attempts = await asyncio.gather(*(
+        source_search_filter(mail, source.mailbox_id, node) for source in sources
+    ), return_exceptions=True)
+    if len(sources) == 1:
+        attempt = attempts[0]
+        if isinstance(attempt, UnknownTarget):
+            raise fail(422, str(attempt))
+        if isinstance(attempt, BaseException):
+            raise attempt
+        return sources, [attempt], []
+
+    kept: list["ThreadSource"] = []
+    filters: list[dict[str, Any] | None] = []
+    dropped: list[dict[str, Any]] = []
+    for source, attempt in zip(sources, attempts):
+        if isinstance(attempt, UnknownTarget):
+            continue  # cible absente de cette boîte : l'adresse ne renvoie rien
+        if isinstance(attempt, JMAPError):
+            dropped.append(unavailable_entry(source.mailbox_id, attempt.kind))
+            continue
+        if isinstance(attempt, BaseException):
+            raise attempt
+        kept.append(source)
+        filters.append(attempt)
+    return kept, filters, dropped
+
+
 async def thread_candidates(
     mail: MailContext,
     source: "ThreadSource",
-    search: str,
+    search_filter: dict[str, Any] | None,
     position: int,
     count: int,
 ) -> tuple[int, list[tuple[int, dict[str, Any]]]]:
@@ -671,7 +1012,7 @@ async def thread_candidates(
     while len(ids) < count:
         result = await client.email_query(
             source.query_filter,
-            search,
+            search_filter,
             position + len(ids),
             min(200, count - len(ids)),
             calculate_total=total is None,
@@ -796,6 +1137,14 @@ async def list_threads(
     sources, unavailable = await thread_sources(mail, selector, folder_id)
     if not sources:
         return {"total": 0, "items": [], "unavailable": unavailable}
+
+    # La recherche porte sur la boîte entière (pas seulement la page affichée) :
+    # le filtre est construit puis appliqué par `Email/query` à chaque source.
+    sources, filters, dropped = await search_filters(mail, sources, q)
+    unavailable.extend(dropped)
+    if not sources:
+        return {"total": 0, "items": [], "unavailable": unavailable}
+
     merge_accounts = len(sources) > 1
     position = 0 if merge_accounts else offset
     count = offset + page_size if merge_accounts else page_size
@@ -803,8 +1152,8 @@ async def list_threads(
     # En vue unifiée, l'indisponibilité d'une adresse ne doit pas faire échouer
     # toute la page : on collecte les échecs pour les signaler précisément.
     attempts = await asyncio.gather(*(
-        thread_candidates(mail, source, q.strip(), position, count)
-        for source in sources
+        thread_candidates(mail, source, search_filter, position, count)
+        for source, search_filter in zip(sources, filters)
     ), return_exceptions=True)
 
     batches = []
@@ -1177,7 +1526,7 @@ async def mass_actions(
     plans, errors = await plan_action_targets(mail, request, body)
     if not plans and not errors:
         raise fail(422, "Aucune conversation ne correspond à cette sélection.")
-    results, undo = await apply_mass_action(mail, action, plans)
+    results, undo = await apply_mass_action(mail, action, plans, body.label_id)
     results.extend(errors)
     return {"action": action, "results": results, "undo": undo}
 
@@ -1199,10 +1548,11 @@ async def plan_action_targets(
     if body.scope is not None:
         selector = mailbox_selector(request, body.mailbox_id)
         sources, unavailable = await thread_sources(mail, selector, body.scope.folder_id)
-        search = body.scope.q.strip()
+        sources, filters, dropped = await search_filters(mail, sources, body.scope.q)
+        unavailable.extend(dropped)
         plans = {
-            source.mailbox_id: {"source": source, "search": search}
-            for source in sources
+            source.mailbox_id: {"source": source, "search_filter": search_filter}
+            for source, search_filter in zip(sources, filters)
             if wanted(source.mailbox_id)
         }
         errors = [
@@ -1235,7 +1585,7 @@ def local_thread_id(mailbox_id: int, thread_id: str) -> str:
 
 
 async def matching_messages(
-    mail: MailContext, source: "ThreadSource", search: str
+    mail: MailContext, source: "ThreadSource", search_filter: dict[str, Any] | None
 ) -> list[str]:
     """Identifiants de tous les messages du périmètre, stabilisés à cet instant."""
     client = await mail.client(source.mailbox_id)
@@ -1243,7 +1593,7 @@ async def matching_messages(
     while True:
         result = await client.email_query(
             source.query_filter,
-            search,
+            search_filter,
             len(ids),
             200,
             calculate_total=False,
@@ -1277,7 +1627,10 @@ class FolderRoles:
 
 
 def action_patch(
-    action: str, message: dict[str, Any], roles: FolderRoles
+    action: str,
+    message: dict[str, Any],
+    roles: FolderRoles,
+    label_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Correctif JMAP de l'action sur un message ; `None` si l'état est déjà bon.
 
@@ -1285,6 +1638,20 @@ def action_patch(
     pour l'archivage (retirer la réception sans perdre les autres libellés).
     """
     mailboxes = dict(message.get("mailboxIds") or {})
+    if action == "label":
+        if label_id in mailboxes:
+            return None
+        mailboxes[label_id] = True
+        return {"mailboxIds": mailboxes}
+    if action == "unlabel":
+        if label_id not in mailboxes:
+            return None
+        mailboxes.pop(label_id)
+        if not mailboxes:
+            # Un message doit appartenir à au moins une boîte : on le conserve
+            # dans son dernier libellé plutôt que de le laisser orphelin.
+            return None
+        return {"mailboxIds": mailboxes}
     if action == "read":
         return {"keywords/$seen": True}
     if action == "unread":
@@ -1336,11 +1703,17 @@ def previous_state(mailbox_id: int, message: dict[str, Any]) -> dict[str, Any]:
 
 
 async def apply_mass_action(
-    mail: MailContext, action: str, plans: dict[int, dict[str, Any]]
+    mail: MailContext,
+    action: str,
+    plans: dict[int, dict[str, Any]],
+    label_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Exécute l'action sur chaque boîte ; bilan par adresse et état pour annuler."""
     attempts = await asyncio.gather(
-        *(_mailbox_worker(mail, action, mailbox_id, plan) for mailbox_id, plan in plans.items()),
+        *(
+            _mailbox_worker(mail, action, mailbox_id, plan, label_id)
+            for mailbox_id, plan in plans.items()
+        ),
         return_exceptions=True,
     )
     results: list[dict[str, Any]] = []
@@ -1358,7 +1731,11 @@ async def apply_mass_action(
 
 
 async def _mailbox_worker(
-    mail: MailContext, action: str, mailbox_id: int, plan: dict[str, Any]
+    mail: MailContext,
+    action: str,
+    mailbox_id: int,
+    plan: dict[str, Any],
+    label_id: str | None = None,
 ) -> tuple[int, int, list[dict[str, Any]]]:
     """Résout puis applique l'action sur une seule boîte (isolée des autres)."""
     client = await mail.client(mailbox_id)
@@ -1371,7 +1748,7 @@ async def _mailbox_worker(
         ids.update(thread["emailIds"])
     source = plan.get("source")
     if source is not None:
-        ids.update(await matching_messages(mail, source, plan.get("search") or ""))
+        ids.update(await matching_messages(mail, source, plan.get("search_filter")))
     if not ids:
         return 0, 0, []
 
@@ -1380,6 +1757,14 @@ async def _mailbox_worker(
         outcome = await client.destroy_emails(ordered)
         failed = sum(1 for error in outcome.values() if error)
         return len(ordered) - failed, failed, []
+
+    label = None
+    if action in {"label", "unlabel"}:
+        label = jmap_id(label_id or "")
+        folders = await mail.folders(mailbox_id)
+        # Le libellé est propre à chaque adresse : absent ici, c'est un échec par boîte.
+        if not any(folder["id"] == label and is_label(folder) for folder in folders):
+            raise JMAPError("notFound")
 
     roles = FolderRoles.from_folders(await mail.folders(mailbox_id))
     messages = await client.emails(ordered, ["id", "keywords", "mailboxIds"])
@@ -1390,7 +1775,7 @@ async def _mailbox_worker(
         if message is None:
             continue
         try:
-            patch = action_patch(action, message, roles)
+            patch = action_patch(action, message, roles, label)
         except JMAPError:
             continue
         if patch is None:
