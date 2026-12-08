@@ -17,9 +17,9 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`ab496b7`** « feat(mail): T16 — préférences personnelles, identités et tri ».
-- **Travail en cours non commité** : T17 (tranche A) livré sur le disque (règles/filtres Sieve) —
-  `./scripts/verify.sh` vert (181 passés, 1 ignoré). **Committer uniquement après accord explicite.**
+- Dernier commit : **`aeafd0a`** « feat(mail): T17 — règles de classement (filtres Sieve), tranche A ».
+- **En cours** : T17 — tranche **B** (répondeur d'absence) **codée et documentée**, **non committée**
+  (en attente d'accord explicite du propriétaire).
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -72,11 +72,22 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   `POST /mail/filters/preview`, `POST /mail/filters/apply` (`routers/mail.py`) ; moteur pur +
   accès Stalwart `services/api/app/services/mail_rules.py` ; capacité `sieve` dans `jmap_client`.
   Front : `services/web/src/lib/filters.js`, `RulesDialog.jsx`, bouton « Règles et filtres » du rail.
-- **PROCHAIN LOT : T17 (tranches B/C/D restantes)** — **répondeur d'absence** (`vacationresponse`,
-  RFC 9073, dates **bornées** + garde-fou anti-boucle), **blocage d'expéditeur** (règle de rejet
-  `discard`), **modèles** de réponse et **suggestions de destinataires** bornées au périmètre
-  autorisé. Trancher client vs serveur avec le propriétaire (modèles = `localStorage` ? blocage =
-  filtre Sieve ?) avant de coder.
+- **T17 — tranche B — FAIT (non committé)** : **répondeur d'absence** (singleton natif Stalwart
+  `urn:ietf:params:jmap:vacationresponse`, RFC 9073 `VacationResponse/get|set`) — **dates bornées**
+  (`from_date`/`to_date` **optionnelles**, fuseau explicite exigé, normalisées UTC, `from < to`),
+  **désactivation** effaçant bornes et message, **mono-boîte** (isolation par adresse).
+  **Anti-boucle prouvé natif** : Stalwart applique la **RFC 3834** (aucune réponse à un message
+  `Auto-Submitted: auto-replied`) → **aucune protection applicative**. **Aucune migration**
+  (**base gelée** intacte). Backend : `jmap_client` (`VACATION` + `vacation_response`/
+  `set_vacation_response`), `routers/mail.py` (`GET/PUT /mail/vacation`, modèle `VacationPatch`,
+  **503** `vacationUnavailable`, **422** objet/message vide, date sans fuseau ou `from >= to`).
+  Front : section « Répondeur d'absence » de `PreferencesDialog.jsx` (un formulaire par adresse).
+  Docs : `API_CONTRACT.md` §5, `MAIL.md` §5.17/§6, `PROGRESS.md`. Tests : transport simulé
+  `VacationResponse` + **8 intégration** (`pytest -k vacation`).
+- **PROCHAIN LOT : T17 (tranches C/D restantes)** — **blocage d'expéditeur** (règle de rejet
+  `discard` Sieve, cohérent avec la tranche A), **modèles** de réponse et **suggestions de
+  destinataires** bornées au périmètre autorisé. Trancher client vs serveur avec le propriétaire
+  (modèles = `localStorage` ?) avant de coder.
 - **Puis** T18 → T20 (sync/hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21**
   (durcissement/perf) et **T22** (recette + relais).
 
@@ -146,9 +157,11 @@ Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `
 - **Tranche A faite** : règles/filtres Sieve (§5.16), `GET/PUT /mail/filters` +
   `POST /mail/filters/preview|apply`, moteur `mail_rules.py`, écran `RulesDialog.jsx`. **Ne pas
   casser l'isolation par boîte ni la persistance dans le script Sieve unique.**
-- **Répondeur d'absence (tranche B)** : Stalwart 1.2.4 annonce `urn:ietf:params:jmap:vacationresponse`
-  (RFC 9073 `VacationResponse/get|set`) — vérifier en live ce qui est réellement exposé ; dates
-  **bornées**, **ne pas répondre à une réponse automatique** (garde-fou), désactivation.
+- **Tranche B faite (non committée)** : **répondeur d'absence** (§5.17) — singleton natif Stalwart
+  `VacationResponse/get|set` (RFC 9073), `GET/PUT /mail/vacation`, section « Répondeur d'absence »
+  de `PreferencesDialog.jsx`. **Anti-boucle natif** (RFC 3834) : ne rien ajouter côté application ;
+  **ne pas oublier** que le répondeur est **mono-boîte** et que la désactivation efface bornes +
+  message. **Ne pas casser** la validation (fuseau explicite, `from < to`, objet/message non vide).
 - **Blocage d'expéditeur (tranche C)** : trancher **filtre Sieve `discard`** (cohérent avec la
   tranche A) **vs** autre mécanisme ; interface + confirmation.
 - **Modèles / suggestions (tranche D)** : trancher **client** (`localStorage`, comme `lib/prefs.js`)

@@ -172,6 +172,8 @@ JMAP_ERRORS = {
     # actif que Stalwart refuse de supprimer avant désactivation.
     "sieveUnavailable": (503, "Les règles de classement sont indisponibles sur cette boîte."),
     "sieveIsActive": (409, "Le script de règles est actif : désactive-le avant de le supprimer."),
+    # Répondeur d'absence (T17) : boîte sans capacité `vacationresponse`.
+    "vacationUnavailable": (503, "Le répondeur d’absence est indisponible sur cette boîte."),
 }
 
 
@@ -546,6 +548,21 @@ class FiltersPreview(StrictBody):
 
 class FiltersApply(StrictBody):
     limit: StrictInt = 200
+
+
+class VacationPatch(StrictBody):
+    """Réglage du répondeur d'absence : activation, bornes et message.
+
+    `is_enabled` est obligatoire (l'écran envoie toujours l'état complet) ; les
+    bornes sont **optionnelles** et, si fournies, exigent un fuseau explicite.
+    """
+
+    is_enabled: StrictBool
+    from_date: StrictStr | None = None
+    to_date: StrictStr | None = None
+    subject: StrictStr | None = None
+    text_body: StrictStr | None = None
+    html_body: StrictStr | None = None
 
 
 def positive_integer(value: str, field: str, maximum: int) -> int:
@@ -2865,3 +2882,98 @@ async def apply_filters(
         client, rules, inbox["id"], body.limit,
         targets["folder_ids"], targets["role_ids"],
     )
+
+
+# --------------------------------------------------------------------------- #
+# Répondeur d'absence (T17) : singleton `VacationResponse` (RFC 9073)
+# --------------------------------------------------------------------------- #
+
+
+def vacation_json(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Vue publique du répondeur ; champs absents ramenés à la chaîne vide."""
+    return {
+        "is_enabled": bool(item.get("isEnabled")),
+        "from_date": item.get("fromDate"),
+        "to_date": item.get("toDate"),
+        "subject": item.get("subject") or "",
+        "text_body": item.get("textBody") or "",
+        "html_body": item.get("htmlBody") or "",
+    }
+
+
+def vacation_bound(value: str, label: str) -> tuple[datetime, str]:
+    """Borne du répondeur : **fuseau explicite requis**, normalisée en UTC ISO.
+
+    Une heure flottante n'a pas de sens pour une réponse automatique qui court sur
+    plusieurs jours : le fuseau est obligatoire, comme pour un envoi programmé. La
+    date normalisée (`…Z`) repart telle quelle dans `fromDate`/`toDate`.
+    """
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise fail(422, f"La date de {label} du répondeur est invalide.") from exc
+    if moment.tzinfo is None:
+        raise fail(422, "Indique un fuseau horaire explicite pour les dates du répondeur.")
+    moment = moment.astimezone(timezone.utc)
+    return moment, moment.isoformat().replace("+00:00", "Z")
+
+
+async def vacation_client(request: Request, mail: MailContext) -> JMAPClient:
+    """Client de la boîte choisie : le répondeur est propre à **une** adresse."""
+    return await mail.client(mailbox_selector(request, unified=False))
+
+
+@router.get("/vacation")
+async def read_vacation(request: Request, mail: MailContext = Depends(get_mail)):
+    """Répondeur d'absence de la boîte (mono-boîte) ; désactivé par défaut."""
+    client = await vacation_client(request, mail)
+    return {"vacation": vacation_json(await client.vacation_response())}
+
+
+@router.put("/vacation")
+async def write_vacation(
+    body: VacationPatch, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Active ou désactive le répondeur d'absence, avec bornes et message.
+
+    **Désactiver** efface aussi bornes et contenu : la boîte repart nette, sans
+    réponse résiduelle. Le **garde-fou anti-boucle** est natif : Stalwart ne
+    répond pas à un message `Auto-Submitted: auto-replied` (RFC 3834), donc deux
+    répondeurs ne peuvent pas s'entre-répondre.
+    """
+    client = await vacation_client(request, mail)
+    if body.is_enabled:
+        subject = (body.subject or "").strip()
+        text_body = (body.text_body or "").strip()
+        html_body = (body.html_body or "").strip()
+        if not subject:
+            raise fail(422, "Indique un objet pour le répondeur d’absence.")
+        if not text_body and not html_body:
+            raise fail(422, "Indique un message pour le répondeur d’absence.")
+        from_moment, from_date = (
+            vacation_bound(body.from_date, "début") if body.from_date else (None, None)
+        )
+        to_moment, to_date = (
+            vacation_bound(body.to_date, "fin") if body.to_date else (None, None)
+        )
+        if from_moment and to_moment and from_moment >= to_moment:
+            raise fail(422, "La fin du répondeur doit suivre son début.")
+        patch: dict[str, Any] = {
+            "isEnabled": True,
+            "fromDate": from_date,
+            "toDate": to_date,
+            "subject": subject,
+            "textBody": text_body or None,
+            "htmlBody": html_body or None,
+        }
+    else:
+        patch = {
+            "isEnabled": False,
+            "fromDate": None,
+            "toDate": None,
+            "subject": None,
+            "textBody": None,
+            "htmlBody": None,
+        }
+    await client.set_vacation_response(patch)
+    return {"vacation": vacation_json(await client.vacation_response())}

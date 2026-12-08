@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
+import { api } from "../lib/api.js";
+import { isoFromLocalInput, localDateTimeValue } from "../lib/format.js";
 import { SORT_OPTIONS } from "../lib/prefs.js";
 import { useMail } from "./MailProvider.jsx";
 
@@ -124,9 +126,181 @@ function AddressForm({ account, onSave }) {
 }
 
 /**
+ * Répondeur d'absence d'une adresse (T17). La réponse automatique est écrite
+ * **côté serveur** (singleton `VacationResponse`, RFC 9073) : elle part même
+ * navigateur fermé. Les bornes sont optionnelles ; désactiver efface aussi le
+ * contenu. Les messages déjà marqués automatiques (`Auto-Submitted`) ne
+ * déclenchent aucune réponse — pas de boucle entre deux répondeurs.
+ */
+function VacationForm({ account }) {
+  const [loading, setLoading] = useState(true);
+  const [isEnabled, setIsEnabled] = useState(false);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [subject, setSubject] = useState("");
+  const [textBody, setTextBody] = useState("");
+  const [status, setStatus] = useState("idle");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setError("");
+    api
+      .get(`/mail/vacation?mailbox_id=${account.id}`)
+      .then((data) => {
+        if (!alive) return;
+        const vacation = data.vacation || {};
+        setIsEnabled(Boolean(vacation.is_enabled));
+        setFromDate(vacation.from_date ? localDateTimeValue(new Date(vacation.from_date)) : "");
+        setToDate(vacation.to_date ? localDateTimeValue(new Date(vacation.to_date)) : "");
+        setSubject(vacation.subject || "");
+        setTextBody(vacation.text_body || "");
+      })
+      .catch((failure) => {
+        if (alive) setError(failure?.detail || "Le répondeur n’a pas pu être chargé.");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [account.id]);
+
+  const save = async () => {
+    setStatus("saving");
+    setError("");
+    setMessage("");
+    try {
+      const data = await api.put(`/mail/vacation?mailbox_id=${account.id}`, {
+        is_enabled: isEnabled,
+        from_date: isEnabled ? isoFromLocalInput(fromDate) : null,
+        to_date: isEnabled ? isoFromLocalInput(toDate) : null,
+        subject: isEnabled ? subject : "",
+        text_body: isEnabled ? textBody : "",
+      });
+      const vacation = data.vacation || {};
+      setIsEnabled(Boolean(vacation.is_enabled));
+      setStatus("saved");
+      setMessage(
+        vacation.is_enabled
+          ? "Répondeur activé."
+          : "Répondeur désactivé."
+      );
+    } catch (failure) {
+      setStatus("idle");
+      setError(failure?.detail || "L’enregistrement du répondeur a échoué.");
+    }
+  };
+
+  const fieldClass =
+    "mt-1 w-full rounded-input border border-border-input bg-surface-warm px-3 py-2 text-sm font-normal normal-case tracking-normal text-ink outline-none focus:border-forest";
+
+  return (
+    <div className="rounded-card border border-line bg-white p-3">
+      <label className="flex items-center gap-2.5">
+        <input
+          type="checkbox"
+          checked={isEnabled}
+          onChange={(event) => {
+            setIsEnabled(event.target.checked);
+            setStatus("idle");
+            setMessage("");
+          }}
+          className="h-4 w-4 accent-[#568B47]"
+        />
+        <span className="min-w-0 flex-1 truncate text-xs font-bold text-ink">
+          {account.address}
+        </span>
+      </label>
+
+      {loading ? (
+        <p className="mt-2 text-xs text-muted">Chargement…</p>
+      ) : isEnabled ? (
+        <>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <label className="block text-[11px] font-bold uppercase tracking-wide text-muted">
+              Début (optionnel)
+              <input
+                type="datetime-local"
+                value={fromDate}
+                onChange={(event) => setFromDate(event.target.value)}
+                className={fieldClass}
+              />
+            </label>
+            <label className="block text-[11px] font-bold uppercase tracking-wide text-muted">
+              Fin (optionnel)
+              <input
+                type="datetime-local"
+                value={toDate}
+                onChange={(event) => setToDate(event.target.value)}
+                className={fieldClass}
+              />
+            </label>
+          </div>
+          <label className="mt-3 block text-[11px] font-bold uppercase tracking-wide text-muted">
+            Objet
+            <input
+              value={subject}
+              onChange={(event) => setSubject(event.target.value)}
+              placeholder="Absent du bureau"
+              className={fieldClass}
+            />
+          </label>
+          <label className="mt-3 block text-[11px] font-bold uppercase tracking-wide text-muted">
+            Message
+            <textarea
+              value={textBody}
+              onChange={(event) => setTextBody(event.target.value)}
+              rows={3}
+              placeholder="Je suis absent et je répondrai à mon retour."
+              className={fieldClass}
+            />
+          </label>
+        </>
+      ) : (
+        <p className="mt-2 text-xs text-muted">
+          Aucune réponse automatique n’est envoyée actuellement.
+        </p>
+      )}
+
+      <div className="mt-3 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={save}
+          disabled={loading || status === "saving"}
+          className="rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest disabled:opacity-40"
+        >
+          {status === "saving"
+            ? "Enregistrement…"
+            : isEnabled
+              ? "Activer le répondeur"
+              : "Désactiver le répondeur"}
+        </button>
+        {message ? (
+          <span className="flex items-center gap-1 text-xs font-bold text-forest-dark">
+            <Icon.Check size={13} /> {message}
+          </span>
+        ) : null}
+      </div>
+      {error ? (
+        <p className="mt-2 text-xs font-bold text-status-err">{error}</p>
+      ) : null}
+      <p className="mt-2 text-[11px] text-muted">
+        Le répondeur ignore les messages déjà marqués automatiques&nbsp;: deux
+        répondeurs ne peuvent pas s’entre-répondre.
+      </p>
+    </div>
+  );
+}
+
+/**
  * Fenêtre de réglages (T16) : préférences **personnelles** d'affichage (tri de
- * la liste, stockées localement par utilisateur) et **identités** par adresse
- * (nom, couleur, signature — persistées côté serveur).
+ * la liste, stockées localement par utilisateur), **identités** par adresse
+ * (nom, couleur, signature — persistées côté serveur) et **répondeur d'absence**
+ * par adresse (T17, singleton `VacationResponse`).
  */
 export default function PreferencesDialog({ onClose }) {
   const { accounts, prefs, setPref, updateAccount } = useMail();
@@ -191,6 +365,23 @@ export default function PreferencesDialog({ onClose }) {
               {accounts.length ? (
                 accounts.map((account) => (
                   <AddressForm key={account.id} account={account} onSave={updateAccount} />
+                ))
+              ) : (
+                <p className="text-xs text-muted">Aucune adresse rattachée à cette organisation.</p>
+              )}
+            </div>
+          </section>
+
+          <section className="mt-6">
+            <h3 className="pierre-eyebrow">Répondeur d’absence</h3>
+            <p className="mt-1 text-xs text-muted">
+              Réponse automatique envoyée pendant une absence, propre à chaque adresse. Les dates
+              bornent la période&nbsp;; laissées vides, la réponse court jusqu’à sa désactivation.
+            </p>
+            <div className="mt-3 flex flex-col gap-3">
+              {accounts.length ? (
+                accounts.map((account) => (
+                  <VacationForm key={account.id} account={account} />
                 ))
               ) : (
                 <p className="text-xs text-muted">Aucune adresse rattachée à cette organisation.</p>

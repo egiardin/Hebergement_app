@@ -141,3 +141,13 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `POST /api/mail/filters/apply?mailbox_id=1` — applique les règles **enregistrées** aux messages **déjà reçus** (rétroactif).
   - Body : `{ "limit": 200 }` (entre 1 et 1000 messages examinés, sinon **422**).
   - Réponse 200 : `{ "scanned": 42, "matched": 5, "applied": 4 }` (`scanned` examinés, `matched` correspondants, `applied` effectivement modifiés). Sans règle enregistrée : `{ "scanned": 0, "matched": 0, "applied": 0 }`. `forward` s'applique à l'arrivée uniquement (pas d'équivalent rétroactif).
+- `GET /api/mail/vacation?mailbox_id=1` — répondeur d'absence de la boîte (T17, tranche B).
+  - Réponse 200 : `{ "vacation": { "is_enabled": false, "from_date": null, "to_date": null, "subject": "", "text_body": "", "html_body": "" } }`
+  - **Mono-boîte obligatoire** (`mailbox_id` précis, `"all"` refusé en **422**) : le répondeur est un **singleton propre à une adresse**. **503** (`vacationUnavailable`) si la boîte n'offre pas la capacité `urn:ietf:params:jmap:vacationresponse`.
+  - Persistance **serveur** native Stalwart (RFC 9073 `VacationResponse/get|set`) : la réponse part **côté serveur, navigateur fermé**. Les champs nuls sont ramenés à `""` dans la réponse.
+- `PUT /api/mail/vacation?mailbox_id=1` — active/désactive le répondeur et fixe bornes et message.
+  - Body : `{ "is_enabled": true, "from_date": "2026-12-10T08:00:00Z", "to_date": "2026-12-20T08:00:00Z", "subject": "Absence", "text_body": "Je suis absent…", "html_body": "" }`
+  - `is_enabled` **obligatoire**. Quand il est à `true` : `subject` et au moins un corps (`text_body` ou `html_body`) non vides (sinon **422**) ; les bornes `from_date`/`to_date` sont **optionnelles** (sans borne, le répondeur court sans limite) ; **fuseau explicite exigé** sur les dates (sinon **422** « Indique un fuseau horaire explicite… ») et `from_date` doit précéder `to_date` (sinon **422**). Les dates sont normalisées en UTC.
+  - Quand `is_enabled` est à `false` : le répondeur est désactivé et bornes et message sont effacés.
+  - Réponse 200 : le même objet `{ "vacation": { ... } }` que `GET`, relu après écriture. **Mono-boîte obligatoire** (**422**), **503** `vacationUnavailable`.
+  - **Garde-fou anti-boucle** : Stalwart applique la RFC 3834 — aucune réponse automatique n'est envoyée à un message déjà marqué `Auto-Submitted: auto-replied` (aucune protection applicative requise).

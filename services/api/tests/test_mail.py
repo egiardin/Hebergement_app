@@ -35,6 +35,7 @@ SESSION = {
         "urn:ietf:params:jmap:mail": {},
         "urn:ietf:params:jmap:submission": {},
         "urn:ietf:params:jmap:sieve": {},
+        "urn:ietf:params:jmap:vacationresponse": {},
     },
     "primaryAccounts": {"urn:ietf:params:jmap:mail": "c"},
     "apiUrl": "https://localhost:8443/jmap/",
@@ -580,6 +581,7 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
                    submissions: list | None = None,
                    submission_state: dict[str, list[dict]] | None = None,
                    sieve_state: dict[str, list[dict]] | None = None,
+                   vacation_state: dict[str, dict] | None = None,
                    cannot_unsend: bool = False) -> httpx.MockTransport:
     """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
 
@@ -595,12 +597,14 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     `cannot_unsend` fait échouer une annulation comme si la remise était partie.
     `sieve_state` porte les scripts Sieve mutables par boîte (T17), avec leurs
     blobs en mémoire pour l'aller-retour `upload`/`download`.
+    `vacation_state` porte le singleton `VacationResponse` mutable par boîte (T17).
     """
     log = records if records is not None else []
     failing = failing or set()
     labels = labels if labels is not None else {}
     state = submission_state if submission_state is not None else {}
     scripts = sieve_state if sieve_state is not None else {}
+    vacations = vacation_state if vacation_state is not None else {}
     blobs: dict[str, str] = {}
     seq = [0]
     email_seq = [0]
@@ -646,6 +650,31 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
         if method == "Identity/get":
             return jmap_ok("Identity/get", {
                 "accountId": "c", "list": [{"id": "identity-1", "email": principal}],
+            })
+        if method == "VacationResponse/get":
+            item = vacations.get(principal) or {
+                "id": "singleton", "isEnabled": False, "fromDate": None,
+                "toDate": None, "subject": None, "textBody": None, "htmlBody": None,
+            }
+            return jmap_ok("VacationResponse/get", {
+                "accountId": "c", "state": "va1", "list": [dict(item)], "notFound": [],
+            })
+        if method == "VacationResponse/set":
+            update = (arguments.get("update") or {}).get("singleton")
+            if update is None:
+                return jmap_ok("VacationResponse/set", {
+                    "accountId": "c", "updated": {},
+                    "notUpdated": {"singleton": {"type": "invalidProperties"}},
+                })
+            current = vacations.setdefault(principal, {"id": "singleton"})
+            for field in (
+                "isEnabled", "fromDate", "toDate", "subject", "textBody", "htmlBody",
+            ):
+                if field in update:
+                    current[field] = update[field]
+            return jmap_ok("VacationResponse/set", {
+                "accountId": "c", "oldState": "va1", "newState": "va2",
+                "updated": {"singleton": None},
             })
         if method == "Mailbox/get":
             listing = mailbox_list(messages) + labels.get(principal, [])
@@ -3028,4 +3057,140 @@ def test_apply_rejects_out_of_range_limit(mail_app):
         assert client.post(
             "/api/mail/filters/apply", params={"mailbox_id": 1}, json={"limit": limit}
         ).status_code == 422
+
+
+# --- T17 : répondeur d'absence (VacationResponse, RFC 9073) -------------------
+
+
+def test_vacation_defaults_to_disabled(mail_app):
+    """Une boîte neuve a un répondeur désactivé, sans contenu résiduel."""
+    client = mail_app.install(mail_transport({}, vacation_state={}))
+    response = client.get("/api/mail/vacation", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    assert response.json() == {"vacation": {
+        "is_enabled": False, "from_date": None, "to_date": None,
+        "subject": "", "text_body": "", "html_body": "",
+    }}
+
+
+def test_vacation_requires_a_single_mailbox(mail_app):
+    """Un répondeur appartient à une adresse : la vue unifiée est refusée."""
+    client = mail_app.install(mail_transport({}, vacation_state={}))
+    assert client.get("/api/mail/vacation").status_code == 422
+    assert client.get(
+        "/api/mail/vacation", params={"mailbox_id": "all"}
+    ).status_code == 422
+
+
+def test_vacation_enable_round_trip_normalizes_dates(mail_app):
+    """Activer fixe bornes et message ; les dates reviennent normalisées en UTC."""
+    vacation_state: dict = {}
+    client = mail_app.install(mail_transport({}, vacation_state=vacation_state))
+    response = client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={
+            "is_enabled": True,
+            "from_date": "2026-12-10T09:00:00+01:00",
+            "to_date": "2026-12-20T18:00:00+01:00",
+            "subject": "Absent du bureau",
+            "text_body": "Je reviens le 20 décembre.",
+        },
+    )
+    assert response.status_code == 200
+    vacation = response.json()["vacation"]
+    assert vacation["is_enabled"] is True
+    assert vacation["from_date"] == "2026-12-10T08:00:00Z"
+    assert vacation["to_date"] == "2026-12-20T17:00:00Z"
+    assert vacation["subject"] == "Absent du bureau"
+
+    reread = client.get(
+        "/api/mail/vacation", params={"mailbox_id": 1}
+    ).json()["vacation"]
+    assert reread == vacation
+    assert vacation_state[CONTACT]["isEnabled"] is True
+
+
+def test_vacation_rejects_missing_subject_or_message(mail_app):
+    """Objet et message sont obligatoires pour activer : 422 sans écriture."""
+    vacation_state: dict = {}
+    client = mail_app.install(mail_transport({}, vacation_state=vacation_state))
+    assert client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "", "text_body": "Coucou"},
+    ).status_code == 422
+    assert client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "Absence", "text_body": ""},
+    ).status_code == 422
+    assert vacation_state.get(CONTACT) is None
+
+
+def test_vacation_rejects_naive_date_and_bad_order(mail_app):
+    """Les bornes exigent un fuseau explicite et un ordre début < fin."""
+    vacation_state: dict = {}
+    client = mail_app.install(mail_transport({}, vacation_state=vacation_state))
+    assert client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "Absence", "text_body": "Coucou",
+              "from_date": "2026-12-10T09:00:00"},
+    ).status_code == 422
+    assert client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "Absence", "text_body": "Coucou",
+              "from_date": "2026-12-20T09:00:00Z",
+              "to_date": "2026-12-10T09:00:00Z"},
+    ).status_code == 422
+    assert vacation_state.get(CONTACT) is None
+
+
+def test_vacation_runs_without_bounds(mail_app):
+    """Sans bornes, le répondeur court jusqu'à sa désactivation."""
+    client = mail_app.install(mail_transport({}, vacation_state={}))
+    vacation = client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "Absence", "text_body": "Coucou"},
+    ).json()["vacation"]
+    assert vacation["is_enabled"] is True
+    assert vacation["from_date"] is None
+    assert vacation["to_date"] is None
+
+
+def test_vacation_disable_clears_bounds_and_message(mail_app):
+    """Désactiver efface bornes et contenu : aucune réponse résiduelle."""
+    vacation_state: dict = {}
+    client = mail_app.install(mail_transport({}, vacation_state=vacation_state))
+    client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "Absence", "text_body": "Coucou",
+              "from_date": "2026-12-10T09:00:00Z",
+              "to_date": "2026-12-20T09:00:00Z"},
+    )
+    response = client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1}, json={"is_enabled": False}
+    )
+    assert response.status_code == 200
+    assert response.json()["vacation"] == {
+        "is_enabled": False, "from_date": None, "to_date": None,
+        "subject": "", "text_body": "", "html_body": "",
+    }
+    assert vacation_state[CONTACT]["isEnabled"] is False
+    assert vacation_state[CONTACT]["subject"] is None
+
+
+def test_vacation_is_isolated_per_mailbox(mail_app):
+    """Le répondeur de `contact@` n'existe pas sur `reservations@`."""
+    vacation_state: dict = {}
+    client = mail_app.install(mail_transport({}, vacation_state=vacation_state))
+    client.put(
+        "/api/mail/vacation", params={"mailbox_id": 1},
+        json={"is_enabled": True, "subject": "Absence", "text_body": "Coucou"},
+    )
+    assert client.get(
+        "/api/mail/vacation", params={"mailbox_id": 1}
+    ).json()["vacation"]["is_enabled"] is True
+    assert client.get(
+        "/api/mail/vacation", params={"mailbox_id": 2}
+    ).json()["vacation"]["is_enabled"] is False
+    assert CONTACT in vacation_state
+    assert RESERVATIONS not in vacation_state
 

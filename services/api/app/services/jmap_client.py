@@ -16,6 +16,8 @@ MAIL = "urn:ietf:params:jmap:mail"
 SUBMISSION = "urn:ietf:params:jmap:submission"
 # Règles de classement (T17) : scripts Sieve côté serveur (RFC 9661).
 SIEVE = "urn:ietf:params:jmap:sieve"
+# Répondeur d'absence (T17) : singleton `VacationResponse` (RFC 9073).
+VACATION = "urn:ietf:params:jmap:vacationresponse"
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,10 @@ SUBMISSION_PROPERTIES = [
 ]
 
 SIEVE_PROPERTIES = ["id", "name", "blobId", "isActive"]
+
+VACATION_PROPERTIES = [
+    "id", "isEnabled", "fromDate", "toDate", "subject", "textBody", "htmlBody",
+]
 
 
 def submission_envelope(
@@ -201,6 +207,7 @@ class JMAPClient:
         *,
         submission: bool = False,
         sieve: bool = False,
+        vacation: bool = False,
     ) -> tuple[dict[str, Any], list]:
         session = await self.session()
         using = [CORE, MAIL]
@@ -212,6 +219,10 @@ class JMAPClient:
             if SIEVE not in session["capabilities"]:
                 raise JMAPError("sieveUnavailable")
             using.append(SIEVE)
+        if vacation:
+            if VACATION not in session["capabilities"]:
+                raise JMAPError("vacationUnavailable")
+            using.append(VACATION)
 
         account_id = session["primaryAccounts"][MAIL]
         payload = {
@@ -740,3 +751,34 @@ class JMAPClient:
         failed = (result.get("notDestroyed") or {}).get(script_id)
         if failed is not None:
             raise JMAPError(failed.get("type") or "setError")
+
+    # --- Répondeur d'absence (T17) : singleton `VacationResponse` (RFC 9073) --- #
+
+    async def vacation_response(self) -> dict[str, Any]:
+        """Répondeur d'absence de la boîte (singleton `VacationResponse`)."""
+        result, _ = await self._call(
+            "VacationResponse/get",
+            {"ids": None, "properties": VACATION_PROPERTIES},
+            vacation=True,
+        )
+        items = [
+            item for item in (result.get("list") or []) if isinstance(item, dict)
+        ]
+        if not items:
+            raise JMAPError("invalidResponse", uncertain=True)
+        return items[0]
+
+    async def set_vacation_response(self, values: dict[str, Any]) -> None:
+        """Met à jour le singleton : activation/désactivation, bornes et message.
+
+        `values` porte `isEnabled`/`fromDate`/`toDate`/`subject`/`textBody`/
+        `htmlBody`. Le garde-fou anti-boucle est **assuré par Stalwart** : il ne
+        répond jamais à un message portant `Auto-Submitted: auto-replied`
+        (RFC 3834), donc deux répondeurs ne peuvent pas s'entre-répondre.
+        """
+        result, _ = await self._call(
+            "VacationResponse/set",
+            {"update": {"singleton": values}},
+            vacation=True,
+        )
+        self._set_item(result, "updated", "singleton")

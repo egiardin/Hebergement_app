@@ -882,13 +882,47 @@ place et testé).
 - Persistance dans un **script Sieve** plutôt qu'en base : choix contraint par la **base gelée**
   (pas de table `mail_rules`). Conséquence : le **script actif est unique par boîte** et un script
   tiers portant un autre nom n'est **pas** touché.
-- Reportés (**tranches B/C/D**, à cadrer) : **répondeur d'absence** (`vacationresponse`,
-  RFC 9073), **blocage d'expéditeur**, **modèles** de réponse et **suggestions de destinataires**
-  bornées au périmètre. Le `body` de la prévisualisation s'appuie sur l'**aperçu** du message
-  (pas de téléchargement du corps complet).
+- Reportés : le **répondeur d'absence** (`vacationresponse`, RFC 9073) est désormais **livré**
+  (**tranche B**, voir §5.17). Restent **tranches C/D** (à cadrer) : **blocage d'expéditeur**,
+  **modèles** de réponse et **suggestions de destinataires** bornées au périmètre. Le `body` de la
+  prévisualisation s'appuie sur l'**aperçu** du message (pas de téléchargement du corps complet).
 
 Vérification : `pytest services/api/tests/test_mail.py -k "filters or preview or apply"`
 (17 tests) ; `python3 -m py_compile` des trois fichiers backend ; `npm run build`.
+
+### 5.17 Répondeur d'absence (T17 — tranche B)
+
+#### Portée livrée
+
+- **Écran** : section « Répondeur d'absence » de la fenêtre **Réglages** (`PreferencesDialog.jsx`,
+  engrenage du rail) — un formulaire **par adresse** : case d'activation, bornes « Début / Fin »
+  (`datetime-local`, **optionnelles**), objet et message, bouton d'activation/désactivation.
+- **Persistance serveur** : le répondeur est un **singleton natif** Stalwart exposé par la capacité
+  `urn:ietf:params:jmap:vacationresponse` (RFC 9073 `VacationResponse/get|set`). La réponse part
+  donc **côté serveur, navigateur fermé**. **Aucune migration** (**base gelée** intacte) : rien
+  n'est écrit en base — l'état vit dans le compte de messagerie.
+
+#### Bornes et garde-fou
+
+- **Dates bornées** : `from_date` / `to_date` encadrent la période d'absence et sont **optionnelles**.
+  Un **fuseau explicite** est exigé à la saisie (sinon **422**), les dates sont **normalisées en
+  UTC**, et `from_date` doit précéder `to_date` (sinon **422**). Sans bornes, le répondeur court
+  tant qu'il reste activé.
+- **Désactivation propre** : couper le répondeur efface bornes et message, laissant l'état
+  `isEnabled: false` (bordures à `null`).
+- **Anti-boucle (garde-fou)** : Stalwart applique la **RFC 3834** — il **ne renvoie pas** de
+  réponse automatique à un message déjà marqué `Auto-Submitted: auto-replied`. **Vérifié en live** :
+  aucune protection applicative n'est nécessaire côté Pierre. Le formulaire le rappelle en note.
+- **Isolation par boîte** : le répondeur est propre à **une adresse** ; activer celui de `contact@`
+  n'agit **pas** sur `reservations@`.
+
+#### Écart avec Gmail (assumé)
+
+- Gmail expose un répondeur par compte ; ici il est **par adresse** (mono-boîte obligatoire) et
+  **natif Stalwart** (pas de table `mail_rules`), cohérent avec la contrainte de **base gelée**.
+
+Vérification : `pytest services/api/tests/test_mail.py -k vacation` (**8 tests**) ;
+`python3 -m py_compile` des fichiers backend ; `npm run build`.
 
 ## 6. Matrice de suivi
 
@@ -920,7 +954,8 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Mise en attente | [7] | Retour en réception à l'échéance | `POST /mail/messages/actions` (`snooze`/`unsnooze`/`mute`/`unmute`) | T15 | livré | pas de snooze natif Stalwart : mots-clés `$snoozed`/`$snoozed-until:<iso>` + dossier réel `role: "snoozed"` + tâche de fond (verrou advisory, reprise après redémarrage) ; réponses ramenées par le jeu normal des mots-clés (pas de « réveil à une réponse » Gmail dédié) ; rétention affichée **indicative** |
 | Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | fenêtre **Réglages** livrée : nom affiché, couleur et signature **par adresse** (indépendantes, persistées en base) |
 | Préférences personnelles | [8] | Réglages d'affichage isolés par utilisateur, persistants | client (`localStorage`, par `user.id`) | T16 | livré | **tri** de liste (plus récent / non lus d'abord / suivis d'abord) ; stockage **local** (base gelée) → ne suit pas d'un poste à l'autre ; autres préférences (densité, volet, mode conversation, langue/fuseau) et vues importants/catégories **hors périmètre de ce lot** |
-| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` (`SieveScript/get\|set`) | T17 | partiel | **tranche A livrée** : écran de règles + prévisualisation sans écriture + application rétroactive + isolation par boîte, persistées dans un **script Sieve actif unique** (base gelée). Reportés : répondeur d'absence, blocage d'expéditeur, modèles, suggestions de destinataires |
+| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` (`SieveScript/get\|set`) | T17 | partiel | **tranche A livrée** : écran de règles + prévisualisation sans écriture + application rétroactive + isolation par boîte, persistées dans un **script Sieve actif unique** (base gelée). **tranche B livrée** : répondeur d'absence (`vacationresponse`, RFC 9073, §5.17), dates bornées + anti-boucle natif Stalwart (RFC 3834). Reportés : blocage d'expéditeur, modèles, suggestions de destinataires |
+| Répondeur d'absence | [11] | Activation serveur, dates bornées, anti-boucle, désactivation | `VacationResponse/get\|set` | T17 | livré | singleton **natif** Stalwart (RFC 9073), **mono-boîte**, bornes optionnelles en UTC (fuseau explicite exigé), désactivation effaçant bornes + message ; **anti-boucle natif** (RFC 3834, aucune réponse à `Auto-Submitted: auto-replied`) ; base gelée intacte |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
 
