@@ -79,3 +79,66 @@ export function pluralize(count, singular, plural = `${singular}s`) {
 export function recipientsLabel(list = []) {
   return list.map((item) => displayName(item)).filter(Boolean).join(", ");
 }
+
+/** Valeur `datetime-local` (`YYYY-MM-DDTHH:mm`) d'un `Date`, en heure locale. */
+export function localDateTimeValue(date) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  );
+}
+
+/** Valeur `datetime-local` pré-remplie : dans une heure, arrondie à la minute. */
+export function defaultSnoozeInput() {
+  const slot = new Date(Date.now() + 60 * 60 * 1000);
+  slot.setSeconds(0, 0);
+  return localDateTimeValue(slot);
+}
+
+/**
+ * Traduit une saisie `datetime-local` (sans fuseau) en instant **à fuseau
+ * explicite** : le navigateur applique l'heure du poste et l'ISO part en UTC
+ * (`…Z`) — le contrat de mise en attente exige un instant, jamais une heure
+ * « flottante ».
+ */
+export function isoFromLocalInput(value) {
+  const moment = new Date(value);
+  return Number.isNaN(moment.getTime()) ? null : moment.toISOString();
+}
+
+function atHour(date, hour) {
+  const copy = new Date(date);
+  copy.setHours(hour, 0, 0, 0);
+  return copy;
+}
+
+function addDays(date, days) {
+  const copy = new Date(date);
+  copy.setDate(copy.getDate() + days);
+  return copy;
+}
+
+/**
+ * Raccourcis de mise en attente (T15), calés sur les usages de Gmail : ce soir,
+ * demain matin, le week-end, lundi prochain. Chaque échéance est un instant à
+ * fuseau explicite, toujours dans le futur.
+ */
+export function snoozePresets(now = new Date()) {
+  const presets = [];
+  const evening = atHour(now, 18);
+  if (evening > now) {
+    presets.push({ key: "tonight", label: "Ce soir (18 h)", until: evening.toISOString() });
+  }
+  presets.push({
+    key: "tomorrow",
+    label: "Demain (8 h)",
+    until: atHour(addDays(now, 1), 8).toISOString(),
+  });
+  // `|| 7` couvre le jour même (sinon « ce week-end » vaudrait « maintenant »).
+  const saturday = addDays(now, (6 - now.getDay() + 7) % 7 || 7);
+  presets.push({ key: "weekend", label: "Ce week-end (samedi 8 h)", until: atHour(saturday, 8).toISOString() });
+  const monday = addDays(now, (1 - now.getDay() + 7) % 7 || 7);
+  presets.push({ key: "next-week", label: "Lundi prochain (8 h)", until: atHour(monday, 8).toISOString() });
+  return presets;
+}

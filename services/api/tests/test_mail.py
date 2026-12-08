@@ -485,6 +485,10 @@ def mailbox_set_result(store: list[dict], messages: list[dict], seq: list[int],
         seq[0] += 1
         new_id = f"lbl-{seq[0]}"
         entry = label_row(new_id, payload["name"], payload.get("parentId"))
+        # Une boîte créée peut porter un rôle standard (ex. `snoozed` = « En
+        # attente », T15) : on le conserve tel que Stalwart le ferait.
+        if payload.get("role"):
+            entry["role"] = payload["role"]
         store.append(entry)
         index[new_id] = entry
         result["created"][key] = {"id": new_id}
@@ -1250,9 +1254,9 @@ def test_undo_restores_heterogeneous_initial_state(mail_app):
     }
     assert archive["undo"] == [
         {"mailbox_id": 1, "message_id": "m1", "is_unread": True, "is_starred": False,
-         "mailbox_ids": ["f-clients", "f-inbox"]},
+         "mailbox_ids": ["f-clients", "f-inbox"], "keywords": []},
         {"mailbox_id": 1, "message_id": "m2", "is_unread": False, "is_starred": True,
-         "mailbox_ids": ["f-inbox", "f-other"]},
+         "mailbox_ids": ["f-inbox", "f-other"], "keywords": ["$flagged", "$seen"]},
     ]
 
     undone = client.post("/api/mail/messages/actions", json={
@@ -2353,4 +2357,307 @@ def test_thread_detail_exposes_inline_attachment_cid(mail_app):
     assert parts[0]["cid"] == "abc@ex.fr"
     assert parts[0]["inline"] is True
     assert parts[0]["size"] == 1234
+
+
+# --- T15 : mise en attente, silence et rétention ------------------------------
+
+def snoozed_label(label_id: str = "f-snoozed", name: str = "En attente") -> dict:
+    """Dossier « En attente » déjà présent (rôle `snoozed`) dans une boîte."""
+    return {**label_row(label_id, name), "role": "snoozed"}
+
+
+def archive_label(label_id: str = "f-archived", name: str = "Archivés") -> dict:
+    """Dossier d'archive à rôle standard (destination du silence / archivage)."""
+    return {**label_row(label_id, name), "role": "archive"}
+
+
+def future_until(days: int = 1) -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+
+
+def action(client, action: str, **payload) -> dict:
+    return client.post("/api/mail/messages/actions", json={"action": action, **payload}).json()
+
+
+def test_folders_flag_retention_on_trash_and_junk(mail_app):
+    """La Corbeille et les Indésirables exposent leur rétention ; les autres non."""
+    client = mail_app.install(jmap_transport())
+    folders = client.get("/api/mail/folders", params={"mailbox_id": 1}).json()
+    by_role = {folder["role"]: folder for folder in folders}
+    assert by_role["trash"]["retention_days"] == mail_router.MAIL_RETENTION_DAYS
+    assert by_role["junk"]["retention_days"] == mail_router.MAIL_RETENTION_DAYS
+    assert "retention_days" not in by_role["inbox"]
+
+
+def test_expires_at_is_exposed_only_for_purged_folders(mail_app):
+    """L'échéance de purge est calculée depuis `receivedAt`, Corbeille et Indésirables."""
+    store = {
+        CONTACT: [
+            message_row("t-1", "tt-1", "f-trash", "2026-12-07T10:00:00Z"),
+            message_row("i-1", "ti-1", "f-inbox", "2026-12-07T10:00:00Z"),
+        ],
+    }
+    client = mail_app.install_per_request(mail_transport(store))
+    trash = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": "f-trash"}
+    ).json()
+    assert trash["items"][0]["expires_at"] == "2027-01-06T10:00:00Z"
+    inbox = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert inbox["items"][0]["expires_at"] is None
+
+
+def test_snooze_moves_thread_to_waiting_folder_with_deadline(mail_app):
+    """Mettre en attente crée le dossier « En attente », range le fil et pose l'échéance."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z", keywords={}),
+    ]}
+    client = mail_app.install_per_request(mail_transport(store))
+    until = future_until(2)
+    body = action(
+        client, "snooze", until=until,
+        threads=[{"mailbox_id": 1, "thread_id": "t1"}],
+    )
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    deadline = mail_router.snooze_until_keyword(mail_router.snooze_moment(until))
+    message = store[CONTACT][0]
+    assert message["keywords"]["$snoozed"] is True
+    assert message["keywords"][deadline] is True
+    assert "f-inbox" not in message["mailboxIds"]
+
+    folders = client.get("/api/mail/folders", params={"mailbox_id": 1}).json()
+    snoozed = next(folder for folder in folders if folder["role"] == "snoozed")
+    assert snoozed["name"] == "En attente"
+    assert message["mailboxIds"][snoozed["id"]] is True
+    # sorti de la réception, présent dans « En attente » avec son échéance
+    assert client.get("/api/mail/threads", params={"mailbox_id": 1}).json()["total"] == 0
+    waiting = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": snoozed["id"]}
+    ).json()
+    assert waiting["total"] == 1
+    assert waiting["items"][0]["snoozed_until"] is not None
+
+
+def test_snooze_requires_an_explicit_future_deadline(mail_app):
+    """Sans date, sans fuseau ou déjà passée, la mise en attente est refusée."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z", keywords={}),
+    ]}
+    client = mail_app.install_per_request(mail_transport(store))
+    target = {"threads": [{"mailbox_id": 1, "thread_id": "t1"}]}
+
+    assert client.post(
+        "/api/mail/messages/actions", json={"action": "snooze", **target}
+    ).status_code == 422
+    naive = client.post("/api/mail/messages/actions", json={
+        "action": "snooze", "until": "2030-01-01T09:00:00", **target,
+    })
+    assert naive.status_code == 422
+    assert "fuseau" in naive.json()["detail"]
+    assert client.post("/api/mail/messages/actions", json={
+        "action": "snooze", "until": "2020-01-01T09:00:00+00:00", **target,
+    }).status_code == 422
+
+    assert store[CONTACT][0]["mailboxIds"] == {"f-inbox": True}
+    assert store[CONTACT][0]["keywords"] == {}
+
+
+def test_unsnooze_returns_thread_to_inbox_and_clears_deadline(mail_app):
+    """Réactiver ramène le fil en réception et retire l'échéance."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z", keywords={}),
+    ]}
+    labels = {CONTACT: [snoozed_label()]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+    action(
+        client, "snooze", until=future_until(1),
+        threads=[{"mailbox_id": 1, "thread_id": "t1"}],
+    )
+    body = action(client, "unsnooze", threads=[{"mailbox_id": 1, "thread_id": "t1"}])
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    message = store[CONTACT][0]
+    assert message["mailboxIds"] == {"f-inbox": True}
+    assert message["keywords"] == {}
+
+
+def test_undo_restores_state_before_snooze(mail_app):
+    """L'annulation d'une mise en attente rétablit réception et mots-clés d'origine."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                    keywords={"$seen": True}),
+    ]}
+    labels = {CONTACT: [snoozed_label()]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+    snoozed = action(
+        client, "snooze", until=future_until(1),
+        threads=[{"mailbox_id": 1, "thread_id": "t1"}],
+    )
+    assert snoozed["undo"][0]["keywords"] == ["$seen"]
+
+    undone = action(client, "undo", states=snoozed["undo"])
+    assert undone["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    message = store[CONTACT][0]
+    assert message["mailboxIds"] == {"f-inbox": True}
+    assert message["keywords"] == {"$seen": True}
+
+
+def test_mute_archives_thread_and_marks_it_silent(mail_app):
+    """Ignorer archive le fil et le marque `$muted` ; il quitte la réception."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                    keywords={"$seen": True}),
+    ]}
+    labels = {CONTACT: [archive_label()]}
+    client = mail_app.install_per_request(mail_transport(store, labels=labels))
+    body = action(client, "mute", threads=[{"mailbox_id": 1, "thread_id": "t1"}])
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    message = store[CONTACT][0]
+    assert message["keywords"]["$muted"] is True
+    assert message["mailboxIds"] == {"f-archived": True}
+    assert client.get("/api/mail/threads", params={"mailbox_id": 1}).json()["total"] == 0
+    listed = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "folder_id": "all-mail"}
+    ).json()
+    assert listed["items"][0]["is_muted"] is True
+
+
+def test_mute_without_archive_keeps_thread_in_inbox(mail_app):
+    """Sans dossier d'archive, ignorer marque le fil mais ne l'orpheline pas."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                    keywords={"$seen": True}),
+    ]}
+    client = mail_app.install_per_request(mail_transport(store))
+    body = action(client, "mute", threads=[{"mailbox_id": 1, "thread_id": "t1"}])
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    message = store[CONTACT][0]
+    assert message["keywords"]["$muted"] is True
+    assert message["mailboxIds"] == {"f-inbox": True}
+
+
+def test_unmute_clears_silence_marker(mail_app):
+    """Réactiver un fil ignoré retire le marqueur de silence."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                    keywords={"$muted": True, "$seen": True}),
+    ]}
+    client = mail_app.install_per_request(mail_transport(store))
+    body = action(client, "unmute", messages=[{"mailbox_id": 1, "message_id": "m1"}])
+
+    assert body["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    assert "$muted" not in store[CONTACT][0]["keywords"]
+
+
+def test_reconcile_muted_marks_a_new_reply(mail_app):
+    """Une réponse arrivée dans un fil ignoré est rattachée par déduction serveur."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-archived", "2026-12-07T10:00:00Z",
+                    keywords={"$muted": True, "$seen": True}),
+        message_row("m2", "t1", "f-inbox", "2026-12-08T10:00:00Z", keywords={}),
+    ]}
+    labels = {CONTACT: [archive_label()]}
+    context = mail_app._context(mail_transport(store, labels=labels))
+    assert asyncio.run(mail_router.reconcile_muted(context)) == 1
+
+    by_id = {message["id"]: message for message in store[CONTACT]}
+    assert by_id["m2"]["keywords"]["$muted"] is True
+    assert by_id["m2"]["mailboxIds"] == {"f-archived": True}
+
+
+def test_wake_returns_overdue_thread_to_inbox(mail_app):
+    """À l'échéance, le fil quitte « En attente » et revient en réception."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-snoozed", "2026-12-07T10:00:00Z", keywords={
+            "$snoozed": True, "$snoozed-until:2020-01-01t00:00:00z": True,
+        }),
+    ]}
+    labels = {CONTACT: [snoozed_label()]}
+    context = mail_app._context(mail_transport(store, labels=labels))
+    assert asyncio.run(mail_router.wake_snoozed(context)) == 1
+
+    message = store[CONTACT][0]
+    assert message["mailboxIds"] == {"f-inbox": True}
+    assert message["keywords"] == {}
+
+
+def test_wake_keeps_future_deadline_pending(mail_app):
+    """Une échéance encore à venir ne réveille rien."""
+    key = mail_router.snooze_until_keyword(mail_router.snooze_moment(future_until(3)))
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-snoozed", "2026-12-07T10:00:00Z",
+                    keywords={"$snoozed": True, key: True}),
+    ]}
+    labels = {CONTACT: [snoozed_label()]}
+    context = mail_app._context(mail_transport(store, labels=labels))
+    assert asyncio.run(mail_router.wake_snoozed(context)) == 0
+
+    message = store[CONTACT][0]
+    assert message["mailboxIds"] == {"f-snoozed": True}
+    assert message["keywords"]["$snoozed"] is True
+
+
+def test_wake_only_clears_deadline_when_thread_moved_manually(mail_app):
+    """Un fil déplacé à la main n'est pas ramené de force : seule l'échéance caduque part."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-clients", "2026-12-07T10:00:00Z", keywords={
+            "$snoozed": True, "$snoozed-until:2020-01-01t00:00:00z": True,
+        }),
+    ]}
+    labels = {CONTACT: [snoozed_label()]}
+    context = mail_app._context(mail_transport(store, labels=labels))
+    assert asyncio.run(mail_router.wake_snoozed(context)) == 1
+
+    message = store[CONTACT][0]
+    assert message["mailboxIds"] == {"f-clients": True}
+    assert message["keywords"] == {}
+
+
+def test_wakeup_cycle_skips_when_lock_is_held(mail_app, monkeypatch):
+    """Un second worker ne réveille pas les mêmes fils : le verrou est respecté."""
+    closed: list[str] = []
+
+    class FakeConn:
+        def close(self) -> None:
+            closed.append("close")
+
+    monkeypatch.setattr(mail_router, "get_connection", lambda: FakeConn())
+    monkeypatch.setattr(mail_router, "_acquire_wakeup_lock", lambda conn: False)
+    monkeypatch.setattr(
+        mail_router, "_release_wakeup_lock", lambda conn: closed.append("release")
+    )
+
+    async def forbidden(_mail):
+        raise AssertionError("ne doit pas réveiller sans le verrou")
+
+    monkeypatch.setattr(mail_router, "wake_snoozed", forbidden)
+    asyncio.run(mail_router.run_wakeup_cycle())
+    assert closed == ["close"]
+
+
+def test_lifespan_starts_and_cancels_the_wakeup_loop(monkeypatch):
+    """Le démarrage lance la tâche de fond ; l'arrêt l'annule proprement."""
+    import app.main as main_module
+
+    state = {"started": False, "cancelled": False}
+
+    async def fake_loop() -> None:
+        state["started"] = True
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+
+    monkeypatch.setattr(main_module, "snooze_wakeup_loop", fake_loop)
+
+    async def run() -> None:
+        async with main_module.lifespan(main_module.app):
+            await asyncio.sleep(0)
+            assert state["started"] is True
+
+    asyncio.run(run())
+    assert state["cancelled"] is True
 

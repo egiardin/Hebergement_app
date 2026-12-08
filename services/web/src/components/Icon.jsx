@@ -270,6 +270,22 @@ export const Icon = {
       <path d="M20 9H9a6 6 0 0 0 0 12h4" />
     </Svg>
   ),
+  // Mise en attente (T15) : lune — le fil disparaît jusqu'à son échéance.
+  Snooze: (props) => (
+    <Svg {...props}>
+      <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+    </Svg>
+  ),
+  // Ignorer un fil (T15) : cloche barrée.
+  BellOff: (props) => (
+    <Svg {...props}>
+      <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+      <path d="M18.63 13A17.89 17.89 0 0 1 18 8" />
+      <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
+      <path d="M18 8a6 6 0 0 0-9.33-5" />
+      <path d="m2 2 20 20" />
+    </Svg>
+  ),
 };
 
 export default Icon;

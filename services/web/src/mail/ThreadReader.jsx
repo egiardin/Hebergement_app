@@ -12,6 +12,7 @@ import {
 } from "../lib/compose.js";
 import { collapseQuotes, countRemoteImages, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
 import AttachmentPreview from "./AttachmentPreview.jsx";
+import SnoozeMenu from "./SnoozeMenu.jsx";
 import { useMail } from "./MailProvider.jsx";
 
 const BODY_CLASS =
@@ -122,6 +123,14 @@ function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyA
             {message.cc?.length ? ` · cc ${recipientsLabel(message.cc)}` : ""}
           </p>
           <time className="text-[11px] text-muted">{fullDate(message.date)}</time>
+          {message.expires_at ? (
+            <span
+              className="ml-2 text-[11px] text-muted"
+              title="Suppression automatique (rétention Stalwart)"
+            >
+              · Expire le {listDate(message.expires_at)}
+            </span>
+          ) : null}
         </div>
         <button
           type="button"
@@ -245,6 +254,7 @@ export default function ThreadReader({ className = "flex" }) {
   } = useMail();
   const [expanded, setExpanded] = useState([]);
   const [showText, setShowText] = useState(false);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
 
   const messages = activeThread?.messages || [];
   const lastId = messages.length ? messages[messages.length - 1].id : null;
@@ -263,10 +273,12 @@ export default function ThreadReader({ className = "flex" }) {
   const mailboxId =
     activeMailboxId === "all" ? Number((activeThread?.thread_id || "").split(":")[0]) : activeMailboxId;
 
-  // Le détail du fil ne porte pas l'étoile : on la lit sur la ligne correspondante.
-  const starred = Boolean(
-    threads.items.find((item) => item.thread_id === activeThread?.thread_id)?.is_starred
-  );
+  // Le détail du fil ne porte ni l'étoile, ni la mise en attente, ni le silence (T15) :
+  // on les lit sur la ligne correspondante de la liste.
+  const row = threads.items.find((item) => item.thread_id === activeThread?.thread_id);
+  const starred = Boolean(row?.is_starred);
+  const snoozed = Boolean(row?.snoozed_until);
+  const muted = Boolean(row?.is_muted);
 
   // Adresses de l'utilisateur : exclues de « répondre à tous ».
   const ownAddresses = accounts.map((box) => box.address);
@@ -303,10 +315,13 @@ export default function ThreadReader({ className = "flex" }) {
     });
   };
 
-  /** Actions du fil : mêmes commandes métier que la barre d'actions et les menus. */
-  const command = (action) => {
+  /**
+   * Actions du fil : mêmes commandes métier que la barre d'actions et les menus.
+   * `until` porte l'échéance d'une mise en attente (instant à fuseau explicite).
+   */
+  const command = (action, until = null) => {
     if (!activeThread) return;
-    runAction(action, { threads: [activeThread.thread_id] });
+    runAction(action, { threads: [activeThread.thread_id], until });
   };
 
   return (
@@ -373,6 +388,42 @@ export default function ThreadReader({ className = "flex" }) {
               >
                 <Icon.Alert size={17} />
               </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setSnoozeOpen((value) => !value)}
+                  aria-label="Mettre en attente"
+                  title={snoozed ? "Modifier la mise en attente" : "Mettre en attente"}
+                  aria-haspopup="menu"
+                  aria-expanded={snoozeOpen}
+                  className={`flex h-9 w-9 flex-none items-center justify-center rounded-full transition hover:bg-cream hover:text-ink ${
+                    snoozed ? "text-forest" : "text-muted"
+                  }`}
+                >
+                  <Icon.Snooze size={17} />
+                </button>
+                {snoozeOpen ? (
+                  <SnoozeMenu
+                    onPick={(until) => {
+                      setSnoozeOpen(false);
+                      command("snooze", until);
+                    }}
+                    onClose={() => setSnoozeOpen(false)}
+                    className="right-0 top-11"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => command(muted ? "unmute" : "mute")}
+                aria-label={muted ? "Ne plus ignorer" : "Ignorer"}
+                title={muted ? "Ne plus ignorer" : "Ignorer"}
+                className={`flex h-9 w-9 flex-none items-center justify-center rounded-full transition hover:bg-cream hover:text-ink ${
+                  muted ? "text-forest" : "text-muted"
+                }`}
+              >
+                <Icon.BellOff size={17} />
+              </button>
             </div>
             <button
               type="button"
@@ -401,6 +452,16 @@ export default function ThreadReader({ className = "flex" }) {
             >
               Marquer non lu
             </button>
+            {snoozed ? (
+              <button
+                type="button"
+                onClick={() => command("unsnooze")}
+                title="Sortir le fil de la mise en attente et le ramener en réception"
+                className="hidden flex-none items-center gap-1.5 rounded-full border border-forest bg-white px-3 py-2 text-xs font-bold text-forest transition hover:bg-soft sm:flex"
+              >
+                <Icon.Snooze size={15} /> Réactiver
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => openReply()}

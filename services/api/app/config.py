@@ -28,3 +28,11 @@ IMPERSONATION_EXPIRE_MINUTES = _int_env("IMPERSONATION_EXPIRE_MINUTES", 60)
 # par l'environnement sans toucher au code.
 MAIL_MAX_ATTACHMENT_BYTES = _int_env("MAIL_MAX_ATTACHMENT_BYTES", 50_000_000)
 MAIL_MAX_ATTACHMENTS_BYTES = _int_env("MAIL_MAX_ATTACHMENTS_BYTES", 50_000_000)
+
+# Rétention de la Corbeille et des Indésirables (T15). Valeur par défaut alignée
+# sur celle mesurée de Stalwart 1.2.4 (`expungeTrashAfter` = 2 592 000 000 ms =
+# 30 j) — et identique au comportement Gmail. Elle n'est qu'**indicative** : la
+# purge réelle est faite par Stalwart, l'API ne l'anticipe pas.
+MAIL_RETENTION_DAYS = _int_env("MAIL_RETENTION_DAYS", 30)
+# Cadence de la tâche de fond qui réveille les fils « En attente » (T15).
+MAIL_SNOOZE_POLL_SECONDS = _int_env("MAIL_SNOOZE_POLL_SECONDS", 60)

@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.headerregistry import Address
 from itertools import islice
 from typing import Any
@@ -35,7 +35,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from app.config import MAIL_MAX_ATTACHMENT_BYTES, MAIL_MAX_ATTACHMENTS_BYTES
+from app.config import (
+    MAIL_MAX_ATTACHMENT_BYTES,
+    MAIL_MAX_ATTACHMENTS_BYTES,
+    MAIL_RETENTION_DAYS,
+    MAIL_SNOOZE_POLL_SECONDS,
+)
+from app.db import get_connection
 from app.deps import get_current_user, get_db
 from app.services import mail_search
 from app.services.jmap_client import (
@@ -50,11 +56,29 @@ logger = logging.getLogger(__name__)
 
 FOLDER_NAMES = {
     "inbox": "Boîte de réception",
+    "snoozed": "En attente",
     "sent": "Envoyés",
     "drafts": "Brouillons",
     "trash": "Corbeille",
     "junk": "Indésirables",
 }
+# Mise en attente (T15) : Stalwart 1.2.4 n'a pas de snooze natif. On marque le
+# message d'un mot-clé `$snoozed` portant l'échéance (`$snoozed-until:<iso-z>`,
+# valeur minusculée par Stalwart) et on le range dans le dossier réel de rôle
+# `snoozed`. Le réveil (retour en réception à l'échéance) est assuré par une
+# tâche de fond (voir `snooze_wakeup_loop`).
+SNOOZE_ROLE = "snoozed"
+SNOOZE_KEYWORD = "$snoozed"
+SNOOZE_UNTIL_PREFIX = "$snoozed-until:"
+# Ignorer (T15) : fil archivé et marqué `$muted` ; une nouvelle réponse arrive en
+# réception mais reste hors de la vue « non lus » tant que le fil est ignoré.
+MUTED_KEYWORD = "$muted"
+# Dossiers soumis à la rétention de Stalwart : l'API en affiche l'échéance.
+RETENTION_ROLES = frozenset({"trash", "junk"})
+# Clé du verrou consultatif PostgreSQL protégeant la tâche de fond de réveil : un
+# seul processus réveille les fils « En attente » à la fois (plusieurs workers
+# peuvent tourner ; le verrou évite les réveils concurrents).
+SNOOZE_LOCK_KEY = 0x7765626D  # « webm »
 # Vues virtuelles : des filtres de recherche, pas des dossiers JMAP réels.
 # `starred` = messages marqués d'une étoile ; `all-mail` = tout sauf Corbeille et
 # Indésirables. Leurs identifiants publics sont stables et suffisent à router `/threads`.
@@ -66,15 +90,20 @@ VIRTUAL_FOLDERS = {
 # envois retenus (T14), servis par une route dédiée (`/scheduled`) et non `/threads`.
 NAV_VIEWS = {"scheduled": "Programmés"}
 # Ordre d'affichage de la navigation : rôles standard et vues virtuelles entrelacés.
-FOLDER_ORDER = ["inbox", "starred", "sent", "drafts", "scheduled", "all-mail", "junk", "trash"]
+# « En attente » (rôle `snoozed`) suit la Réception ; absent tant qu'aucun fil n'a
+# été mis en attente (le dossier est créé au premier usage).
+FOLDER_ORDER = ["inbox", "snoozed", "starred", "sent", "drafts", "scheduled", "all-mail", "junk", "trash"]
 # Délais d'annulation proposés pour un envoi retenu (secondes) — cf. Gmail.
 UNDO_DELAYS = (5, 10, 20, 30)
 # Commandes métier uniques de la sélection, des menus de ligne/clavier et du fil.
 # `undo` (rétablir l'état antérieur) est traité à part : il porte des états, pas des cibles.
 # `label`/`unlabel` appliquent ou retirent un libellé (`label_id`) sur les cibles.
+# `snooze`/`unsnooze` mettent en attente / réactivent ; `mute`/`unmute` ignorent /
+# réactivent (T15).
 MASS_ACTIONS = frozenset({
     "read", "unread", "star", "unstar", "archive", "inbox",
     "trash", "restore", "spam", "unspam", "delete", "label", "unlabel",
+    "snooze", "unsnooze", "mute", "unmute",
 })
 # Couleur des libellés : Stalwart n'en persiste aucune, on la déduit du nom pour
 # qu'elle soit stable, identique d'un appareil à l'autre, sans changer le schéma.
@@ -97,7 +126,7 @@ SUMMARY_PROPERTIES = [
 ]
 DETAIL_PROPERTIES = [
     "id", "from", "to", "cc", "replyTo", "receivedAt", "sentAt", "subject",
-    "keywords", "htmlBody", "textBody", "bodyValues", "attachments",
+    "keywords", "htmlBody", "textBody", "bodyValues", "attachments", "mailboxIds",
 ]
 SETTINGS_FIELDS = ("display_name", "signature_html", "color_tag")
 ARRAY_FIELDS = {"to", "cc", "bcc", "attachment_ids", "inline_ids"}
@@ -449,6 +478,9 @@ class RestoreState(StrictBody):
     is_unread: StrictBool
     is_starred: StrictBool
     mailbox_ids: list[StrictStr] = Field(default_factory=list)
+    # Tous les mots-clés d'origine (étoile, lu, mise en attente, ignoré) : une
+    # annulation rétablit aussi l'échéance ou le silence (T15).
+    keywords: list[StrictStr] = Field(default_factory=list)
 
 
 class MassAction(StrictBody):
@@ -460,6 +492,9 @@ class MassAction(StrictBody):
     states: list[RestoreState] = Field(default_factory=list)
     mailbox_ids: list[StrictInt] | None = None
     label_id: StrictStr | None = None
+    # Échéance de la mise en attente (`snooze`) : date ISO 8601 avec fuseau
+    # explicite, dans le futur (T15).
+    until: StrictStr | None = None
 
 
 class LabelCreate(StrictBody):
@@ -647,7 +682,7 @@ async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
             for folder in folders
             if folder.get("role") not in FOLDER_NAMES
         ]
-        return ordered_folders(by_role, scheduled=True) + custom
+        return with_retention(ordered_folders(by_role, scheduled=True) + custom)
 
     rows = await mail.rows()
     folder_lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
@@ -668,7 +703,48 @@ async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
                 item["total_count"] += folder["totalEmails"]
             else:
                 custom.append(folder_json(folder, f"{mailbox_id}:{folder['id']}"))
-    return ordered_folders(standard) + custom
+    return with_retention(ordered_folders(standard) + custom)
+
+
+def with_retention(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Annote les dossiers purgés (Corbeille, Indésirables) de leur rétention (T15).
+
+    L'échéance est **indicative** : la purge est faite par Stalwart
+    (`expungeTrashAfter`). On l'expose pour que l'écran ne promette pas plus que
+    ce que le serveur tient.
+    """
+    for folder in folders:
+        if folder.get("role") in RETENTION_ROLES:
+            folder["retention_days"] = MAIL_RETENTION_DAYS
+    return folders
+
+
+def retention_folder_ids(folders: list[dict[str, Any]]) -> frozenset[str]:
+    """Identifiants des dossiers soumis à la purge automatique."""
+    return frozenset(
+        folder["id"] for role in RETENTION_ROLES
+        if (folder := role_folder(folders, role)) is not None
+    )
+
+
+def retention_expiry(
+    message: dict[str, Any], folder_ids: frozenset[str]
+) -> str | None:
+    """Date de purge estimée d'un message, si un de ses dossiers purge.
+
+    Calculée à partir de `receivedAt` : c'est l'affichage honnête de la politique
+    réelle, pas une promesse de l'application (Stalwart décide).
+    """
+    if not folder_ids or not (set(message.get("mailboxIds") or {}) & folder_ids):
+        return None
+    received_at = message.get("receivedAt")
+    if not received_at:
+        return None
+    moment = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    expires = moment + timedelta(days=MAIL_RETENTION_DAYS)
+    return expires.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def ordered_folders(
@@ -1120,11 +1196,13 @@ async def summaries(
         [message_id for thread in threads.values() for message_id in thread["emailIds"]],
         ["id", "keywords", "hasAttachment", "mailboxIds"],
     )
+    folders = await mail.folders(mailbox_id)
     folder_names = {
         folder["id"]: folder["name"]
-        for folder in await mail.folders(mailbox_id)
+        for folder in folders
         if folder.get("role") not in FOLDER_NAMES
     }
+    retention_ids = retention_folder_ids(folders)
 
     result = {}
     for head in heads:
@@ -1147,6 +1225,10 @@ async def summaries(
                 key for key in (message.get("keywords") or {})
                 if not key.startswith("$")
             )
+        deadlines = [
+            moment for message in messages
+            if (moment := snooze_deadline(message)) is not None
+        ]
         result[thread_id] = {
             "thread_id": f"{mailbox_id}:{thread_id}" if unified else thread_id,
             "mailbox_id": mailbox_id,
@@ -1159,6 +1241,15 @@ async def summaries(
                 (message.get("keywords") or {}).get("$flagged", False)
                 for message in in_folder
             ),
+            "is_muted": any(
+                (message.get("keywords") or {}).get(MUTED_KEYWORD, False)
+                for message in messages
+            ),
+            "snoozed_until": (
+                min(deadlines).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                if deadlines else None
+            ),
+            "expires_at": retention_expiry(head, retention_ids),
             "has_attachments": any(message.get("hasAttachment") for message in messages),
             "message_count": len(message_ids),
             "labels": sorted(labels, key=str.casefold),
@@ -1298,6 +1389,7 @@ async def get_thread(
         raise JMAPError("stateMismatch")
 
     items = []
+    retention_ids = retention_folder_ids(await mail.folders(mailbox_id))
     for message_id in ids:
         message = messages[message_id]
         attachments = []
@@ -1328,6 +1420,8 @@ async def get_thread(
             "text_body": body_text(message, "textBody"),
             "is_unread": unread(message),
             "attachments": attachments,
+            # Échéance de purge indicative pour un message en Corbeille/Indésirables.
+            "expires_at": retention_expiry(message, retention_ids),
         })
     public_id = f"{mailbox_id}:{local_id}" if selector == "all" else local_id
     return {
@@ -1505,6 +1599,48 @@ def scheduled_time(value: str) -> str:
     if moment <= datetime.now(timezone.utc):
         raise fail(422, "La date d’envoi doit être dans le futur.")
     return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def snooze_moment(until: str | None) -> datetime:
+    """Échéance de réveil d'une mise en attente : **fuseau explicite**, dans le futur."""
+    if not until:
+        raise fail(422, "Indique une date de réveil pour la mise en attente.")
+    try:
+        moment = datetime.fromisoformat(until.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise fail(422, "La date de réveil est invalide.") from exc
+    if moment.tzinfo is None:
+        raise fail(422, "Indique un fuseau horaire explicite pour la date de réveil.")
+    if moment <= datetime.now(timezone.utc):
+        raise fail(422, "La date de réveil doit être dans le futur.")
+    return moment
+
+
+def snooze_until_keyword(moment: datetime) -> str:
+    """Mot-clé d'échéance, en minuscules : Stalwart normalise les mots-clés ainsi,
+    ce qui garantit que le correctif d'annulation vise exactement la clé stockée."""
+    stamp = moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return f"{SNOOZE_UNTIL_PREFIX}{stamp.lower()}"
+
+
+def snooze_keywords(message: dict[str, Any]) -> list[str]:
+    """Clés d'échéance présentes sur un message (peut en contenir plusieurs)."""
+    return [
+        key for key in (message.get("keywords") or {})
+        if key.lower().startswith(SNOOZE_UNTIL_PREFIX)
+    ]
+
+
+def snooze_deadline(message: dict[str, Any]) -> datetime | None:
+    """Échéance portée par un message, ou `None` si absente/illisible."""
+    for key in snooze_keywords(message):
+        raw = key[len(SNOOZE_UNTIL_PREFIX):]
+        try:
+            moment = datetime.fromisoformat(raw.upper().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return None
 
 
 def held_delivery(body: Compose) -> tuple[int | None, str | None]:
@@ -1841,11 +1977,17 @@ async def mass_actions(
         return await restore_action(mail, body)
     if action not in MASS_ACTIONS:
         raise fail(422, "Action inconnue.")
+    snooze_keyword = None
+    if action == "snooze":
+        # L'échéance est validée une seule fois, avant répartition par boîte.
+        snooze_keyword = snooze_until_keyword(snooze_moment(body.until))
 
     plans, errors = await plan_action_targets(mail, request, body)
     if not plans and not errors:
         raise fail(422, "Aucune conversation ne correspond à cette sélection.")
-    results, undo = await apply_mass_action(mail, action, plans, body.label_id)
+    results, undo = await apply_mass_action(
+        mail, action, plans, body.label_id, snooze_keyword
+    )
     results.extend(errors)
     return {"action": action, "results": results, "undo": undo}
 
@@ -1935,6 +2077,7 @@ class FolderRoles:
     archive: str | None
     trash: str | None
     junk: str | None
+    snoozed: str | None
 
     @classmethod
     def from_folders(cls, folders: list[dict[str, Any]]) -> "FolderRoles":
@@ -1942,7 +2085,25 @@ class FolderRoles:
             folder = role_folder(folders, role)
             return folder["id"] if folder else None
 
-        return cls(find("inbox"), find("archive"), find("trash"), find("junk"))
+        return cls(
+            find("inbox"), find("archive"), find("trash"), find("junk"),
+            find(SNOOZE_ROLE),
+        )
+
+
+async def ensure_snoozed_folder(mail: MailContext, mailbox_id: int) -> str:
+    """Identifiant du dossier « En attente », créé au premier usage.
+
+    Stalwart ne fournit pas ce dossier : on le crée à la demande avec le rôle
+    `snoozed`, pour que la vue soit un vrai dossier JMAP et non un simple filtre.
+    """
+    folder = role_folder(await mail.folders(mailbox_id), SNOOZE_ROLE)
+    if folder is not None:
+        return folder["id"]
+    client = await mail.client(mailbox_id)
+    created = await client.create_role_mailbox(SNOOZE_ROLE, FOLDER_NAMES[SNOOZE_ROLE])
+    mail.invalidate_folders(mailbox_id)
+    return created["id"]
 
 
 def action_patch(
@@ -1950,13 +2111,17 @@ def action_patch(
     message: dict[str, Any],
     roles: FolderRoles,
     label_id: str | None = None,
+    snooze_keyword: str | None = None,
 ) -> dict[str, Any] | None:
     """Correctif JMAP de l'action sur un message ; `None` si l'état est déjà bon.
 
     `mailboxIds` est remplacé en bloc pour les déplacements, et modifié sur place
     pour l'archivage (retirer la réception sans perdre les autres libellés).
+    `snooze_keyword` porte l'échéance (`$snoozed-until:<iso>`), calculée une seule
+    fois pour toute la sélection.
     """
     mailboxes = dict(message.get("mailboxIds") or {})
+    keywords = message.get("keywords") or {}
     if action == "label":
         if label_id in mailboxes:
             return None
@@ -1996,6 +2161,53 @@ def action_patch(
             return None
         mailboxes[roles.inbox] = True
         return {"mailboxIds": mailboxes}
+    if action == "snooze":
+        # Mise en attente (T15) : le fil quitte la réception et rejoint le dossier
+        # « En attente », marqué de son échéance. Les libellés sont conservés.
+        if not roles.snoozed:
+            raise JMAPError("notFound")
+        if not snooze_keyword:
+            raise JMAPError("invalidArguments")
+        patch: dict[str, Any] = {
+            f"keywords/{SNOOZE_KEYWORD}": True,
+            f"keywords/{snooze_keyword}": True,
+        }
+        if roles.inbox and roles.inbox in mailboxes:
+            mailboxes.pop(roles.inbox)
+        mailboxes[roles.snoozed] = True
+        patch["mailboxIds"] = mailboxes
+        return patch
+    if action == "unsnooze":
+        # Réactivation (T15) : on retire l'échéance et on remet le fil en réception.
+        pending = snooze_keywords(message)
+        in_snoozed = bool(roles.snoozed and roles.snoozed in mailboxes)
+        if not pending and not in_snoozed:
+            return None
+        patch = {f"keywords/{key}": None for key in pending}
+        patch[f"keywords/{SNOOZE_KEYWORD}"] = None
+        if in_snoozed and roles.inbox:
+            mailboxes.pop(roles.snoozed)
+            mailboxes[roles.inbox] = True
+            patch["mailboxIds"] = mailboxes
+        return patch
+    if action == "mute":
+        # Ignorer (T15) : le fil est archivé et marqué ; une réponse ultérieure y
+        # sera rattachée par déduction serveur (voir `reconcile_muted`).
+        if keywords.get(MUTED_KEYWORD):
+            return None
+        patch = {f"keywords/{MUTED_KEYWORD}": True}
+        if roles.inbox and roles.inbox in mailboxes:
+            mailboxes.pop(roles.inbox)
+            if not mailboxes:
+                # Nulle part où archiver : on garde la réception plutôt que de
+                # laisser un message orphelin ; le fil reste marqué ignoré.
+                mailboxes = {roles.archive: True} if roles.archive else {roles.inbox: True}
+            patch["mailboxIds"] = mailboxes
+        return patch
+    if action == "unmute":
+        if not keywords.get(MUTED_KEYWORD):
+            return None
+        return {f"keywords/{MUTED_KEYWORD}": None}
     destination = {
         "restore": roles.inbox,
         "unspam": roles.inbox,
@@ -2010,7 +2222,11 @@ def action_patch(
 
 
 def previous_state(mailbox_id: int, message: dict[str, Any]) -> dict[str, Any]:
-    """État public d'un message, suffisant pour le rétablir à l'identique."""
+    """État public d'un message, suffisant pour le rétablir à l'identique.
+
+    `keywords` porte **tous** les mots-clés (étoile, lu, mise en attente, ignoré)
+    pour qu'une annulation rétablisse aussi l'échéance ou le silence d'origine.
+    """
     keywords = message.get("keywords") or {}
     return {
         "mailbox_id": mailbox_id,
@@ -2018,6 +2234,7 @@ def previous_state(mailbox_id: int, message: dict[str, Any]) -> dict[str, Any]:
         "is_unread": not keywords.get("$seen", False),
         "is_starred": bool(keywords.get("$flagged", False)),
         "mailbox_ids": sorted(message.get("mailboxIds") or {}),
+        "keywords": sorted(keywords),
     }
 
 
@@ -2026,11 +2243,12 @@ async def apply_mass_action(
     action: str,
     plans: dict[int, dict[str, Any]],
     label_id: str | None = None,
+    snooze_keyword: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Exécute l'action sur chaque boîte ; bilan par adresse et état pour annuler."""
     attempts = await asyncio.gather(
         *(
-            _mailbox_worker(mail, action, mailbox_id, plan, label_id)
+            _mailbox_worker(mail, action, mailbox_id, plan, label_id, snooze_keyword)
             for mailbox_id, plan in plans.items()
         ),
         return_exceptions=True,
@@ -2055,6 +2273,7 @@ async def _mailbox_worker(
     mailbox_id: int,
     plan: dict[str, Any],
     label_id: str | None = None,
+    snooze_keyword: str | None = None,
 ) -> tuple[int, int, list[dict[str, Any]]]:
     """Résout puis applique l'action sur une seule boîte (isolée des autres)."""
     client = await mail.client(mailbox_id)
@@ -2084,6 +2303,9 @@ async def _mailbox_worker(
         # Le libellé est propre à chaque adresse : absent ici, c'est un échec par boîte.
         if not any(folder["id"] == label and is_label(folder) for folder in folders):
             raise JMAPError("notFound")
+    if action == "snooze":
+        # Le dossier « En attente » est créé au premier usage (rôle `snoozed`).
+        await ensure_snoozed_folder(mail, mailbox_id)
 
     roles = FolderRoles.from_folders(await mail.folders(mailbox_id))
     messages = await client.emails(ordered, ["id", "keywords", "mailboxIds"])
@@ -2094,7 +2316,7 @@ async def _mailbox_worker(
         if message is None:
             continue
         try:
-            patch = action_patch(action, message, roles, label)
+            patch = action_patch(action, message, roles, label, snooze_keyword)
         except JMAPError:
             continue
         if patch is None:
@@ -2160,21 +2382,218 @@ async def restore_action(mail: MailContext, body: MassAction) -> dict[str, Any]:
 async def _restore_in_mailbox(
     mail: MailContext, mailbox_id: int, states: list[RestoreState]
 ) -> tuple[int, int]:
+    """Rétablit chaque message dans son état d'origine (dossiers et mots-clés).
+
+    Les mots-clés sont réconciliés en comparant l'état courant à l'état d'origine
+    (`state.keywords`) : ceux ajoutés par l'action (`$snoozed`, `$muted`…) sont
+    retirés, ceux perdus sont remis. L'annulation d'une mise en attente ou d'un
+    silence est ainsi exacte, sans laisser d'échéance fantôme.
+    """
     client = await mail.client(mailbox_id)
+    wanted = [state for state in states if state.mailbox_ids]
+    if not wanted:
+        return 0, 0
+    ids = [jmap_id(state.message_id) for state in wanted]
+    current = await client.emails(ids, ["id", "keywords"])
     updates: dict[str, dict[str, Any]] = {}
-    for state in states:
-        if not state.mailbox_ids:
+    for state in wanted:
+        message_id = jmap_id(state.message_id)
+        message = current.get(message_id)
+        if message is None:
             continue
-        updates[jmap_id(state.message_id)] = {
+        now = set((message.get("keywords") or {}).keys())
+        previous = set(state.keywords)
+        patch: dict[str, Any] = {
             "keywords/$seen": None if state.is_unread else True,
             "keywords/$flagged": True if state.is_starred else None,
             "mailboxIds": {jmap_id(folder_id): True for folder_id in state.mailbox_ids},
         }
+        for keyword in now - previous:
+            patch[f"keywords/{keyword}"] = None
+        for keyword in previous - now:
+            patch[f"keywords/{keyword}"] = True
+        updates[message_id] = patch
     if not updates:
         return 0, 0
     outcome = await client.patch_emails(updates)
     failed = sum(1 for error in outcome.values() if error)
     return len(updates) - failed, failed
+
+
+# --- Mise en attente et silence : tâche de fond (T15) ------------------------
+
+async def keyword_message_ids(client: JMAPClient, keyword: str) -> list[str]:
+    """Identifiants de tous les messages portant un mot-clé (paginé)."""
+    ids: list[str] = []
+    while True:
+        result = await client.email_query(
+            {"hasKeyword": keyword}, None, len(ids), 200,
+            calculate_total=False, collapse_threads=False,
+        )
+        batch = result["ids"]
+        if not batch:
+            break
+        ids.extend(batch)
+        if len(batch) < 200:
+            break
+    return ids
+
+
+async def wake_snoozed(mail: MailContext) -> int:
+    """Réveille les fils « En attente » dont l'échéance est passée (T15).
+
+    Un fil à échéance **revient en réception** : on le sort du dossier « En
+    attente », on repose la réception et on efface les mots-clés d'échéance. Un fil
+    **déplacé manuellement** (plus dans « En attente ») n'est jamais ramené de
+    force : on se contente d'effacer l'échéance caduque. Navigateur fermé : c'est
+    le serveur qui réveille, jamais le client.
+    """
+    now = datetime.now(timezone.utc)
+    woken = 0
+    for mailbox_id in list(await mail.rows()):
+        client = await mail.client(mailbox_id)
+        ids = await keyword_message_ids(client, SNOOZE_KEYWORD)
+        if not ids:
+            continue
+        messages = await client.emails(ids, ["id", "keywords", "mailboxIds"])
+        folders = await mail.folders(mailbox_id)
+        inbox = role_folder(folders, "inbox")
+        snoozed = role_folder(folders, SNOOZE_ROLE)
+        updates: dict[str, dict[str, Any]] = {}
+        for message_id, message in messages.items():
+            deadline = snooze_deadline(message)
+            if deadline is None or deadline > now:
+                continue
+            patch: dict[str, Any] = {f"keywords/{SNOOZE_KEYWORD}": None}
+            for key in snooze_keywords(message):
+                patch[f"keywords/{key}"] = None
+            mailboxes = dict(message.get("mailboxIds") or {})
+            if snoozed and snoozed["id"] in mailboxes and inbox:
+                mailboxes.pop(snoozed["id"])
+                mailboxes[inbox["id"]] = True
+                patch["mailboxIds"] = mailboxes
+            updates[message_id] = patch
+        if not updates:
+            continue
+        outcome = await client.patch_emails(updates)
+        woken += sum(1 for error in outcome.values() if error is None)
+    return woken
+
+
+async def reconcile_muted(mail: MailContext) -> int:
+    """Rattache une nouvelle réponse à un fil ignoré (T15), par déduction serveur.
+
+    Aucune règle Sieve : à chaque cycle, un message arrivé dans un fil marqué
+    `$muted` reçoit le mot-clé et quitte la réception — le fil reste silencieux au
+    fil de l'eau, comme le ferait une règle de classement.
+    """
+    kept = 0
+    for mailbox_id in list(await mail.rows()):
+        client = await mail.client(mailbox_id)
+        ids = await keyword_message_ids(client, MUTED_KEYWORD)
+        if not ids:
+            continue
+        muted = await client.emails(ids, ["id", "threadId"])
+        thread_ids = sorted({m["threadId"] for m in muted.values() if m.get("threadId")})
+        if not thread_ids:
+            continue
+        threads = await client.threads(thread_ids)
+        members = await client.emails(
+            [mid for thread in threads.values() for mid in thread["emailIds"]],
+            ["id", "keywords", "mailboxIds"],
+        )
+        folders = await mail.folders(mailbox_id)
+        inbox = role_folder(folders, "inbox")
+        archive = role_folder(folders, "archive")
+        updates: dict[str, dict[str, Any]] = {}
+        for message_id, message in members.items():
+            if (message.get("keywords") or {}).get(MUTED_KEYWORD):
+                continue
+            patch: dict[str, Any] = {f"keywords/{MUTED_KEYWORD}": True}
+            mailboxes = dict(message.get("mailboxIds") or {})
+            if inbox and inbox["id"] in mailboxes:
+                mailboxes.pop(inbox["id"])
+                if not mailboxes:
+                    mailboxes = (
+                        {archive["id"]: True} if archive else {inbox["id"]: True}
+                    )
+                patch["mailboxIds"] = mailboxes
+            updates[message_id] = patch
+        if not updates:
+            continue
+        outcome = await client.patch_emails(updates)
+        kept += sum(1 for error in outcome.values() if error is None)
+    return kept
+
+
+class WakeRepository:
+    """Dépôt minimal de la tâche de fond : **toutes** les boîtes, toutes orgs."""
+
+    def list(self) -> list[dict[str, Any]]:
+        conn = get_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    """
+                    SELECT id, address, display_name, color_tag, signature_html,
+                           stalwart_principal, credentials_encrypted, is_default
+                      FROM mailboxes
+                     ORDER BY id
+                    """
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+
+def _acquire_wakeup_lock(conn) -> bool:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", (SNOOZE_LOCK_KEY,))
+        return bool(cursor.fetchone()[0])
+
+
+def _release_wakeup_lock(conn) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_unlock(%s)", (SNOOZE_LOCK_KEY,))
+
+
+async def run_wakeup_cycle() -> None:
+    """Un cycle de réveil, protégé par un verrou consultatif PostgreSQL.
+
+    Le verrou est pris sur une connexion dédiée et libéré en fin de cycle : si un
+    autre worker le détient, ce cycle est simplement passé (pas de réveil double).
+    """
+    conn = await run_in_threadpool(get_connection)
+    try:
+        if not await run_in_threadpool(_acquire_wakeup_lock, conn):
+            return
+        try:
+            async with http_client() as http:
+                mail = MailContext(WakeRepository(), http)
+                await wake_snoozed(mail)
+                await reconcile_muted(mail)
+        finally:
+            await run_in_threadpool(_release_wakeup_lock, conn)
+    finally:
+        await run_in_threadpool(conn.close)
+
+
+async def snooze_wakeup_loop() -> None:
+    """Tâche de fond : réveille les fils « En attente » à leur échéance (T15).
+
+    Tourne tant que vit l'application ; au redémarrage elle reprend d'elle-même,
+    car les échéances sont **persistées** dans les mots-clés des messages. Un cycle
+    en échec est journalisé sans interrompre la boucle. On observe d'abord le
+    délai, pour ne pas toucher au serveur de messagerie dès le démarrage.
+    """
+    while True:
+        await asyncio.sleep(max(MAIL_SNOOZE_POLL_SECONDS, 1))
+        try:
+            await run_wakeup_cycle()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — un cycle raté ne doit pas tuer la boucle
+            logger.exception("Échec du cycle de réveil des fils « En attente ».")
 
 
 @router.post("/attachments")

@@ -269,6 +269,22 @@ class JMAPClient:
             raise JMAPError("invalidResponse", uncertain=True)
         return created
 
+    async def create_role_mailbox(self, role: str, name: str) -> dict[str, Any]:
+        """Crée une boîte à rôle standard (ex. `snoozed` = « En attente », T15).
+
+        Stalwart ne fournit pas de dossier « En attente » : on le crée au premier
+        usage, avec le rôle `snoozed` (draft-ietf-extra-email-snooze), pour que la
+        vue soit un **vrai dossier** et non un simple filtre.
+        """
+        result = await self.call(
+            "Mailbox/set",
+            create={"folder": {"name": name, "role": role, "isSubscribed": True}},
+        )
+        created = self._set_item(result, "created", "folder")
+        if not isinstance(created.get("id"), str):
+            raise JMAPError("invalidResponse", uncertain=True)
+        return created
+
     async def update_label(
         self,
         label_id: str,

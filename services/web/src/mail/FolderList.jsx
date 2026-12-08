@@ -5,6 +5,7 @@ import { useMail } from "./MailProvider.jsx";
 
 const ROLE_ICON = {
   inbox: Icon.Inbox,
+  snoozed: Icon.Snooze,
   starred: Icon.Star,
   sent: Icon.Send,
   drafts: Icon.Draft,
@@ -16,6 +17,7 @@ const ROLE_ICON = {
 };
 
 const ROLE_LABEL = {
+  snoozed: "En attente",
   junk: "Indésirables",
   archive: "Archives",
 };

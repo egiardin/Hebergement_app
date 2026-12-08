@@ -60,10 +60,14 @@ export const ACTION_LABELS = {
   delete: "supprimer définitivement",
   label: "appliquer un libellé",
   unlabel: "retirer le libellé",
+  snooze: "mettre en attente",
+  unsnooze: "réactiver",
+  mute: "ignorer",
+  unmute: "ne plus ignorer",
 };
 
 /** Actions qui font sortir le message de sa vue courante (le fil ouvert se referme). */
-const REMOVING_ACTIONS = new Set(["archive", "trash", "spam", "delete"]);
+const REMOVING_ACTIONS = new Set(["archive", "trash", "spam", "delete", "snooze", "mute"]);
 
 function emptyCompose(mailboxId) {
   composeSeed += 1;
@@ -638,13 +642,15 @@ export function MailProvider({ children }) {
    * Applique une commande métier. `threads` cible des conversations explicites
    * (sélection, ligne, fil) ; `scope` étend l'action à *tous les résultats* de la
    * recherche courante, périmètre que le serveur fige au moment de l'appel.
+   * `until` porte l'échéance de la mise en attente (`snooze`, instant à fuseau).
    */
   const runAction = useCallback(
-    async (action, { scope = false, threads = null, labelId = null } = {}) => {
+    async (action, { scope = false, threads = null, labelId = null, until = null } = {}) => {
       if (activeMailboxId === null) return null;
       const targets = threads ?? selection;
       const body = { action };
       if (labelId) body.label_id = labelId;
+      if (until) body.until = until;
       if (scope) {
         body.mailbox_id = activeMailboxId === "all" ? "all" : activeMailboxId;
         body.scope = { folder_id: activeFolderId, q: query };

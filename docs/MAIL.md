@@ -749,6 +749,69 @@ Vérification : 11 tests d'intégration T14 dans `test_mail.py` (retenue réelle
 exclusivité délai/date, fuseau explicite et futur requis, normalisation UTC, liste, portée par boîte,
 annulation → Brouillons, `cannotUnsend`, replanification, 404). `npm run build` vert.
 
+### 5.14 Mise en attente, silence et rétention (T15 — livré)
+
+#### Mécanique — mots-clés + dossier réel (Stalwart 1.2.4 n'a pas de snooze natif)
+
+- **Mise en attente d'un fil** : l'application pose deux mots-clés JMAP sur **tous les messages**
+  du fil — `$snoozed` (présence) et `$snoozed-until:<iso-z>` (échéance, instant à **fuseau
+  explicite**) — puis déplace le fil dans le dossier réel **« En attente »** (`role: "snoozed"`,
+  créé au premier usage). Stalwart minuscule les mots-clés (`$snoozed-until:2026-12-10t08:00:00z`)
+  mais `hasKeyword` reste insensible à la casse.
+- **Retour automatique** : une **tâche de fond** du service API (`lifespan`, boucle
+  `snooze_wakeup_loop`, cadence `MAIL_SNOOZE_POLL_SECONDS` = 60 s) cherche les fils dont
+  l'échéance est passée et les **réactive** (retrait des mots-clés, retour en Réception). Elle est
+  protégée par un **verrou consultatif PostgreSQL** (`pg_try_advisory_lock`, clé `SNOOZE_LOCK_KEY`)
+  : un seul processus balaie, les **réveils simultanés** ne se doublent pas. La boucle **reprend
+  après redémarrage** (l'échéance vit dans les mots-clés, pas en mémoire) ; **le navigateur peut
+  être fermé**, le réveil reste serveur.
+- **Réponse avant l'échéance** : une réponse arrivant dans le fil réveillé ailleurs retombe en
+  Réception ; l'utilisateur peut **Réactiver maintenant** (`unsnooze`) pour effacer l'échéance sans
+  attendre.
+- **Ignorer / réactiver** : `mute` pose `$muted` et **archive** le fil — les réponses ultérieures
+  n'apparaissent plus dans la Réception (déduction serveur, `reconcile_muted`) ; `unmute` rétablit
+  l'annonce. C'est le « Mute » de Gmail, sans règle de filtre.
+- **Vues distinctes** : « En attente » est un **dossier JMAP réel** (`role: "snoozed"`, rendu par
+  `ThreadList`) ; « Programmés » (T14) reste un **dossier virtuel mono-boîte** (`ScheduledList`).
+  Un fil mis en attente **quitte la Réception** et n'apparaît pas dans « Programmés ».
+
+#### Rétention — vérifiée, exposée comme **indicative**
+
+- Politique réelle Stalwart : `expungeTrashAfter` = 2 592 000 000 ms (**30 j**) sur Corbeille et
+  Indésirables → `MAIL_RETENTION_DAYS` = 30. Les dossiers purgés (`trash`, `junk`) portent
+  `retention_days` dans `GET /mail/folders` ; chaque message expose `expires_at`. Le bandeau de
+  dossier et le badge « Expire le … » le disent **explicitement indicatif** : c'est **Stalwart qui
+  décide** la purge, l'application ne la garantit pas.
+
+#### Contrat
+
+- `POST /api/mail/messages/actions` : `snooze` (avec `until`, **strictement futur** et **à fuseau
+  explicite**, sinon **422**), `unsnooze`, `mute`, `unmute`. `GET /mail/threads` expose `is_muted`,
+  `snoozed_until`, `expires_at`.
+
+#### Front
+
+- `SnoozeMenu.jsx` : raccourcis **Ce soir (18 h) / Demain (8 h) / Ce week-end (samedi 8 h) / Lundi
+  prochain (8 h)** + « Choisir une date… » (`datetime-local` converti en instant via
+  `isoFromLocalInput`). Les raccourcis déjà passés sont **omis** (jamais d'échéance dans le passé).
+- `ThreadList`/`ThreadReader` : badges « En attente jusqu'au … », « Ignoré », « Expire le … » ;
+  entrée de menu conditionnelle « Mettre en attente » / « Modifier la mise en attente » selon
+  `snoozed_until`. `mute`/`snooze` **retirent le fil de la vue courante** (comme archiver/supprimer).
+
+#### Écart avec Gmail (assumé)
+
+- Stalwart **n'a pas de snooze natif** : on le simule par mots-clés + dossier (`role: "snoozed"`) +
+  tâche de fond — là où Gmail le fait côté serveur Google, **sans** dossier « En attente » visible
+  dans la navigation (le nôtre est un vrai dossier, donc **inspectable**).
+- **Pas de « réveil à une réponse »** propre à Gmail en une seule action : ici, une réponse ramène
+  le fil en Réception par le jeu normal des mots-clés ; « Ignorer » est un `$muted` + archivage,
+  **sans** moteur de règles (règles/filtres = T17).
+- La **rétention** est celle de Stalwart (30 j, indicative), pas la rétention Gmail (Corbeille 30 j
+  mais Spam 30 j configurables côté Google) — l'application **affiche** l'échéance sans la piloter.
+
+Vérification : backend T15 vert (actions `snooze`/`unsnooze`/`mute`/`unmute`, dossier `snoozed`,
+réveil par tâche de fond, rétention exposée) ; `npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -756,7 +819,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Fonction | Source | Comportement observable attendu | Action serveur | Test | Statut | Écart |
 |---|---|---|---|---|---|---|
 | Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | livré | liste, compteurs et états livrés (6b) ; étoile **indicative** (pas de mutation au niveau du fil) |
-| Vues de dossiers | [1] | Réception, Suivis, Envoyés, Brouillons, Tous les messages, Spam, Corbeille | `GET /mail/folders`, `GET /mail/threads?folder_id=` | T06 | livré | dossiers standard + vues virtuelles `starred`/`all-mail`/`scheduled` (Programmés, T14, mono-boîte) ; En attente (T15) à venir |
+| Vues de dossiers | [1] | Réception, Suivis, Envoyés, Brouillons, Tous les messages, Spam, Corbeille | `GET /mail/folders`, `GET /mail/threads?folder_id=` | T06 | livré | dossiers standard + vues virtuelles `starred`/`all-mail`/`scheduled` (Programmés, T14, mono-boîte) ; **En attente** (T15) = dossier réel `role: "snoozed"`, absent tant qu'aucun fil n'y est rangé |
 | Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable, provenance conservée | `?mailbox_id=all` | T06 | livré | `thread_id` préfixé `mailbox_id:`, départage stable `(-date, mailbox_id)`, pagination unifiée |
 | Indisponibilité partielle | [1] | Une adresse en panne ne bloque pas la liste ; signalée, reprise possible | `?mailbox_id=all` → `unavailable[]` | T06 | livré | bandeau front avec adresse + « Réessayer » ; mono-boîte en échec ⇒ erreur HTTP |
 | Fils vs messages | contrat §5 | `total` = fils ; `message_count` = messages du fil | `GET /mail/threads` | T06 | livré | distinction exposée au contrat §5 |
@@ -767,7 +830,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `POST /mail/messages/actions` (`archive`) | T08 | livré | autres libellés conservés ; repli sur le dossier Archive si le message n'avait plus de libellé |
 | Sélection & actions de masse | [2] | Sélection simple/multiple/page/tous-résultats ; lu, étoile, archive, réception, corbeille, spam, suppression + annulation | `POST /mail/messages/actions` | T08 | livré | commande unique pour barre, menus (souris + clavier) et fil ; périmètre « tous les résultats » figé serveur |
 | Libellés | [2] | Création, couleur, imbrication, application, préservation à la suppression | `GET/POST/PATCH/DELETE /mail/labels`, `actions label/unlabel` | T09 | livré | couleur **déduite du nom** (Stalwart n'en persiste aucune) ; suppression préserve les messages et retire les sous-libellés ; réponses ultérieures non étiquetées automatiquement |
-| Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `POST /mail/messages/actions` (`trash`/`restore`/`undo`) | T08 | livré | rétention réelle 30 j Stalwart à vérifier (T15) |
+| Corbeille / restauration | [3] | Restaurable 30 j ; brouillon non récupérable | `POST /mail/messages/actions` (`trash`/`restore`/`undo`) | T08 | livré | rétention réelle Stalwart **vérifiée** (`expungeTrashAfter` = 30 j) et exposée comme **indicative** (`retention_days`, `expires_at`, T15) |
 | Recherche + opérateurs | [4] | Texte et formulaire donnent les mêmes identifiants | `q` (parseur `mail_search`) | T09 | livré | grammaire T09 livrée (texte, guillemets, `from/to/cc/subject/label/in/is/has/after/before`, négation, `OR`) ; `filename:` reconnu mais indisponible (422) ; autres opérateurs Gmail repliés en texte libre (§5.8) |
 | Rédaction riche | [1][5] | Identité d'envoi, À/Cc/Cci, objet, corps riche, signature | `POST /mail/send` | T10 | livré | éditeur multi-fenêtres (réduction, agrandissement, brouillon conservé à la fermeture), mise en forme (gras/italique/souligné/lien/listes, annuler/rétablir), texte simple ↔ HTML, collage de plusieurs destinataires (virgule/point-virgule/retour ligne), signature appliquée une seule fois à l'ouverture ; édition de la signature par adresse = T16 |
 | Répondre / répondre à tous | [1] | Réponse au bon message, `Reply-To` prioritaire, à tous = To+Cc dédupliqué sans adresses propres | `in_reply_to` → `Email/get`, `POST /mail/send` | T10 | livré | `Reply-To` exposé dans le détail de fil (`reply_to`) ; répondre à tous retire les identités de l'organisation et dédoublonne |
@@ -776,7 +839,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Pièces jointes | contrat §5 | Upload (multi-fichiers, glisser-déposer), retrait, progression, annulation/reprise, aperçu (image/PDF/texte), téléchargement, images incorporées, limites fichier/total | `POST/GET /mail/attachments`, `inline_ids` | T12 | livré | dépôt asynchrone (progression réelle, annulation/reprise), aperçu sûr en surcouche, téléchargement authentifié, `cid:` résolu au fil, 413 nommant la limite, envoi qui attend les dépôts |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | livré | `client_key` + trace `Message-ID`, réconciliation avant resoumission ; DSN reporté (T20) |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | `EmailSubmission/set` (`HOLDFOR`/`HOLDUNTIL`) | T14 | livré | mise en attente **native** Stalwart (FUTURERELEASE, `maxDelayedSend` 30 j) : retenue réelle côté serveur, pas de worker ni migration ; vue « Programmés » mono-boîte |
-| Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
+| Mise en attente | [7] | Retour en réception à l'échéance | `POST /mail/messages/actions` (`snooze`/`unsnooze`/`mute`/`unmute`) | T15 | livré | pas de snooze natif Stalwart : mots-clés `$snoozed`/`$snoozed-until:<iso>` + dossier réel `role: "snoozed"` + tâche de fond (verrou advisory, reprise après redémarrage) ; réponses ramenées par le jeu normal des mots-clés (pas de « réveil à une réponse » Gmail dédié) ; rétention affichée **indicative** |
 | Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | — |
 | Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` | T17 | dépendance ouverte | capacité disponible, UI à concevoir |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |

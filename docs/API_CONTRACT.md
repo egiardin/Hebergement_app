@@ -53,19 +53,23 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `GET /api/mail/accounts`
   - Réponse 200 : `[{ "id": 1, "address": "contact@hotel-a.fr", "display_name": "Réception", "color_tag": "#18181b", "unread_count": 3, "signature_html": "<p>...</p>", "is_default": true }]`
 - `GET /api/mail/folders?mailbox_id=1`
-  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|sent|drafts|trash|junk|custom|starred|all-mail|scheduled", "unread_count": 3, "total_count": 42 }]`
+  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|snoozed|sent|drafts|trash|junk|custom|starred|all-mail|scheduled", "unread_count": 3, "total_count": 42 }]`
+  - « En attente » (`role: "snoozed"`) est un **dossier JMAP réel** (rôle standard `snoozed`) créé au premier usage : un fil mis en attente y est rangé et quitte la Réception. Il est absent tant qu'aucun fil n'a été mis en attente.
+  - `retention_days` (entier) est ajouté aux dossiers **purgés** (`trash`, `junk`) : c'est la rétention appliquée par Stalwart (`expungeTrashAfter`, `MAIL_RETENTION_DAYS` = 30 par défaut). **Indicatif** — la purge reste décidée par le serveur.
   - Vues virtuelles (pas de dossier JMAP réel) : `role: "starred"` (Suivis, keyword `$flagged`), `role: "all-mail"` (Tous les messages, tout sauf Corbeille et Indésirables) et `role: "scheduled"` (Programmés, envois retenus — T14). Leur `id` est stable (`"starred"` / `"all-mail"` / `"scheduled"`) et leurs compteurs valent `null`.
-  - Ordre de navigation garanti : `inbox`, `starred`, `sent`, `drafts`, `scheduled`, `all-mail`, `junk`, `trash`, puis les dossiers `custom`. La vue `scheduled` n'apparaît qu'en **mono-boîte** (une remise est propre à un compte Stalwart), jamais en vue unifiée.
+  - Ordre de navigation garanti : `inbox`, `snoozed`, `starred`, `sent`, `drafts`, `scheduled`, `all-mail`, `junk`, `trash`, puis les dossiers `custom`. La vue `scheduled` n'apparaît qu'en **mono-boîte** (une remise est propre à un compte Stalwart), jamais en vue unifiée.
 - `GET /api/mail/threads?mailbox_id=1&folder_id=inbox_id&q=&page=1&limit=30`
   - `folder_id` accepte un dossier réel, une vue virtuelle (`starred`, `all-mail`) ou, en vue unifiée, `<mailbox_id>:<folder_id>` pour un dossier d'une adresse précise.
-  - Réponse 200 : `{ "total": 42, "items": [{ "thread_id": "t1", "mailbox_id": 1, "subject": "Réservation groupe", "snippet": "Bonjour...", "from": { "name": "Marc", "email": "marc@ex.fr" }, "date": "2026-12-07T10:15:00Z", "is_unread": true, "is_starred": false, "has_attachments": true, "message_count": 2, "labels": ["Réservations"] }], "unavailable": [] }`
+  - Réponse 200 : `{ "total": 42, "items": [{ "thread_id": "t1", "mailbox_id": 1, "subject": "Réservation groupe", "snippet": "Bonjour...", "from": { "name": "Marc", "email": "marc@ex.fr" }, "date": "2026-12-07T10:15:00Z", "is_unread": true, "is_starred": false, "is_muted": false, "snoozed_until": null, "expires_at": null, "has_attachments": true, "message_count": 2, "labels": ["Réservations"] }], "unavailable": [] }`
   - `total` compte des **fils** (conversations) ; `message_count` donne le nombre de **messages** du fil. En vue unifiée, `thread_id` est préfixé `"<mailbox_id>:"` et `total` est la somme des fils de chaque adresse disponible.
+  - `is_muted` : fil **ignoré** (`$muted`, T15) — une réponse y reste rattachée sans alerter. `snoozed_until` : échéance ISO de la mise en attente (`null` si le fil n'est pas en attente). `expires_at` : purge automatique estimée d'un fil en Corbeille/Indésirables (`null` sinon, T15).
   - `unavailable` : boîtes momentanément injoignables (vue unifiée uniquement), `[{ "mailbox_id": 3, "kind": "unavailable", "reason": "..." }]`. Une sélection mono-boîte en échec renvoie une erreur HTTP au lieu de `unavailable`.
 
 - `GET /api/mail/threads/{thread_id}?mailbox_id=1`
-  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "reply_to": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120, "cid": null, "inline": false }] }] }`
+  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "reply_to": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "expires_at": null, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120, "cid": null, "inline": false }] }] }`
   - `reply_to` : en-tête `Reply-To` du message résolu côté serveur (`[]` s'il est absent). Le client l'utilise en priorité sur `from` pour adresser une réponse.
   - `cid` + `inline` : une pièce jointe incorporée porte son `cid` (identifiant `Content-ID`) et `inline: true` ; le client résout alors les `src="cid:<cid>"` du corps vers cette pièce (T12). `inline` vaut `false` pour une pièce jointe classique.
+  - `expires_at` : échéance de purge estimée pour un message en Corbeille/Indésirables (`null` sinon, T15).
 - `POST /api/mail/send`
   - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "client_key": "uuid", "attachment_ids": [], "inline_ids": [], "undo_delay": 5, "send_at": null }`
   - `inline_ids` : sous-ensemble de `attachment_ids` inséré dans le corps (`disposition: inline`, référencé par `cid:` dans le HTML) plutôt qu'en pièce jointe classique (T12).
@@ -89,7 +93,8 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `PATCH /api/mail/messages/{message_id}`
   - Body : `{ "mailbox_id": 1, "is_unread": false, "is_starred": true, "move_to_folder_id": null }`
 - `POST /api/mail/messages/actions` — commande métier unique de la sélection, des menus et du fil (T08).
-  - Body : `{ "action": "read|unread|star|unstar|archive|inbox|trash|restore|spam|unspam|delete|undo", "mailbox_id": 1 | "all", "threads": [{ "mailbox_id": 1, "thread_id": "t1" }], "messages": [{ "mailbox_id": 1, "message_id": "m1" }], "scope": { "folder_id": "inbox_id", "q": "" }, "states": [{ "mailbox_id": 1, "message_id": "m1", "is_unread": true, "is_starred": false, "mailbox_ids": ["inbox_id"] }] }`
+  - Body : `{ "action": "read|unread|star|unstar|archive|inbox|trash|restore|spam|unspam|delete|label|unlabel|snooze|unsnooze|mute|unmute|undo", "mailbox_id": 1 | "all", "threads": [{ "mailbox_id": 1, "thread_id": "t1" }], "messages": [{ "mailbox_id": 1, "message_id": "m1" }], "scope": { "folder_id": "inbox_id", "q": "" }, "states": [{ "mailbox_id": 1, "message_id": "m1", "is_unread": true, "is_starred": false, "mailbox_ids": ["inbox_id"] }], "label_id": "l1", "until": "2026-12-10T08:00:00Z" }`
+  - `label_id` ne sert qu'à `label`/`unlabel` ; `until` ne sert qu'à `snooze` : **requis** pour cette action, **strictement futur** et **à fuseau explicite** (sinon **422**). Ignoré ailleurs.
   - Cibles : `threads` (sélection / ligne / fil), `messages` (message précis) ou `scope` (dossier + recherche) résolu **côté serveur au moment de la confirmation** (« tous les résultats »).
   - Réponse 200 : `{ "action": "archive", "results": [{ "mailbox_id": 1, "status": "ok|partial|error", "count": 12, "failed": 0, "kind": "unavailable", "reason": "..." }], "undo": [{ "mailbox_id": 1, "message_id": "m1", "is_unread": true, "is_starred": false, "mailbox_ids": ["inbox_id"] }] }`
   - Chaque boîte est traitée séparément : une adresse en échec devient une entrée `results` (`status: "error"`) sans bloquer les autres. `undo` porte l'état antérieur exact de chaque message modifié ; `action: "undo"` avec `states` le rétablit à l'identique.
@@ -114,3 +119,9 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `POST /api/mail/messages/actions` — actions `label` et `unlabel` :
   - Body : `{ "action": "label", "label_id": "l1", "threads": [{ "mailbox_id": 1, "thread_id": "t1" }] }`
   - Applique/retire le libellé à **tous les messages** du fil. Retirer le dernier rattachement d'un message est refusé (le message reste dans son libellé). Libellé absent d'une boîte ⇒ cette adresse renvoie `kind: "notFound"` dans `results`, les autres aboutissent.
+- `POST /api/mail/messages/actions` — actions `snooze`, `unsnooze`, `mute` et `unmute` (T15) :
+  - Body : `{ "action": "snooze", "until": "2026-12-10T08:00:00Z", "threads": [{ "mailbox_id": 1, "thread_id": "t1" }] }`
+  - `snooze` **met en attente** le fil jusqu'à `until` : le fil quitte la Réception et rejoint le dossier réel « En attente » (`role: "snoozed"`, créé au premier usage). Il en revient **automatiquement** à l'échéance (tâche de fond serveur). L'échéance est reprise dans `snoozed_until` (`GET /mail/threads`).
+  - `unsnooze` **réactive** immédiatement : retour en Réception, échéance effacée (utile aussi pour un fil **réveillé par une réponse** arrivée avant l'échéance).
+  - `mute` marque le fil **ignoré** (`$muted`) et l'archive : les réponses ultérieures n'apparaissent plus dans la Réception ; `unmute` rétablit l'annonce. `is_muted` est exposé dans `GET /mail/threads`.
+  - Les quatre actions suivent le traitement par boîte du contrat §5 : une adresse en échec devient une entrée `results` (`status: "error"`) sans bloquer les autres.

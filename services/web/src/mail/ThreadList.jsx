@@ -5,6 +5,7 @@ import Avatar from "../components/Avatar.jsx";
 import { displayName, listDate, pluralize } from "../lib/format.js";
 import { useMail } from "./MailProvider.jsx";
 import AdvancedSearch from "./AdvancedSearch.jsx";
+import SnoozeMenu from "./SnoozeMenu.jsx";
 
 function StarMark({ starred }) {
   return (
@@ -37,7 +38,8 @@ function SelectionCheckbox({ checked, onChange, label }) {
 }
 
 /** Menu « … » d'une ligne : mêmes commandes métier que la barre d'actions. */
-function RowMenu({ item, onCommand, onLabels, onClose }) {
+function RowMenu({ item, onCommand, onSnooze, onLabels, onClose }) {
+  const snoozed = Boolean(item.snoozed_until);
   const entries = [
     {
       action: item.is_unread ? "read" : "unread",
@@ -48,6 +50,15 @@ function RowMenu({ item, onCommand, onLabels, onClose }) {
       action: item.is_starred ? "unstar" : "star",
       icon: Icon.Star,
       label: item.is_starred ? "Retirer l’étoile" : "Ajouter une étoile",
+    },
+    { action: "snooze", icon: Icon.Snooze, label: snoozed ? "Modifier la mise en attente" : "Mettre en attente" },
+    ...(snoozed
+      ? [{ action: "unsnooze", icon: Icon.Snooze, label: "Réactiver maintenant" }]
+      : []),
+    {
+      action: item.is_muted ? "unmute" : "mute",
+      icon: Icon.BellOff,
+      label: item.is_muted ? "Ne plus ignorer" : "Ignorer",
     },
     { action: "label", icon: Icon.Tag, label: "Étiqueter" },
     { action: "archive", icon: Icon.Archive, label: "Archiver" },
@@ -71,6 +82,7 @@ function RowMenu({ item, onCommand, onLabels, onClose }) {
             onClick={() => {
               onClose();
               if (entry.action === "label") onLabels();
+              else if (entry.action === "snooze") onSnooze();
               else onCommand(entry.action, [item.thread_id]);
             }}
             className={`flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-bold transition hover:bg-cream ${
@@ -149,9 +161,11 @@ function ThreadRow({
   onOpen,
   onToggleSelect,
   onCommand,
+  onSnooze,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [labelOpen, setLabelOpen] = useState(false);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
   const appliedLabels = useMemo(() => new Set(item.labels || []), [item.labels]);
 
   // « Menu clavier » : la ligne focalisée répond aux mêmes commandes.
@@ -230,8 +244,35 @@ function ThreadRow({
 
           <p className="mt-0.5 truncate text-xs text-muted">{item.snippet}</p>
 
-          {account || item.labels?.length ? (
+          {account || item.labels?.length || item.is_muted || item.snoozed_until || item.expires_at ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              {item.snoozed_until ? (
+                <span
+                  className="flex items-center gap-1 rounded-full border border-line bg-soft px-2 py-0.5 text-[10px] font-bold text-forest-dark"
+                  title="Réveil automatique à cette échéance"
+                >
+                  <Icon.Snooze size={11} />
+                  En attente jusqu’au {listDate(item.snoozed_until)}
+                </span>
+              ) : null}
+              {item.is_muted ? (
+                <span
+                  className="flex items-center gap-1 rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
+                  title="Conversation ignorée : les nouvelles réponses n’alertent pas"
+                >
+                  <Icon.BellOff size={11} />
+                  Ignoré
+                </span>
+              ) : null}
+              {item.expires_at ? (
+                <span
+                  className="flex items-center gap-1 rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
+                  title="Suppression automatique (rétention Stalwart)"
+                >
+                  <Icon.Trash size={11} />
+                  Expire le {listDate(item.expires_at)}
+                </span>
+              ) : null}
               {account ? (
                 <span
                   className="flex items-center gap-1.5 rounded-full border border-line bg-cream px-2 py-0.5 text-[10px] font-bold text-muted"
@@ -282,8 +323,23 @@ function ThreadRow({
           <RowMenu
             item={item}
             onCommand={onCommand}
+            onSnooze={() => {
+              setMenuOpen(false);
+              setSnoozeOpen(true);
+            }}
             onLabels={() => setLabelOpen(true)}
             onClose={() => setMenuOpen(false)}
+          />
+        ) : null}
+
+        {snoozeOpen ? (
+          <SnoozeMenu
+            onPick={(until) => {
+              setSnoozeOpen(false);
+              onSnooze(until);
+            }}
+            onClose={() => setSnoozeOpen(false)}
+            className="right-11 top-11"
           />
         ) : null}
 
@@ -414,6 +470,8 @@ export default function ThreadList({ className = "flex" }) {
   const {
     accounts,
     activeMailboxId,
+    activeFolderId,
+    folders,
     labels,
     threads,
     loadingThreads,
@@ -435,8 +493,12 @@ export default function ThreadList({ className = "flex" }) {
   const [pendingDelete, setPendingDelete] = useState(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [toolbarLabels, setToolbarLabels] = useState(false);
+  const [toolbarSnooze, setToolbarSnooze] = useState(false);
 
   const unified = activeMailboxId === "all";
+  // Dossier purgé automatiquement par Stalwart (Corbeille, Indésirables) : l'API
+  // annonce sa rétention, qu'on affiche sans promettre plus que le serveur.
+  const retentionFolder = folders.find((folder) => folder.id === activeFolderId && folder.retention_days);
   const totalPages = Math.max(1, Math.ceil(threads.total / 30));
   const hasItems = threads.items.length > 0;
   const unavailable = threads.unavailable || [];
@@ -475,6 +537,16 @@ export default function ThreadList({ className = "flex" }) {
   const requestCommand = (action, targets) => {
     if (action === "delete") setPendingDelete({ action, targets, scope: false });
     else runAction(action, { threads: targets });
+  };
+
+  /** Met en attente une conversation jusqu'à `until` (échéance à fuseau explicite). */
+  const snoozeThread = (threadId, until) => runAction("snooze", { threads: [threadId], until });
+
+  /** Met en attente la sélection — ou tous les résultats — jusqu'à `until`. */
+  const snoozeSelection = (until) => {
+    setToolbarSnooze(false);
+    if (scopeExtended) runAction("snooze", { scope: true, until });
+    else runAction("snooze", { threads: selection, until });
   };
 
   /** Commandes de la barre : elles portent soit la page, soit tous les résultats. */
@@ -545,6 +617,17 @@ export default function ThreadList({ className = "flex" }) {
       </header>
 
       {advancedOpen ? <AdvancedSearch onClose={() => setAdvancedOpen(false)} /> : null}
+
+      {retentionFolder ? (
+        <div className="flex items-center gap-2 border-b border-line bg-surface-warm px-4 py-2 text-[11px] text-muted">
+          <Icon.Trash size={14} className="flex-none" />
+          <span className="min-w-0 flex-1">
+            Ce dossier est purgé automatiquement par le serveur après{" "}
+            <span className="font-bold">{retentionFolder.retention_days} jours</span>. Délai
+            indicatif&nbsp;: c’est Stalwart qui décide, l’application ne le garantit pas.
+          </span>
+        </div>
+      ) : null}
 
       <div className="flex items-center gap-2 border-b border-line px-4 py-2">
         <label className="flex h-7 w-7 flex-none items-center justify-center">
@@ -620,9 +703,22 @@ export default function ThreadList({ className = "flex" }) {
             ) : null}
             <ToolbarButton icon={Icon.Archive} label="Archiver" onClick={() => runSelection("archive")} />
             <ToolbarButton icon={Icon.Inbox} label="Réception" onClick={() => runSelection("inbox")} />
+            <ToolbarButton
+              icon={Icon.Snooze}
+              label="En attente"
+              onClick={() => setToolbarSnooze((value) => !value)}
+            />
             <ToolbarButton icon={Icon.Alert} label="Indésirable" onClick={() => runSelection("spam")} />
             <ToolbarButton icon={Icon.Trash} label="Corbeille" onClick={() => runSelection("trash")} />
             <ToolbarButton icon={Icon.Trash} label="Supprimer" danger onClick={() => runSelection("delete")} />
+
+            {toolbarSnooze ? (
+              <SnoozeMenu
+                onPick={snoozeSelection}
+                onClose={() => setToolbarSnooze(false)}
+                className="right-0 top-10"
+              />
+            ) : null}
 
             {toolbarLabels ? (
               <LabelPicker
@@ -673,6 +769,7 @@ export default function ThreadList({ className = "flex" }) {
                   onOpen={openThread}
                   onToggleSelect={toggleSelected}
                   onCommand={requestCommand}
+                  onSnooze={(until) => snoozeThread(item.thread_id, until)}
                 />
               ))}
             </ul>
