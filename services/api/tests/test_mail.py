@@ -12,7 +12,7 @@ import json
 import logging
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -371,26 +371,78 @@ def create_result(store: dict[str, list[dict]], principal: str, arguments: dict,
     return created
 
 
-def submission_set_result(store: dict[str, list[dict]], principal: str, arguments: dict,
-                          seq: list[int]) -> dict:
-    """Simule `EmailSubmission/set` : accepte la soumission et applique le rangement.
+def submission_timing(payload: dict) -> tuple[str, str]:
+    """`(sendAt, undoStatus)` d'une soumission d'après ses paramètres SMTP.
 
-    `onSuccessUpdateEmail` référence la soumission créée (`#submission`) ; le
-    correctif (dossier Envoyés, retrait du `$draft`, ajout de `$seen`) est appliqué
-    au message soumis, comme le ferait Stalwart.
+    `HOLDUNTIL`/`HOLDFOR` (RFC 4865) retiennent la remise : Stalwart calcule alors
+    un `sendAt` futur et laisse la soumission `pending` (annulable). Sans retenue,
+    la remise part aussitôt (`undoStatus: final`).
     """
-    created = {}
+    parameters = (
+        ((payload.get("envelope") or {}).get("mailFrom") or {}).get("parameters") or {}
+    )
+    now = datetime.now(timezone.utc)
+    if "HOLDUNTIL" in parameters:
+        return parameters["HOLDUNTIL"], "pending"
+    if "HOLDFOR" in parameters:
+        moment = now + timedelta(seconds=int(parameters["HOLDFOR"]))
+        return moment.isoformat().replace("+00:00", "Z"), "pending"
+    return now.isoformat().replace("+00:00", "Z"), "final"
+
+
+def submission_set_result(state: dict[str, list[dict]], store: dict[str, list[dict]],
+                          principal: str, arguments: dict, seq: list[int],
+                          *, cannot_unsend: bool = False) -> dict:
+    """Simule `EmailSubmission/set` : création (retenue éventuelle) ou annulation.
+
+    Une soumission créée est mémorisée dans `state` pour être listée et annulée ;
+    le correctif `onSuccessUpdateEmail` est appliqué au message comme Stalwart.
+    `cannot_unsend` simule une annulation trop tardive : la remise est déjà partie.
+    """
+    created: dict = {}
+    updated: dict = {}
+    not_updated: dict = {}
     for key, payload in (arguments.get("create") or {}).items():
         seq[0] += 1
-        created[key] = {"id": f"submission-{seq[0]}"}
-        patch = (arguments.get("onSuccessUpdateEmail") or {}).get(f"#{key}")
+        submission_id = f"submission-{seq[0]}"
         email_id = payload.get("emailId")
+        send_at, undo = submission_timing(payload)
+        state.setdefault(principal, []).append({
+            "id": submission_id,
+            "identityId": payload.get("identityId"),
+            "emailId": email_id,
+            "threadId": f"t-{email_id}",
+            "sendAt": send_at,
+            "undoStatus": undo,
+        })
+        created[key] = {
+            "id": submission_id, "emailId": email_id,
+            "sendAt": send_at, "undoStatus": undo,
+        }
+        patch = (arguments.get("onSuccessUpdateEmail") or {}).get(f"#{key}")
         if not email_id or not patch:
             continue
         for message in store.get(principal, []):
             if message.get("id") == email_id:
                 apply_patch(message, patch)
-    return {"created": created}
+    for submission_id, patch in (arguments.get("update") or {}).items():
+        if cannot_unsend:
+            not_updated[submission_id] = {"type": "cannotUnsend"}
+            continue
+        record = next(
+            (item for item in state.get(principal, []) if item["id"] == submission_id),
+            None,
+        )
+        if record is None:
+            not_updated[submission_id] = {"type": "notFound"}
+            continue
+        if patch.get("undoStatus") == "canceled":
+            record["undoStatus"] = "canceled"
+        updated[submission_id] = {}
+    result: dict = {"created": created, "updated": updated}
+    if not_updated:
+        result["notUpdated"] = not_updated
+    return result
 
 
 def destroy_result(store: dict[str, list[dict]], principal: str, arguments: dict) -> list:
@@ -469,7 +521,9 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
                    records: list | None = None,
                    labels: dict[str, list[dict]] | None = None,
                    submission_status: int | None = None,
-                   submissions: list | None = None) -> httpx.MockTransport:
+                   submissions: list | None = None,
+                   submission_state: dict[str, list[dict]] | None = None,
+                   cannot_unsend: bool = False) -> httpx.MockTransport:
     """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
 
     `failing` nomme les adresses injoignables : leurs requêtes lèvent une erreur
@@ -480,10 +534,13 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     5xx simule une issue **incertaine** (le serveur a peut-être accepté).
     `submissions` recueille les messages *effectivement* soumis (une remise
     acceptée) : c'est le compteur des remises.
+    `submission_state` conserve les soumissions créées (listables, annulables) ;
+    `cannot_unsend` fait échouer une annulation comme si la remise était partie.
     """
     log = records if records is not None else []
     failing = failing or set()
     labels = labels if labels is not None else {}
+    state = submission_state if submission_state is not None else {}
     seq = [0]
     email_seq = [0]
     submission_seq = [0]
@@ -530,11 +587,31 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
         if method == "EmailSubmission/set":
             if submission_status is not None:
                 return httpx.Response(submission_status)
-            result = submission_set_result(store, principal, arguments, submission_seq)
+            result = submission_set_result(
+                state, store, principal, arguments, submission_seq,
+                cannot_unsend=cannot_unsend,
+            )
             if submissions is not None:
                 for item in (arguments.get("create") or {}).values():
                     submissions.append(item.get("emailId"))
             return jmap_ok("EmailSubmission/set", {"accountId": "c", **result})
+        if method == "EmailSubmission/query":
+            wanted = (arguments.get("filter") or {}).get("undoStatus")
+            ids = [
+                item["id"] for item in state.get(principal, [])
+                if wanted is None or item["undoStatus"] == wanted
+            ]
+            return jmap_ok("EmailSubmission/query", {
+                "accountId": "c", "ids": ids, "total": len(ids), "queryState": "s1",
+            })
+        if method == "EmailSubmission/get":
+            kept = {item["id"]: item for item in state.get(principal, [])}
+            listing = [
+                kept[i] for i in (arguments.get("ids") or []) if i in kept
+            ]
+            return jmap_ok("EmailSubmission/get", {
+                "accountId": "c", "list": listing, "state": "s1",
+            })
         return httpx.Response(500)
 
     return httpx.MockTransport(handler)
@@ -854,17 +931,27 @@ DIRECTION = "direction@hotel-a.localhost"
 
 
 def test_folders_expose_virtual_views_in_order(mail_app):
-    """La navigation intercale « Suivis » et « Tous les messages » entre les dossiers."""
+    """La navigation intercale « Suivis », « Programmés » et « Tous les messages »
+    entre les dossiers standard (T14 : « Programmés » s'ajoute après Brouillons)."""
     client = mail_app.install(jmap_transport())
     folders = client.get("/api/mail/folders", params={"mailbox_id": 1}).json()
     assert [folder["role"] for folder in folders] == [
-        "inbox", "starred", "sent", "drafts", "all-mail", "junk", "trash", "custom",
+        "inbox", "starred", "sent", "drafts", "scheduled", "all-mail", "junk",
+        "trash", "custom",
     ]
     starred = next(folder for folder in folders if folder["role"] == "starred")
     assert starred == {
         "id": "starred",
         "name": "Suivis",
         "role": "starred",
+        "unread_count": None,
+        "total_count": None,
+    }
+    scheduled = next(folder for folder in folders if folder["role"] == "scheduled")
+    assert scheduled == {
+        "id": "scheduled",
+        "name": "Programmés",
+        "role": "scheduled",
         "unread_count": None,
         "total_count": None,
     }
@@ -1868,6 +1955,194 @@ def test_missing_sending_identity_is_reported_as_unprocessable(mail_app):
     })
     assert response.status_code == 422
     assert store[CONTACT] == []
+
+
+# --- T14 : annuler ou programmer un envoi ------------------------------------
+
+def send_body(**overrides) -> dict:
+    """Corps d'envoi minimal valide, surchargeable champ par champ."""
+    body = {
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Retenu",
+        "html_body": "<p>x</p>",
+        "client_key": "intent-hold",
+    }
+    body.update(overrides)
+    return body
+
+
+def held_sends(store: dict[str, list[dict]], principal: str) -> list[dict]:
+    """Messages dont le `$draft` a été retiré et rangés dans les Envoyés."""
+    return [
+        message
+        for message in store.get(principal, [])
+        if "f-sent" in (message.get("mailboxIds") or {})
+    ]
+
+
+def test_undo_delay_holds_delivery_server_side(mail_app):
+    """Un délai d'annulation **retient la remise côté serveur** : la réponse annonce
+    un envoi `scheduled` encore annulable, pas un envoi déjà parti."""
+    store = {CONTACT: []}
+    submissions: list = []
+    client = mail_app.install(mail_transport(store, submissions=submissions))
+    response = client.post("/api/mail/send", json=send_body(undo_delay=10))
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "scheduled"
+    assert body["submission_id"]
+    assert body["can_cancel"] is True
+    assert body["delay_seconds"] == 10
+    assert body["send_at"]
+    assert len(submissions) == 1
+    assert len(held_sends(store, CONTACT)) == 1
+
+
+def test_undo_delay_must_be_an_allowed_step(mail_app):
+    """Seuls 5, 10, 20 ou 30 secondes sont proposés : toute autre valeur est refusée."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json=send_body(undo_delay=7))
+    assert response.status_code == 422
+    assert store[CONTACT] == []
+
+
+def test_undo_delay_and_schedule_are_exclusive(mail_app):
+    """On ne peut pas demander à la fois un délai d'annulation et une date programmée."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json=send_body(
+        undo_delay=5, send_at="2030-01-01T09:00:00+01:00",
+    ))
+    assert response.status_code == 422
+    assert store[CONTACT] == []
+
+
+def test_scheduled_send_requires_an_explicit_timezone(mail_app):
+    """« demain 9 h » sans fuseau est ambiguous : la date d'envoi est refusée."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json=send_body(send_at="2030-01-01T09:00:00"))
+    assert response.status_code == 422
+    assert store[CONTACT] == []
+
+
+def test_scheduled_send_must_be_in_the_future(mail_app):
+    """Une date passée n'est pas une programmation."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json=send_body(
+        send_at="2000-01-01T09:00:00+00:00",
+    ))
+    assert response.status_code == 422
+    assert store[CONTACT] == []
+
+
+def test_scheduled_send_normalises_timezone_to_utc(mail_app):
+    """Une date avec fuseau explicite est programmée et **normalisée en UTC** avant
+    d'être confiée au serveur (`HOLDUNTIL`)."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post("/api/mail/send", json=send_body(
+        send_at="2030-01-01T09:00:00+01:00",
+    ))
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "scheduled"
+    assert body["send_at"] == "2030-01-01T08:00:00Z"
+    assert body["can_cancel"] is True
+
+
+def test_scheduled_list_shows_held_sends(mail_app):
+    """La vue « Programmés » liste les envois retenus, avec leur destinataire et
+    leur échéance."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    client.post("/api/mail/send", json=send_body(subject="Programmé", undo_delay=20))
+    response = client.get("/api/mail/scheduled", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["submission_id"]
+    assert item["subject"] == "Programmé"
+    assert item["to"] == [{"name": "", "email": "alice@ex.fr"}]
+    assert item["can_cancel"] is True
+    assert item["send_at"]
+
+
+def test_scheduled_list_is_scoped_to_one_mailbox(mail_app):
+    """Une remise est propre à un compte : la vue exige une boîte précise."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.get("/api/mail/scheduled")
+    assert response.status_code == 422
+
+
+def test_scheduled_cancel_returns_the_message_to_drafts(mail_app):
+    """Annuler un envoi retenu le **replace dans Brouillons** : il redevient
+    modifiable, et la remise disparaît de la vue."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    sent = client.post("/api/mail/send", json=send_body(undo_delay=30)).json()
+    response = client.post(
+        f"/api/mail/scheduled/{sent['submission_id']}",
+        json={"action": "cancel", "mailbox_id": 1},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"message_id": sent["message_id"], "status": "canceled"}
+    message = next(m for m in store[CONTACT] if m["id"] == sent["message_id"])
+    assert "f-drafts" in message["mailboxIds"]
+    assert "f-sent" not in message["mailboxIds"]
+    assert (message.get("keywords") or {}).get("$draft") is True
+    assert client.get("/api/mail/scheduled", params={"mailbox_id": 1}).json() == {"items": []}
+
+
+def test_cancelling_a_submission_already_sent_conflicts(mail_app):
+    """Une remise déjà partie ne peut plus être annulée : Stalwart répond
+    `cannotUnsend` et l'écran l'annonce en **409**, sans laisser croire à un échec
+    passager."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store, cannot_unsend=True))
+    sent = client.post("/api/mail/send", json=send_body(undo_delay=5)).json()
+    response = client.post(
+        f"/api/mail/scheduled/{sent['submission_id']}",
+        json={"action": "cancel", "mailbox_id": 1},
+    )
+    assert response.status_code == 409
+    assert "déjà parti" in response.json()["detail"]
+
+
+def test_scheduled_reschedule_moves_the_deadline(mail_app):
+    """Replanifier annule la remise en attente et en crée une nouvelle : la vue ne
+    montre que la date retenue."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    sent = client.post("/api/mail/send", json=send_body(undo_delay=20)).json()
+    response = client.post(
+        f"/api/mail/scheduled/{sent['submission_id']}",
+        json={"action": "reschedule", "mailbox_id": 1, "send_at": "2030-06-01T12:00:00+02:00"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "scheduled"
+    assert body["send_at"] == "2030-06-01T10:00:00Z"
+    assert body["submission_id"] != sent["submission_id"]
+    items = client.get("/api/mail/scheduled", params={"mailbox_id": 1}).json()["items"]
+    assert len(items) == 1
+    assert items[0]["send_at"] == "2030-06-01T10:00:00Z"
+
+
+def test_acting_on_an_unknown_submission_is_not_found(mail_app):
+    """Un identifiant de remise inconnu rend 404, pas une erreur serveur."""
+    store = {CONTACT: []}
+    client = mail_app.install(mail_transport(store))
+    response = client.post(
+        "/api/mail/scheduled/submission-inconnue",
+        json={"action": "cancel", "mailbox_id": 1},
+    )
+    assert response.status_code == 404
 
 
 # --- T12 : pièces jointes de bout en bout ------------------------------------

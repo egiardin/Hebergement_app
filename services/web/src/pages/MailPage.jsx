@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
-import { pluralize } from "../lib/format.js";
+import { fullDate, pluralize } from "../lib/format.js";
 import { ACTION_LABELS, MailProvider, useMail } from "../mail/MailProvider.jsx";
 import AccountSwitcher from "../mail/AccountSwitcher.jsx";
 import FolderList from "../mail/FolderList.jsx";
+import ScheduledList from "../mail/ScheduledList.jsx";
 import ThreadList from "../mail/ThreadList.jsx";
 import ThreadReader from "../mail/ThreadReader.jsx";
 import ComposeWindow from "../mail/ComposeWindow.jsx";
@@ -149,8 +150,98 @@ function ActionBanner() {
   );
 }
 
+/**
+ * Confirmation transitoire d'un envoi **retenu** (T14). Tant que la remise est
+ * différée côté serveur, l'utilisateur peut l'annuler — bouton ou clavier
+ * (« z », comme Ctrl+Z de Gmail). Le décompte suit le délai réel ; à zéro, la
+ * remise part et l'annonce disparaît sans mentir sur l'état.
+ */
+function UndoSendToast() {
+  const { undoToast, dismissUndoToast, cancelScheduledSend } = useMail();
+  const [remaining, setRemaining] = useState(undoToast?.delaySeconds ?? 0);
+  const canCancel = Boolean(undoToast?.canCancel);
+
+  // Décompte aligné sur le délai ; une programmation (sans délai) s'efface seule.
+  useEffect(() => {
+    if (!undoToast) return undefined;
+    if (undoToast.delaySeconds) {
+      setRemaining(undoToast.delaySeconds);
+      const timer = setInterval(() => {
+        setRemaining((value) => {
+          if (value <= 1) {
+            clearInterval(timer);
+            dismissUndoToast();
+            return 0;
+          }
+          return value - 1;
+        });
+      }, 1000);
+      return () => clearInterval(timer);
+    }
+    const timer = setTimeout(() => dismissUndoToast(), 8000);
+    return () => clearTimeout(timer);
+  }, [undoToast, dismissUndoToast]);
+
+  const cancel = useCallback(() => {
+    if (undoToast) cancelScheduledSend(undoToast.mailboxId, undoToast.submissionId);
+  }, [undoToast, cancelScheduledSend]);
+
+  // Annulation au clavier : « z » annule, « Échap » masque (jamais pendant la saisie).
+  useEffect(() => {
+    if (!undoToast) return undefined;
+    const onKey = (event) => {
+      const typing = /^(INPUT|TEXTAREA)$/.test(event.target?.tagName || "");
+      if (event.key === "Escape") {
+        dismissUndoToast();
+      } else if (canCancel && !typing && (event.key === "z" || event.key === "Z")) {
+        event.preventDefault();
+        cancel();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undoToast, canCancel, cancel, dismissUndoToast]);
+
+  if (!undoToast) return null;
+
+  return (
+    <div
+      role="status"
+      className="pointer-events-auto fixed bottom-4 left-4 z-50 flex max-w-sm items-center gap-3 rounded-card border border-line bg-ink px-4 py-3 text-xs text-white shadow-chat"
+    >
+      <Icon.Clock size={16} className="flex-none" />
+      <span className="min-w-0 flex-1">
+        {undoToast.delaySeconds ? (
+          <>
+            Message envoyé{remaining > 0 ? ` dans ${remaining} s` : ""}.
+          </>
+        ) : (
+          <>Envoi programmé {undoToast.sendAt ? fullDate(undoToast.sendAt) : ""}.</>
+        )}
+      </span>
+      {canCancel ? (
+        <button
+          type="button"
+          onClick={cancel}
+          className="flex-none rounded-full border border-white/30 px-3 py-1 font-bold transition hover:bg-white/15"
+        >
+          Annuler
+        </button>
+      ) : null}
+      <button
+        type="button"
+        onClick={dismissUndoToast}
+        aria-label="Masquer"
+        className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-white/70 transition hover:bg-white/15 hover:text-white"
+      >
+        <Icon.Close size={14} />
+      </button>
+    </div>
+  );
+}
+
 function MailWorkspace() {
-  const { activeMailboxId, activeFolderId, activeThread } = useMail();
+  const { activeMailboxId, activeFolderId, activeThread, scheduledView } = useMail();
   const [railOpen, setRailOpen] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [readerPaneOn, setReaderPaneOn] = useState(true);
@@ -213,10 +304,15 @@ function MailWorkspace() {
           railCollapsed={railCollapsed}
           onClose={() => setRailOpen(false)}
         />
-        <ThreadList className={listColumn} />
+        {scheduledView ? (
+          <ScheduledList className={listColumn} />
+        ) : (
+          <ThreadList className={listColumn} />
+        )}
         {showReader ? <ThreadReader className={readerColumn} /> : null}
       </div>
       <ComposeDock />
+      <UndoSendToast />
     </div>
   );
 }

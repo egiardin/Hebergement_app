@@ -53,9 +53,9 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `GET /api/mail/accounts`
   - Réponse 200 : `[{ "id": 1, "address": "contact@hotel-a.fr", "display_name": "Réception", "color_tag": "#18181b", "unread_count": 3, "signature_html": "<p>...</p>", "is_default": true }]`
 - `GET /api/mail/folders?mailbox_id=1`
-  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|sent|drafts|trash|junk|custom|starred|all-mail", "unread_count": 3, "total_count": 42 }]`
-  - Vues virtuelles (pas de dossier JMAP réel) : `role: "starred"` (Suivis, keyword `$flagged`) et `role: "all-mail"` (Tous les messages, tout sauf Corbeille et Indésirables). Leur `id` est stable (`"starred"` / `"all-mail"`) et leurs compteurs valent `null`.
-  - Ordre de navigation garanti : `inbox`, `starred`, `sent`, `drafts`, `all-mail`, `junk`, `trash`, puis les dossiers `custom`.
+  - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|sent|drafts|trash|junk|custom|starred|all-mail|scheduled", "unread_count": 3, "total_count": 42 }]`
+  - Vues virtuelles (pas de dossier JMAP réel) : `role: "starred"` (Suivis, keyword `$flagged`), `role: "all-mail"` (Tous les messages, tout sauf Corbeille et Indésirables) et `role: "scheduled"` (Programmés, envois retenus — T14). Leur `id` est stable (`"starred"` / `"all-mail"` / `"scheduled"`) et leurs compteurs valent `null`.
+  - Ordre de navigation garanti : `inbox`, `starred`, `sent`, `drafts`, `scheduled`, `all-mail`, `junk`, `trash`, puis les dossiers `custom`. La vue `scheduled` n'apparaît qu'en **mono-boîte** (une remise est propre à un compte Stalwart), jamais en vue unifiée.
 - `GET /api/mail/threads?mailbox_id=1&folder_id=inbox_id&q=&page=1&limit=30`
   - `folder_id` accepte un dossier réel, une vue virtuelle (`starred`, `all-mail`) ou, en vue unifiée, `<mailbox_id>:<folder_id>` pour un dossier d'une adresse précise.
   - Réponse 200 : `{ "total": 42, "items": [{ "thread_id": "t1", "mailbox_id": 1, "subject": "Réservation groupe", "snippet": "Bonjour...", "from": { "name": "Marc", "email": "marc@ex.fr" }, "date": "2026-12-07T10:15:00Z", "is_unread": true, "is_starred": false, "has_attachments": true, "message_count": 2, "labels": ["Réservations"] }], "unavailable": [] }`
@@ -67,17 +67,25 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - `reply_to` : en-tête `Reply-To` du message résolu côté serveur (`[]` s'il est absent). Le client l'utilise en priorité sur `from` pour adresser une réponse.
   - `cid` + `inline` : une pièce jointe incorporée porte son `cid` (identifiant `Content-ID`) et `inline: true` ; le client résout alors les `src="cid:<cid>"` du corps vers cette pièce (T12). `inline` vaut `false` pour une pièce jointe classique.
 - `POST /api/mail/send`
-  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "client_key": "uuid", "attachment_ids": [], "inline_ids": [] }`
+  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "client_key": "uuid", "attachment_ids": [], "inline_ids": [], "undo_delay": 5, "send_at": null }`
   - `inline_ids` : sous-ensemble de `attachment_ids` inséré dans le corps (`disposition: inline`, référencé par `cid:` dans le HTML) plutôt qu'en pièce jointe classique (T12).
+  - Envoi **retenu côté serveur** (T14) : `undo_delay` (secondes, ∈ `5/10/20/30`) retient la remise le temps d'une annulation au clavier, `send_at` (ISO 8601 **à fuseau explicite**, ex. `2026-12-10T08:00:00Z`) programme la remise. Les deux sont **exclusifs** ; aucun des deux ⇒ envoi immédiat. Délai hors barème, date naïve ou passée ⇒ **422**.
   - Limites de transport : **413** si un fichier dépasse `MAIL_MAX_ATTACHMENT_BYTES` ou si le total dépasse `MAIL_MAX_ATTACHMENTS_BYTES` (défaut 50 Mo). Le message d'erreur nomme la limite (« Le message dépasse 50 Mo… »).
   - `client_key` : clé d'idempotence **stable par intention d'envoi**, fournie par le client (obligatoire pour un envoi ; laisser vide ou invalide → **422**). Le serveur en dérive un `Message-ID` déterministe, trace durable de la soumission : deux envois portant la **même** clé ne produisent qu'**une seule remise** — un rejeu retrouve le message au lieu d'en créer un second.
   - Validation serveur : destinataires (**422** si une adresse est invalide) et identité d'envoi (**422** si aucune `Identity` ne correspond à l'adresse de la boîte — identité absente, et non panne passagère).
   - Réponse 201 : `{ "message_id": "m2", "status": "accepted" }` — accepté par le serveur (remise engagée, dossier Envoyés renseigné).
+  - Réponse **201** d'un envoi **retenu** (T14) : `{ "message_id": "m2", "status": "scheduled", "submission_id": "s1", "send_at": "2026-12-10T08:00:00Z", "can_cancel": true, "delay_seconds": 5 }`. La remise est **différée côté serveur** (la copie n'est pas encore partie) ; `delay_seconds` vaut `null` pour une remise programmée. Le client peut annuler jusqu'à l'échéance via `POST /api/mail/scheduled/{submission_id}`.
   - **202** `{ "message_id": "m2", "status": "uncertain", "detail": "L’envoi n’a pas pu être confirmé…" }` : issue **incertaine** (réponse perdue après acceptation, timeout, 5xx). Le message et sa trace sont **conservés**. Un nouvel envoi de la **même** `client_key` est **réconcilié** avant toute soumission (jamais de seconde remise aveugle) : il resoumet le message en attente ou confirme l'acceptation.
 - `POST /api/mail/drafts` -> sauvegarde ou met à jour un brouillon (auto-save 10s).
   - Même body que `POST /api/mail/send` (`client_key` accepté mais ignoré pour un brouillon). `draft_id` (facultatif) remplace le brouillon précédent : l'identifiant d'application reste stable, le serveur en crée un nouveau et détruit l'ancien sous verrou (`ifInState`).
   - Réponse 200 : `{ "draft_id": "m1", "status": "saved" }`
   - **409** si une autre sauvegarde a remplacé le brouillon entre-temps (« La boîte a changé pendant l’opération. ») : le client conserve sa copie locale et repasse en « à reprendre ».
+- `GET /api/mail/scheduled?mailbox_id=1` — envois **retenus** de la boîte (T14) : remises programmées ou dans leur délai d'annulation. Mono-boîte uniquement.
+  - Réponse 200 : `{ "items": [{ "submission_id": "s1", "message_id": "m2", "thread_id": "t1", "subject": "...", "to": [{ "name": "Marc", "email": "marc@ex.fr" }], "send_at": "2026-12-10T08:00:00Z", "can_cancel": true }] }`, trié par `send_at` croissant.
+- `POST /api/mail/scheduled/{submission_id}` — agit sur un envoi retenu (T14).
+  - Body : `{ "mailbox_id": 1, "action": "cancel|reschedule", "send_at": null }`.
+  - `cancel` annule la remise et **replace le message dans Brouillons** (il redevient modifiable) → `{ "message_id": "m2", "status": "canceled" }`. `reschedule` annule puis recrée la remise à `send_at` (fuseau explicite) → réponse `scheduled` ci-dessus.
+  - **404** si la soumission est introuvable ; **409** si la remise est déjà partie (`cannotUnsend`) ; **422** si `reschedule` sans date valide.
 - `PATCH /api/mail/messages/{message_id}`
   - Body : `{ "mailbox_id": 1, "is_unread": false, "is_starred": true, "move_to_folder_id": null }`
 - `POST /api/mail/messages/actions` — commande métier unique de la sélection, des menus et du fil (T08).

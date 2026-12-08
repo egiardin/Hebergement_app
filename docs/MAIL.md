@@ -715,6 +715,40 @@ Vérification : 6 tests d'intégration T13 dans `test_mail.py` (clé manquante �
 par intention, incertain 202 sans rejeu, réconciliation après incertain, identité absente ⇒ 422,
 destinataire invalide ⇒ 422) ; filtre `header` simulé dans le transport de test. `npm run build` vert.
 
+### 5.13 Annuler ou programmer un envoi (T14 — livré)
+
+#### Mise en attente **native** (Stalwart) — base gelée
+
+- Délai d'annulation et envoi programmé reposent sur la mise en attente **native** de Stalwart :
+  `EmailSubmission/set` avec `envelope.mailFrom.parameters` portant `HOLDFOR` (délai) ou
+  `HOLDUNTIL` (date), extension `FUTURERELEASE` (RFC 4865) annoncée par la session
+  (`maxDelayedSend` = 2 592 000 s ≈ 30 j). **Aucune migration worker/file** : `db/init.sql` reste gelé.
+- La remise est **réellement retenue côté serveur** (le message n'est pas encore parti), pas un
+  simple bouton masqué : la soumission renvoie `sendAt` et `undoStatus: "pending"`.
+
+#### Contrat
+
+- `POST /api/mail/send` accepte `undo_delay` (∈ `5/10/20/30` s) **ou** `send_at` (ISO à **fuseau
+  explicite**), **exclusifs** ; réponse **201 `scheduled`** (`submission_id`, `send_at`,
+  `can_cancel`, `delay_seconds`). L'idempotence T13 est **préservée** (même `client_key`).
+- `GET /api/mail/scheduled?mailbox_id=` liste les remises en attente, triées par `send_at`.
+- `POST /api/mail/scheduled/{submission_id}` : `cancel` (annule **et replace le message dans
+  Brouillons**) ; `reschedule` (annule puis recrée à la nouvelle date). Remise déjà partie ⇒
+  **409** (`cannotUnsend`).
+
+#### Front
+
+- `ComposeWindow.jsx` : barème « Annuler après 5/10/20/30 s » et panneau « Programmer l'envoi »
+  (date-heure locale convertie en instant à fuseau, raccourcis Ce soir / Demain 8 h / Lundi 8 h).
+- Vue **« Programmés »** (dossier virtuel `scheduled`, **mono-boîte uniquement**) rendue par
+  `ScheduledList.jsx` : liste, échéance, annuler, replanifier. Distincte de « En attente » (T15).
+- Après un envoi retenu par un délai, une annonce (`UndoSendToast`) affiche le **décompte réel** et
+  permet l'annulation au **clavier** (« z ») ou au clic ; à zéro, la remise part et l'annonce disparaît.
+
+Vérification : 11 tests d'intégration T14 dans `test_mail.py` (retenue réelle côté serveur, barème,
+exclusivité délai/date, fuseau explicite et futur requis, normalisation UTC, liste, portée par boîte,
+annulation → Brouillons, `cannotUnsend`, replanification, 404). `npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -722,7 +756,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Fonction | Source | Comportement observable attendu | Action serveur | Test | Statut | Écart |
 |---|---|---|---|---|---|---|
 | Liste de réception | [1] | Lignes triées par date, indicateurs, étoile, pièces jointes, non-lu | `GET /mail/threads` | T06 | livré | liste, compteurs et états livrés (6b) ; étoile **indicative** (pas de mutation au niveau du fil) |
-| Vues de dossiers | [1] | Réception, Suivis, Envoyés, Brouillons, Tous les messages, Spam, Corbeille | `GET /mail/folders`, `GET /mail/threads?folder_id=` | T06 | livré | dossiers standard + vues virtuelles `starred`/`all-mail` ; Programmés (T14) et En attente (T15) à venir |
+| Vues de dossiers | [1] | Réception, Suivis, Envoyés, Brouillons, Tous les messages, Spam, Corbeille | `GET /mail/folders`, `GET /mail/threads?folder_id=` | T06 | livré | dossiers standard + vues virtuelles `starred`/`all-mail`/`scheduled` (Programmés, T14, mono-boîte) ; En attente (T15) à venir |
 | Vue unifiée 3 adresses | [1] | Repère de compte sur chaque ligne, tri global stable, provenance conservée | `?mailbox_id=all` | T06 | livré | `thread_id` préfixé `mailbox_id:`, départage stable `(-date, mailbox_id)`, pagination unifiée |
 | Indisponibilité partielle | [1] | Une adresse en panne ne bloque pas la liste ; signalée, reprise possible | `?mailbox_id=all` → `unavailable[]` | T06 | livré | bandeau front avec adresse + « Réessayer » ; mono-boîte en échec ⇒ erreur HTTP |
 | Fils vs messages | contrat §5 | `total` = fils ; `message_count` = messages du fil | `GET /mail/threads` | T06 | livré | distinction exposée au contrat §5 |
@@ -741,7 +775,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Brouillons | contrat §5 | Identifiant stable, sauvegarde au rythme du contrat, états « enregistrement/enregistré/à reprendre », reprise après rechargement | `POST /mail/drafts` | T11 | livré | copie locale récupérable séparée de la version serveur (`localStorage`, TTL 7 j, purge à l'envoi), enregistrements sérialisés + jeton d'ordre, tentative immédiate à la réduction/fermeture, envoi qui attend la sauvegarde en vol ; conflit (409) → « à reprendre » |
 | Pièces jointes | contrat §5 | Upload (multi-fichiers, glisser-déposer), retrait, progression, annulation/reprise, aperçu (image/PDF/texte), téléchargement, images incorporées, limites fichier/total | `POST/GET /mail/attachments`, `inline_ids` | T12 | livré | dépôt asynchrone (progression réelle, annulation/reprise), aperçu sûr en surcouche, téléchargement authentifié, `cid:` résolu au fil, 413 nommant la limite, envoi qui attend les dépôts |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | livré | `client_key` + trace `Message-ID`, réconciliation avant resoumission ; DSN reporté (T20) |
-| Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
+| Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | `EmailSubmission/set` (`HOLDFOR`/`HOLDUNTIL`) | T14 | livré | mise en attente **native** Stalwart (FUTURERELEASE, `maxDelayedSend` 30 j) : retenue réelle côté serveur, pas de worker ni migration ; vue « Programmés » mono-boîte |
 | Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
 | Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | — |
 | Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` | T17 | dépendance ouverte | capacité disponible, UI à concevoir |
@@ -888,4 +922,22 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   des images incorporées). Harnais de test raccordé à `http_client` (le GET de téléchargement
   ouvre son propre client) ; `python-multipart` ajouté aux dépendances. Tests : 13 intégration T12
   dans `test_mail.py` (72 passés) ; suite complète 132 passés, 1 ignoré ; `npm run build` vert.
+- **2026-12-09 (T13)** : envoi unique et état honnête (§5.12). `client_key` obligatoire → trace
+  durable `Message-ID = <client_key@domaine>` posée à la création (`header:Message-ID:asMessageIds`) ;
+  réconciliation `Email/query` (filtre `header:Message-ID`) **avant toute** resoumission (jamais de
+  seconde remise) ; envois d'une même intention sérialisés (`pg_advisory_xact_lock`) ; états
+  `saved`/`sending`/**`accepted` (201)**/`error`/**`uncertain` (202)**. Front : `newClientKey()`,
+  garde `sendTrackers` (anti double-clic), état incertain visible + « Revérifier l'envoi »,
+  `clientKey` persisté (`lib/drafts.js`). DSN (rejet ultérieur du relais) documenté, suivi reporté T20.
+  Tests : 6 intégration T13.
+- **2026-12-09 (T14)** : annuler ou programmer un envoi (§5.13). Mise en attente **native** Stalwart
+  (`EmailSubmission/set` + `HOLDFOR`/`HOLDUNTIL`, extension `FUTURERELEASE`, `maxDelayedSend` 30 j) :
+  la remise est **réellement retenue côté serveur**, sans worker ni migration (`db/init.sql` gelé).
+  `POST /mail/send` accepte `undo_delay` (5/10/20/30 s) **ou** `send_at` (fuseau explicite, exclusifs)
+  → **201 `scheduled`** ; `GET /mail/scheduled` (mono-boîte, tri par `send_at`) ; `POST
+  /mail/scheduled/{id}` : `cancel` (→ Brouillons) / `reschedule`, **409** `cannotUnsend` si déjà parti.
+  Vue virtuelle `scheduled` « Programmés ». Front : `ComposeWindow` (barème d'annulation + panneau
+  « Programmer l'envoi »), `ScheduledList.jsx`, `UndoSendToast` (décompte réel + annulation clavier « z »).
+  Idempotence T13 préservée. Tests : 11 intégration T14 ; suite complète 150 passés, 1 ignoré ;
+  `npm run build` vert.
 

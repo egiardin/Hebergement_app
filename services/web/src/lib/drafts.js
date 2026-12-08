@@ -74,6 +74,10 @@ export function saveLocalDraft(compose) {
     // Clé d'idempotence d'envoi : conservée pour qu'une reprise après un
     // rechargement réutilise la **même** intention (pas de seconde remise).
     clientKey: compose.clientKey,
+    // Envoi retenu (T14) : délai d'annulation ou date programmée, conservés pour
+    // que la reprise reparte du même réglage.
+    undoDelay: compose.undoDelay ?? 5,
+    sendAt: compose.sendAt ?? null,
     // Seules les pièces jointes **déposées** sont conservées, sous forme de
     // références : un dépôt en cours (avec son `File`) ne survit pas au
     // rechargement et ne doit pas bloquer la reprise.

@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from email.headerregistry import Address
 from itertools import islice
 from typing import Any
@@ -62,8 +62,13 @@ VIRTUAL_FOLDERS = {
     "starred": "Suivis",
     "all-mail": "Tous les messages",
 }
+# Vues de navigation sans dossier JMAP ni source de fils : « Programmés » liste les
+# envois retenus (T14), servis par une route dédiée (`/scheduled`) et non `/threads`.
+NAV_VIEWS = {"scheduled": "Programmés"}
 # Ordre d'affichage de la navigation : rôles standard et vues virtuelles entrelacés.
-FOLDER_ORDER = ["inbox", "starred", "sent", "drafts", "all-mail", "junk", "trash"]
+FOLDER_ORDER = ["inbox", "starred", "sent", "drafts", "scheduled", "all-mail", "junk", "trash"]
+# Délais d'annulation proposés pour un envoi retenu (secondes) — cf. Gmail.
+UNDO_DELAYS = (5, 10, 20, 30)
 # Commandes métier uniques de la sélection, des menus de ligne/clavier et du fil.
 # `undo` (rétablir l'état antérieur) est traité à part : il porte des états, pas des cibles.
 # `label`/`unlabel` appliquent ou retirent un libellé (`label_id`) sur les cibles.
@@ -130,6 +135,9 @@ JMAP_ERRORS = {
     # Une identité d'envoi absente n'est pas une panne passagère : le réessai ne
     # la fera pas apparaître. On la signale comme un contenu inexploitable.
     "identityMissing": (422, "Aucune identité d’envoi ne correspond à cette adresse."),
+    # L'annulation n'est possible que tant que la remise est en attente : une fois
+    # partie, Stalwart refuse et l'écran l'annonce plutôt que de mentir.
+    "cannotUnsend": (409, "Ce message est déjà parti : il ne peut plus être annulé."),
 }
 
 
@@ -390,6 +398,17 @@ class Compose(StrictBody):
     # Sous-ensemble de `attachment_ids` à insérer dans le corps (`cid:`) plutôt
     # qu'en pièce jointe classique : images incorporées.
     inline_ids: list[StrictStr] = Field(default_factory=list)
+    # Envoi retenu (T14) : soit un délai d'annulation (`undo_delay`, secondes) soit
+    # une date de remise future (`send_at`, ISO 8601 **avec fuseau explicite**).
+    # Les deux sont exclusifs ; aucun des deux ⇒ envoi immédiat (T13).
+    undo_delay: StrictInt | None = None
+    send_at: StrictStr | None = None
+
+
+class ScheduledAction(StrictBody):
+    mailbox_id: StrictInt | StrictStr | None = None
+    action: StrictStr
+    send_at: StrictStr | None = None
 
 
 class MessagePatch(StrictBody):
@@ -628,7 +647,7 @@ async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
             for folder in folders
             if folder.get("role") not in FOLDER_NAMES
         ]
-        return ordered_folders(by_role) + custom
+        return ordered_folders(by_role, scheduled=True) + custom
 
     rows = await mail.rows()
     folder_lists = await parallel(*(mail.folders(mailbox_id) for mailbox_id in rows))
@@ -652,14 +671,24 @@ async def list_folders(request: Request, mail: MailContext = Depends(get_mail)):
     return ordered_folders(standard) + custom
 
 
-def ordered_folders(by_role: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Navigation ordonnée : vues virtuelles (Suivis, Tous les messages) intercalées."""
+def ordered_folders(
+    by_role: dict[str, dict[str, Any]], *, scheduled: bool = False
+) -> list[dict[str, Any]]:
+    """Navigation ordonnée : vues virtuelles (Suivis, Tous les messages) intercalées.
+
+    `scheduled` n'apparaît qu'en vue mono-boîte : « Programmés » est propre à une
+    adresse (une remise est passée pour un compte Stalwart précis), la vue unifiée
+    ne peut pas l'agréger.
+    """
+    views = dict(VIRTUAL_FOLDERS)
+    if scheduled:
+        views.update(NAV_VIEWS)
     result = []
     for role in FOLDER_ORDER:
-        if role in VIRTUAL_FOLDERS:
+        if role in views:
             result.append({
                 "id": role,
-                "name": VIRTUAL_FOLDERS[role],
+                "name": views[role],
                 "role": role,
                 "unread_count": None,
                 "total_count": None,
@@ -1461,6 +1490,59 @@ def uncertain_response(message_id: str) -> JSONResponse:
     )
 
 
+def scheduled_time(value: str) -> str:
+    """Date d'envoi future, **fuseau explicite requis**, normalisée en UTC ISO.
+
+    Un fuseau naïf est refusé : « demain 9 h » n'a de sens qu'avec l'heure du
+    voyageur. La date normalisée (`…Z`) part telle quelle dans `HOLDUNTIL`.
+    """
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise fail(422, "La date d’envoi est invalide.") from exc
+    if moment.tzinfo is None:
+        raise fail(422, "Indique un fuseau horaire explicite pour la date d’envoi.")
+    if moment <= datetime.now(timezone.utc):
+        raise fail(422, "La date d’envoi doit être dans le futur.")
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def held_delivery(body: Compose) -> tuple[int | None, str | None]:
+    """`(hold_for, hold_until)` d'un envoi retenu ; `(None, None)` si immédiat.
+
+    `undo_delay` retient la remise quelques secondes (annulation au clavier) ;
+    `send_at` programme une remise à une date future. Exclusifs l'un de l'autre.
+    """
+    if body.undo_delay is not None and body.send_at is not None:
+        raise fail(422, "Choisis soit un délai d’annulation, soit un envoi programmé.")
+    if body.undo_delay is not None:
+        if body.undo_delay not in UNDO_DELAYS:
+            raise fail(422, "Le délai d’annulation doit valoir 5, 10, 20 ou 30 secondes.")
+        return body.undo_delay, None
+    if body.send_at is not None:
+        return None, scheduled_time(body.send_at)
+    return None, None
+
+
+def scheduled_response(
+    message_id: str,
+    submission: dict[str, Any] | None,
+    *,
+    hold_for: int | None,
+    hold_until: str | None,
+) -> dict[str, Any]:
+    """État d'un envoi **retenu côté serveur** : remise différée et encore annulable."""
+    submission = submission or {}
+    return {
+        "message_id": message_id,
+        "status": "scheduled",
+        "submission_id": submission.get("id"),
+        "send_at": submission.get("sendAt") or hold_until,
+        "can_cancel": (submission.get("undoStatus") or "pending") == "pending",
+        "delay_seconds": hold_for if hold_until is None else None,
+    }
+
+
 async def reconcile_submission(
     client: JMAPClient,
     known: dict[str, Any],
@@ -1492,7 +1574,7 @@ async def write_message(
     files: list[UploadFile],
     *,
     send: bool,
-) -> dict[str, str] | JSONResponse:
+) -> dict[str, Any] | JSONResponse:
     mailbox_id = mailbox_selector(request, body.mailbox_id, unified=False)
     if send and not (body.to or body.cc or body.bcc):
         raise fail(422, "Indique au moins un destinataire.")
@@ -1515,6 +1597,9 @@ async def write_message(
     if drafts is None or (send and sent is None):
         raise fail(502, "Stalwart doit fournir les dossiers Brouillons et Envoyés pour cette opération.")
     identity_id = await client.identity_id(row["address"]) if send else None
+    # Envoi retenu (T14) : délai d'annulation ou date programmée. Un envoi immédiat
+    # rend `(None, None)` — le chemin T13 reste inchangé.
+    hold_for, hold_until = held_delivery(body) if send else (None, None)
     # Trace durable de l'intention d'envoi : le `Message-ID` posé sur le message.
     trace = sending_message_id(body.client_key, row["address"]) if send else None
     # Le verrou sérialise une même intention (double clic, double onglet) : deux
@@ -1568,9 +1653,17 @@ async def write_message(
             message["header:Message-ID:asMessageIds"] = [trace]
         new_id = await client.create_draft(message, if_in_state=state)
 
+        submission = None
         if send:
             try:
-                await client.submit(new_id, identity_id, sent["id"])
+                submission = await client.submit(
+                    new_id,
+                    identity_id,
+                    sent["id"],
+                    from_address=row["address"],
+                    hold_for=hold_for,
+                    hold_until=hold_until,
+                )
             except JMAPError as exc:
                 if exc.uncertain:
                     # Soumission non confirmée : on garde le message et sa trace,
@@ -1583,7 +1676,11 @@ async def write_message(
             await client.discard_draft(body.draft_id)
 
     if send:
-        return {"message_id": new_id, "status": "accepted"}
+        if hold_for is None and hold_until is None:
+            return {"message_id": new_id, "status": "accepted"}
+        return scheduled_response(
+            new_id, submission, hold_for=hold_for, hold_until=hold_until
+        )
     return {"draft_id": new_id, "status": "saved"}
 
 
@@ -1612,6 +1709,93 @@ async def send_message(request: Request, mail: MailContext = Depends(get_mail)):
 @router.post("/drafts")
 async def save_draft(request: Request, mail: MailContext = Depends(get_mail)):
     return await compose_request(request, mail, send=False)
+
+
+@router.get("/scheduled")
+async def list_scheduled(request: Request, mail: MailContext = Depends(get_mail)):
+    """Envois **retenus** de la boîte : programmés ou dans leur délai d'annulation (T14).
+
+    Une seule adresse à la fois : une remise est propre à un compte Stalwart.
+    """
+    selector = mailbox_selector(request, unified=False)
+    client = await mail.client(selector)
+    submissions = await client.pending_submissions()
+    if not submissions:
+        return {"items": []}
+    email_ids = [item["emailId"] for item in submissions if item.get("emailId")]
+    messages = await client.emails(
+        email_ids, ["id", "threadId", "subject", "to", "receivedAt"]
+    )
+    items = []
+    for submission in submissions:
+        message = messages.get(submission.get("emailId")) or {}
+        items.append({
+            "submission_id": submission["id"],
+            "message_id": submission.get("emailId"),
+            "thread_id": submission.get("threadId") or message.get("threadId"),
+            "subject": message.get("subject") or "",
+            "to": addresses(message.get("to")),
+            "send_at": submission.get("sendAt"),
+            "can_cancel": (submission.get("undoStatus") or "pending") == "pending",
+        })
+    items.sort(key=lambda item: item.get("send_at") or "")
+    return {"items": items}
+
+
+@router.post("/scheduled/{submission_id}")
+async def act_on_scheduled(
+    submission_id: str,
+    body: ScheduledAction,
+    request: Request,
+    mail: MailContext = Depends(get_mail),
+):
+    """Annule ou replanifie un envoi retenu (T14).
+
+    `cancel` annule la remise et **replace le message dans Brouillons** (il redevient
+    modifiable) ; `reschedule` annule puis recrée la remise à la nouvelle date.
+    L'annulation n'est offerte que tant que la remise est en attente : une fois
+    partie, Stalwart répond `cannotUnsend` et l'écran l'annonce (**409**).
+    """
+    selector = mailbox_selector(request, body.mailbox_id, unified=False)
+    client = await mail.client(selector)
+    target = jmap_id(submission_id)
+    submissions = {item["id"]: item for item in await client.pending_submissions()}
+    submission = submissions.get(target)
+    if submission is None:
+        raise fail(404, "Cet envoi programmé est introuvable.")
+    email_id = submission.get("emailId")
+    if not isinstance(email_id, str):
+        raise JMAPError("invalidResponse")
+
+    if body.action == "cancel":
+        await client.cancel_submission(target)
+        drafts = role_folder(await mail.folders(selector), "drafts")
+        if drafts is None:
+            raise fail(502, "Stalwart doit fournir le dossier Brouillons pour cette opération.")
+        await client.patch_email(
+            email_id, {"mailboxIds": {drafts["id"]: True}, "keywords/$draft": True}
+        )
+        return {"message_id": email_id, "status": "canceled"}
+
+    if body.action == "reschedule":
+        if body.send_at is None:
+            raise fail(422, "Indique la nouvelle date d’envoi.")
+        hold_until = scheduled_time(body.send_at)
+        row = await mail.row(selector)
+        sent = role_folder(await mail.folders(selector), "sent")
+        if sent is None:
+            raise fail(502, "Stalwart doit fournir le dossier Envoyés pour cette opération.")
+        await client.cancel_submission(target)
+        created = await client.submit(
+            email_id,
+            await client.identity_id(row["address"]),
+            sent["id"],
+            from_address=row["address"],
+            hold_until=hold_until,
+        )
+        return scheduled_response(email_id, created, hold_for=None, hold_until=hold_until)
+
+    raise fail(422, "Action d’envoi programmé inconnue.")
 
 
 @router.patch("/messages/{message_id}", status_code=204)

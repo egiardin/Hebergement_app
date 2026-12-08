@@ -24,6 +24,35 @@ FOLDER_PROPERTIES = [
     "id", "name", "role", "parentId", "unreadEmails", "totalEmails",
 ]
 
+SUBMISSION_PROPERTIES = [
+    "id", "identityId", "emailId", "threadId", "sendAt", "undoStatus", "envelope",
+]
+
+
+def submission_envelope(
+    address: str | None,
+    *,
+    hold_for: int | None = None,
+    hold_until: str | None = None,
+) -> dict[str, Any] | None:
+    """`envelope` d'une soumission retenue (RFC 4865 FUTURERELEASE).
+
+    La mise en attente passe par les paramètres SMTP de `mailFrom` : `HOLDUNTIL`
+    (date UTC) ou `HOLDFOR` (secondes). Une `sendAt` en propriété de premier
+    niveau de `EmailSubmission/set` serait rejetée par Stalwart
+    (`invalidProperties`). Aucun des deux ⇒ envoi immédiat, `None`.
+    """
+    if hold_until is None and hold_for is None:
+        return None
+    if not address:
+        raise JMAPError("invalidProperties")
+    parameters = (
+        {"HOLDUNTIL": hold_until}
+        if hold_until is not None
+        else {"HOLDFOR": str(hold_for)}
+    )
+    return {"mailFrom": {"email": address, "parameters": parameters}}
+
 
 class JMAPError(Exception):
     def __init__(self, kind: str, *, uncertain: bool = False):
@@ -483,18 +512,34 @@ class JMAPClient:
         raise JMAPError("identityMissing")
 
     async def submit(
-        self, message_id: str, identity_id: str, sent_folder_id: str
-    ) -> None:
+        self,
+        message_id: str,
+        identity_id: str,
+        sent_folder_id: str,
+        *,
+        from_address: str | None = None,
+        hold_for: int | None = None,
+        hold_until: str | None = None,
+    ) -> dict[str, Any]:
+        """Soumet un message ; renvoie la soumission créée (`id`, `sendAt`, `undoStatus`).
+
+        `hold_for`/`hold_until` retiennent la remise côté serveur (T14) : la
+        soumission reste `pending` jusqu'à l'échéance et peut être annulée.
+        """
+        submission: dict[str, Any] = {
+            "identityId": identity_id,
+            "emailId": message_id,
+        }
+        envelope = submission_envelope(
+            from_address, hold_for=hold_for, hold_until=hold_until
+        )
+        if envelope is not None:
+            submission["envelope"] = envelope
         try:
             result, follow_ups = await self._call(
                 "EmailSubmission/set",
                 {
-                    "create": {
-                        "submission": {
-                            "identityId": identity_id,
-                            "emailId": message_id,
-                        },
-                    },
+                    "create": {"submission": submission},
                     "onSuccessUpdateEmail": {
                         "#submission": {
                             "mailboxIds": {sent_folder_id: True},
@@ -505,7 +550,7 @@ class JMAPClient:
                 },
                 submission=True,
             )
-            self._set_item(result, "created", "submission")
+            created = self._set_item(result, "created", "submission")
         except JMAPError as exc:
             if exc.uncertain:
                 raise JMAPError("submissionUncertain", uncertain=True) from exc
@@ -514,14 +559,44 @@ class JMAPClient:
         # Une soumission acceptée ne doit pas être rejouée si le rangement échoue.
         for follow_up in follow_ups:
             if isinstance(follow_up, list) and len(follow_up) == 3:
-                name, result, _ = follow_up
+                name, response, _ = follow_up
                 if (
                     name == "Email/set"
-                    and isinstance(result, dict)
-                    and message_id in (result.get("updated") or {})
+                    and isinstance(response, dict)
+                    and message_id in (response.get("updated") or {})
                 ):
-                    return
+                    return created
         logger.warning("Message soumis, rangement dans Envoyés non confirmé")
+        return created
+
+    async def submission(self, method: str, **arguments: Any) -> dict[str, Any]:
+        """Appel JMAP dans la capacité `submission` (`EmailSubmission/*`)."""
+        result, _ = await self._call(method, arguments, submission=True)
+        return result
+
+    async def pending_submissions(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Soumissions encore **en attente** (`undoStatus: pending`) — envois retenus.
+
+        `EmailSubmission/query` ne trie pas par `sendAt` (`unsupportedSort`) : la
+        liste est rendue telle quelle et triée par l'appelant.
+        """
+        query = await self.submission(
+            "EmailSubmission/query", filter={"undoStatus": "pending"}, limit=limit
+        )
+        ids = [item for item in (query.get("ids") or []) if isinstance(item, str)]
+        if not ids:
+            return []
+        result = await self.submission(
+            "EmailSubmission/get", ids=ids, properties=SUBMISSION_PROPERTIES
+        )
+        return [item for item in (result.get("list") or []) if isinstance(item, dict)]
+
+    async def cancel_submission(self, submission_id: str) -> dict[str, Any]:
+        """Annule une remise encore en attente ; `cannotUnsend` si elle est partie."""
+        result = await self.submission(
+            "EmailSubmission/set", update={submission_id: {"undoStatus": "canceled"}}
+        )
+        return self._set_item(result, "updated", submission_id)
 
     async def upload(
         self, content: AsyncIterable[bytes], media_type: str, size: int | None

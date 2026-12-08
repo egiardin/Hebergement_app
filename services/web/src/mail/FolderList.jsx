@@ -8,6 +8,7 @@ const ROLE_ICON = {
   starred: Icon.Star,
   sent: Icon.Send,
   drafts: Icon.Draft,
+  scheduled: Icon.Clock,
   "all-mail": Icon.AllMail,
   trash: Icon.Trash,
   junk: Icon.Archive,

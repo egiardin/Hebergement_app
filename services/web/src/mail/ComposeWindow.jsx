@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
 import { previewKind } from "../lib/attachments.js";
-import { formatSize } from "../lib/format.js";
+import { formatSize, fullDate } from "../lib/format.js";
 import { htmlToText } from "../lib/sanitize.js";
 import { textToHtml } from "../lib/compose.js";
 import AttachmentPreview from "./AttachmentPreview.jsx";
@@ -23,6 +23,116 @@ function escapeAttr(value) {
 /** Un fichier déposé est une image incorporable si son type MIME l'annonce. */
 function isImageFile(file) {
   return (file?.type || "").startsWith("image/");
+}
+
+/** `YYYY-MM-DDTHH:mm` (heure locale) d'un `Date`, pour un champ `datetime-local`. */
+function localInputValue(date) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  );
+}
+
+/** Créneau de repli : dans une heure, arrondi à la minute. */
+function defaultScheduleValue() {
+  const slot = new Date(Date.now() + 60 * 60 * 1000);
+  slot.setSeconds(0, 0);
+  return localInputValue(slot);
+}
+
+/** Ce soir à l'heure dite (demain si l'heure est déjà passée). */
+function tonight(hour = 18) {
+  const now = new Date();
+  const date = new Date(now);
+  date.setHours(hour, 0, 0, 0);
+  if (date <= now) date.setDate(date.getDate() + 1);
+  return date;
+}
+
+/** Demain à l'heure dite. */
+function tomorrow(hour = 8) {
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
+  date.setHours(hour, 0, 0, 0);
+  return date;
+}
+
+/** Lundi suivant à l'heure dite. */
+function nextMonday(hour = 8) {
+  const now = new Date();
+  const date = new Date(now);
+  date.setDate(now.getDate() + (((1 - now.getDay() + 7) % 7) || 7));
+  date.setHours(hour, 0, 0, 0);
+  return date;
+}
+
+/**
+ * Choix d'une date d'envoi différé. La saisie locale est convertie en instant à
+ * fuseau explicite (`toISOString` → UTC `…Z`) : le contrat refuse une heure
+ * « flottante ».
+ */
+function SchedulePanel({ compose, onClose }) {
+  const { updateCompose } = useMail();
+  const [value, setValue] = useState(defaultScheduleValue);
+
+  const apply = (date) => {
+    updateCompose(compose.id, { sendAt: date.toISOString() });
+    onClose();
+  };
+  const submit = () => {
+    const date = new Date(value);
+    if (!Number.isNaN(date.getTime())) apply(date);
+  };
+  const presets = [
+    { label: "Ce soir 18 h", at: tonight() },
+    { label: "Demain 8 h", at: tomorrow() },
+    { label: "Lundi 8 h", at: nextMonday() },
+  ];
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b border-line bg-cream px-4 py-2">
+      <label className="flex items-center gap-2 text-[11px] font-bold text-muted">
+        Date et heure
+        <input
+          type="datetime-local"
+          value={value}
+          min={localInputValue(new Date())}
+          onChange={(event) => setValue(event.target.value)}
+          className="rounded-input border border-border-input bg-white px-2 py-1 text-xs text-ink outline-none focus:border-forest"
+        />
+      </label>
+      <button
+        type="button"
+        onClick={submit}
+        disabled={!value}
+        className="rounded-full bg-forest px-3 py-1 text-xs font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+      >
+        Programmer
+      </button>
+      {presets.map((preset) => (
+        <button
+          key={preset.label}
+          type="button"
+          onClick={() => apply(preset.at)}
+          className="rounded-full border border-border-input px-3 py-1 text-[11px] font-bold text-ink transition hover:border-forest hover:text-forest"
+        >
+          {preset.label}
+        </button>
+      ))}
+      <button
+        type="button"
+        onClick={onClose}
+        className="text-xs font-bold text-muted hover:text-ink"
+      >
+        Fermer
+      </button>
+      <p className="w-full text-[10px] text-muted">
+        L’heure saisie est celle de ton fuseau : elle part avec son décalage, jamais
+        comme une heure flottante.
+      </p>
+    </div>
+  );
 }
 
 function Field({ label, value, onChange, placeholder, type = "text" }) {
@@ -78,6 +188,7 @@ export default function ComposeWindow({ compose }) {
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [preview, setPreview] = useState(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
 
   // Éditeur non contrôlé : on n'écrit dans le DOM qu'au montage (ou au changement
   // de mode) pour préserver le curseur.
@@ -510,44 +621,90 @@ export default function ComposeWindow({ compose }) {
         )}
       </div>
 
-      <footer className="flex items-center gap-3 border-t border-line px-4 py-3">
-        <Button onClick={onSend} disabled={sending}>
-          <Icon.Send size={16} />
-          {sending ? "Envoi…" : "Envoyer"}
-        </Button>
-        <button
-          type="button"
-          onClick={onSave}
-          className="text-xs font-bold text-muted hover:text-forest"
-        >
-          Enregistrer le brouillon
-        </button>
+      <footer className="flex flex-col gap-2 border-t border-line px-4 py-3">
+        {scheduleOpen ? (
+          <SchedulePanel compose={compose} onClose={() => setScheduleOpen(false)} />
+        ) : null}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button onClick={onSend} disabled={sending}>
+            <Icon.Send size={16} />
+            {sending ? "Envoi…" : compose.sendAt ? "Programmer" : "Envoyer"}
+          </Button>
+          {compose.sendAt ? (
+            <span className="flex items-center gap-2 text-xs font-bold text-forest-dark">
+              <Icon.Clock size={14} />
+              Envoi programmé {fullDate(compose.sendAt)}
+              <button
+                type="button"
+                onClick={() => updateCompose(compose.id, { sendAt: null })}
+                className="font-bold text-muted hover:text-ink"
+              >
+                Envoyer maintenant
+              </button>
+            </span>
+          ) : (
+            <>
+              <label className="flex items-center gap-1.5 text-xs font-bold text-muted">
+                <Icon.Clock size={14} />
+                Annuler après
+                <select
+                  value={compose.undoDelay ?? 5}
+                  onChange={(event) =>
+                    updateCompose(compose.id, { undoDelay: Number(event.target.value) })
+                  }
+                  className="rounded-input border border-border-input bg-white px-1.5 py-1 text-xs text-ink outline-none focus:border-forest"
+                >
+                  {[5, 10, 20, 30].map((seconds) => (
+                    <option key={seconds} value={seconds}>
+                      {seconds} s
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => setScheduleOpen((value) => !value)}
+                aria-expanded={scheduleOpen}
+                className="text-xs font-bold text-muted hover:text-forest"
+              >
+                Programmer l’envoi
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onSave}
+            className="text-xs font-bold text-muted hover:text-forest"
+          >
+            Enregistrer le brouillon
+          </button>
 
-        <span className="ml-auto flex items-center gap-2 text-[11px] text-muted">
-          {compose.status === "saving" ? <span>Enregistrement…</span> : null}
-          {compose.status === "saved" ? <span>Enregistré</span> : null}
-          {compose.status === "conflict" ? <span>{compose.error}</span> : null}
-          {compose.status === "conflict" ? (
-            <button
-              type="button"
-              onClick={onSave}
-              className="font-bold text-forest hover:underline"
-            >
-              Reprendre
-            </button>
-          ) : null}
-          {compose.status === "error" ? <span>{compose.error}</span> : null}
-          {compose.status === "uncertain" ? <span>{compose.error}</span> : null}
-          {compose.status === "uncertain" ? (
-            <button
-              type="button"
-              onClick={onSend}
-              className="font-bold text-forest hover:underline"
-            >
-              Revérifier l’envoi
-            </button>
-          ) : null}
-        </span>
+          <span className="ml-auto flex items-center gap-2 text-[11px] text-muted">
+            {compose.status === "saving" ? <span>Enregistrement…</span> : null}
+            {compose.status === "saved" ? <span>Enregistré</span> : null}
+            {compose.status === "conflict" ? <span>{compose.error}</span> : null}
+            {compose.status === "conflict" ? (
+              <button
+                type="button"
+                onClick={onSave}
+                className="font-bold text-forest hover:underline"
+              >
+                Reprendre
+              </button>
+            ) : null}
+            {compose.status === "error" ? <span>{compose.error}</span> : null}
+            {compose.status === "uncertain" ? <span>{compose.error}</span> : null}
+            {compose.status === "uncertain" ? (
+              <button
+                type="button"
+                onClick={onSend}
+                className="font-bold text-forest hover:underline"
+              >
+                Revérifier l’envoi
+              </button>
+            ) : null}
+          </span>
+        </div>
       </footer>
 
       {preview ? (

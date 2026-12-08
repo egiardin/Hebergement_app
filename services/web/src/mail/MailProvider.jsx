@@ -82,6 +82,10 @@ function emptyCompose(mailboxId) {
     // Clé d'idempotence **stable par intention d'envoi** : elle identifie cet
     // envoi côté serveur et empêche une seconde remise en cas de rejeu.
     clientKey: newClientKey(),
+    // Envoi retenu côté serveur (T14) : délai d'annulation en secondes (5 par
+    // défaut) ou date programmée (`sendAt`, ISO avec fuseau). Exclusifs.
+    undoDelay: 5,
+    sendAt: null,
     attachments: [],
     status: "idle",
     error: "",
@@ -188,6 +192,11 @@ export function MailProvider({ children }) {
   const [selection, setSelection] = useState([]);
   const [undo, setUndo] = useState(null);
   const [report, setReport] = useState(null);
+  // Envois **retenus** de la boîte (vue « Programmés », T14) et confirmation
+  // transitoire d'un envoi différé (annulation au clavier pendant le délai).
+  const [scheduled, setScheduled] = useState({ items: [] });
+  const [loadingScheduled, setLoadingScheduled] = useState(false);
+  const [undoToast, setUndoToast] = useState(null);
   const accountsRequested = useRef(false);
 
   // --- Navigation dérivée de l'URL -----------------------------------------
@@ -197,6 +206,9 @@ export function MailProvider({ children }) {
   const query = searchParams.get("q") || "";
   const threadParam = searchParams.get("thread") || null;
   const page = Math.max(1, Number(searchParams.get("page")) || 1);
+  // Vue virtuelle « Programmés » (T14) : elle n'a pas de listing de conversations
+  // (les envois retenus viennent de `/mail/scheduled`), seulement en mono-boîte.
+  const scheduledView = activeFolderId === "scheduled";
 
   const mailboxSegment = activeMailboxId === "all" ? "all" : String(activeMailboxId);
 
@@ -287,7 +299,7 @@ export function MailProvider({ children }) {
 
   // Conversations de la portée courante.
   useEffect(() => {
-    if (activeMailboxId === null || !activeFolderId) return undefined;
+    if (activeMailboxId === null || !activeFolderId || scheduledView) return undefined;
     let active = true;
     (async () => {
       setLoadingThreads(true);
@@ -311,7 +323,7 @@ export function MailProvider({ children }) {
     return () => {
       active = false;
     };
-  }, [activeMailboxId, activeFolderId, query, page, reloadToken]);
+  }, [activeMailboxId, activeFolderId, scheduledView, query, page, reloadToken]);
 
   // La sélection appartient à la portée affichée : changer de dossier, de
   // recherche ou de page la vide, pour ne jamais agir sur des lignes invisibles.
@@ -410,6 +422,72 @@ export function MailProvider({ children }) {
   );
 
   const refresh = useCallback(() => setReloadToken((token) => token + 1), []);
+
+  // --- Envois programmés / différés (T14) ----------------------------------
+  // Une remise est propre à une adresse : la vue n'existe qu'en mono-boîte.
+  const loadScheduled = useCallback(async () => {
+    if (activeMailboxId === null || activeMailboxId === "all") {
+      setScheduled({ items: [] });
+      return;
+    }
+    setLoadingScheduled(true);
+    setError("");
+    try {
+      const result = await api.get(`/mail/scheduled?mailbox_id=${activeMailboxId}`);
+      setScheduled(result);
+    } catch (failure) {
+      setError(failure?.detail || "Impossible de charger les envois programmés.");
+    } finally {
+      setLoadingScheduled(false);
+    }
+  }, [activeMailboxId]);
+
+  /** Annule une remise retenue : le message **revient dans Brouillons**. */
+  const cancelScheduledSend = useCallback(async (mailboxId, submissionId) => {
+    setError("");
+    try {
+      await api.post(`/mail/scheduled/${encodeURIComponent(submissionId)}`, {
+        mailbox_id: mailboxId,
+        action: "cancel",
+      });
+      setUndoToast(null);
+      setReloadToken((token) => token + 1);
+      return true;
+    } catch (failure) {
+      setError(failure?.detail || "Cet envoi n’a pas pu être annulé.");
+      setUndoToast(null);
+      return false;
+    }
+  }, []);
+
+  /** Replanifie un envoi retenu à une nouvelle date (fuseau explicite côté API). */
+  const rescheduleScheduled = useCallback(
+    async (mailboxId, submissionId, sendAt) => {
+      setError("");
+      try {
+        await api.post(`/mail/scheduled/${encodeURIComponent(submissionId)}`, {
+          mailbox_id: mailboxId,
+          action: "reschedule",
+          send_at: sendAt,
+        });
+        await loadScheduled();
+        return true;
+      } catch (failure) {
+        setError(failure?.detail || "Cet envoi n’a pas pu être replanifié.");
+        return false;
+      }
+    },
+    [loadScheduled]
+  );
+
+  const dismissUndoToast = useCallback(() => setUndoToast(null), []);
+
+  // Chargement des envois retenus dès que la vue « Programmés » est ouverte.
+  useEffect(() => {
+    if (!scheduledView) return undefined;
+    loadScheduled();
+    return undefined;
+  }, [scheduledView, loadScheduled, reloadToken]);
 
   const patchMessage = useCallback(
     async (messageId, patch) => {
@@ -684,7 +762,7 @@ export function MailProvider({ children }) {
    */
   const composePayload = (compose) => {
     const ready = (compose.attachments || []).filter(attachmentReady);
-    return {
+    const payload = {
       mailbox_id: compose.mailboxId,
       to: parseRecipients(compose.to),
       cc: parseRecipients(compose.cc),
@@ -700,6 +778,11 @@ export function MailProvider({ children }) {
       attachment_ids: ready.map((item) => item.blob_id ?? item.blobId),
       inline_ids: ready.filter((item) => item.cid && item.blob_id).map((item) => item.blob_id),
     };
+    // Envoi retenu (T14) : date programmée **ou** délai d'annulation, jamais les
+    // deux (le serveur le refuserait). Absents ⇒ envoi immédiat (T13).
+    if (compose.sendAt) payload.send_at = compose.sendAt;
+    else payload.undo_delay = compose.undoDelay ?? 5;
+    return payload;
   };
 
   /**
@@ -828,6 +911,18 @@ export function MailProvider({ children }) {
           clearLocalDraft(id);
           removeCompose(id);
           setReloadToken((token) => token + 1);
+          // Envoi **retenu** (T14) : la remise est différée côté serveur ; on
+          // propose l'annonce au clavier (annulation) sans mentir sur l'état.
+          if (result && result.status === "scheduled") {
+            setUndoToast({
+              submissionId: result.submission_id,
+              mailboxId: compose.mailboxId,
+              subject: compose.subject,
+              sendAt: result.send_at,
+              delaySeconds: result.delay_seconds ?? null,
+              canCancel: result.can_cancel !== false,
+            });
+          }
           return true;
         } catch (failure) {
           updateCompose(id, {
@@ -1015,6 +1110,8 @@ export function MailProvider({ children }) {
           inReplyTo: entry.inReplyTo ?? null,
           draftId: entry.draftId ?? null,
           clientKey: entry.clientKey || newClientKey(),
+          undoDelay: entry.undoDelay ?? 5,
+          sendAt: entry.sendAt ?? null,
           attachments: (entry.attachments || []).map(asAttachment),
           status: "idle",
           error: "",
@@ -1052,6 +1149,10 @@ export function MailProvider({ children }) {
       selection,
       undo,
       report,
+      scheduled,
+      loadingScheduled,
+      scheduledView,
+      undoToast,
       selectMailbox,
       selectFolder,
       openThread,
@@ -1078,6 +1179,10 @@ export function MailProvider({ children }) {
       cancelAttachment,
       retryAttachment,
       removeAttachment,
+      loadScheduled,
+      cancelScheduledSend,
+      rescheduleScheduled,
+      dismissUndoToast,
     }),
     [
       accounts,
@@ -1098,6 +1203,10 @@ export function MailProvider({ children }) {
       selection,
       undo,
       report,
+      scheduled,
+      loadingScheduled,
+      scheduledView,
+      undoToast,
       selectMailbox,
       selectFolder,
       openThread,
@@ -1124,6 +1233,10 @@ export function MailProvider({ children }) {
       cancelAttachment,
       retryAttachment,
       removeAttachment,
+      loadScheduled,
+      cancelScheduledSend,
+      rescheduleScheduled,
+      dismissUndoToast,
     ]
   );
 
