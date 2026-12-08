@@ -289,7 +289,9 @@ class JMAPClient:
             arguments.update(
                 fetchTextBodyValues=True,
                 fetchHTMLBodyValues=True,
-                bodyProperties=["partId", "blobId", "name", "type", "size"],
+                bodyProperties=[
+                    "partId", "blobId", "name", "type", "size", "cid", "disposition",
+                ],
             )
         return await self._get("Email/get", ids, **arguments)
 

@@ -71,7 +71,22 @@ export function saveLocalDraft(compose) {
     htmlBody: compose.htmlBody,
     inReplyTo: compose.inReplyTo,
     draftId: compose.draftId,
-    attachments: compose.attachments,
+    // Seules les pièces jointes **déposées** sont conservées, sous forme de
+    // références : un dépôt en cours (avec son `File`) ne survit pas au
+    // rechargement et ne doit pas bloquer la reprise.
+    attachments: (compose.attachments || [])
+      .filter((item) => !item.status || item.status === "done")
+      .map((item) => ({
+        key: item.key,
+        name: item.name,
+        size: item.size,
+        type: item.type,
+        blob_id: item.blob_id,
+        blobId: item.blobId,
+        cid: item.cid || null,
+        inline: Boolean(item.inline),
+        status: "done",
+      })),
     textMode: compose.textMode,
     savedAt: Date.now(),
   };

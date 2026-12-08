@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import Avatar from "../components/Avatar.jsx";
 import Icon from "../components/Icon.jsx";
+import { cidToken, downloadAttachment, fetchAttachment, previewKind } from "../lib/attachments.js";
 import { displayName, fullDate, formatSize, listDate, recipientsLabel } from "../lib/format.js";
 import {
   quoteForward,
@@ -10,38 +11,102 @@ import {
   replySubject,
 } from "../lib/compose.js";
 import { collapseQuotes, countRemoteImages, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
+import AttachmentPreview from "./AttachmentPreview.jsx";
 import { useMail } from "./MailProvider.jsx";
 
 const BODY_CLASS =
   "px-4 pb-3 text-sm leading-relaxed text-ink [&_a]:text-forest [&_a]:underline [&_img]:max-w-full [&_img[data-blocked-remote]]:hidden";
 
-function Attachment({ file, mailboxId }) {
-  const href = `/api/mail/attachments/${encodeURIComponent(file.blob_id)}?mailbox_id=${mailboxId}`;
+/**
+ * Pièce jointe d'un message : téléchargement par le flux authentifié (l'API
+ * exige l'en-tête `Authorization`, qu'une simple balise `<a download>` ne peut
+ * pas porter) et aperçu pour les formats sûrs.
+ */
+function Attachment({ file, mailboxId, onPreview }) {
+  const kind = previewKind(file.type);
+  const download = () => downloadAttachment(file.blob_id, mailboxId, file.name).catch(() => {});
   return (
-    <a
-      href={href}
-      className="flex items-center gap-2 rounded-input border border-line bg-white px-3 py-2 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
-      download={file.name}
-    >
-      <Icon.Attach size={16} />
-      <span className="truncate">{file.name}</span>
-      <span className="text-muted">{formatSize(file.size)}</span>
-    </a>
+    <div className="flex items-center gap-2 rounded-input border border-line bg-white px-3 py-2 text-xs font-bold text-ink">
+      <Icon.Attach size={16} className="flex-none text-muted" />
+      <span className="min-w-0 flex-1 truncate" title={file.name}>
+        {file.name}
+      </span>
+      <span className="flex-none text-muted">{formatSize(file.size)}</span>
+      {kind ? (
+        <button
+          type="button"
+          onClick={onPreview}
+          className="flex-none text-forest transition hover:underline"
+        >
+          Aperçu
+        </button>
+      ) : null}
+      <button
+        type="button"
+        onClick={download}
+        title="Télécharger"
+        aria-label={`Télécharger ${file.name}`}
+        className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
+      >
+        <Icon.Download size={15} />
+      </button>
+    </div>
   );
 }
 
 /** Message déplié : en-têtes détaillés, corps HTML assaini (citations repliées) ou texte. */
 function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyAll, onForward }) {
   const [imagesShown, setImagesShown] = useState(false);
+  const [previewFile, setPreviewFile] = useState(null);
+  // Images incorporées (`cid:`) du corps, résolues en URL d'objet locales via le
+  // flux authentifié. Tant qu'une image n'est pas chargée, elle est masquée par
+  // l'assainisseur (pas d'icône brisée).
+  const [inlineUrls, setInlineUrls] = useState({});
   const remoteImages = useMemo(
     () => countRemoteImages(message.html_body),
     [message.html_body]
   );
   const body = useMemo(
-    () => collapseQuotes(sanitizeHtml(message.html_body || "<p></p>", { allowRemoteImages: imagesShown })),
-    [message.html_body, imagesShown]
+    () =>
+      collapseQuotes(
+        sanitizeHtml(message.html_body || "<p></p>", {
+          allowRemoteImages: imagesShown,
+          inlineImages: inlineUrls,
+        })
+      ),
+    [message.html_body, imagesShown, inlineUrls]
   );
   const text = message.text_body?.trim() || htmlToText(message.html_body);
+
+  useEffect(() => {
+    const inline = (message.attachments || []).filter((file) => file.cid && file.blob_id);
+    if (!inline.length) {
+      setInlineUrls({});
+      return undefined;
+    }
+    let active = true;
+    const created = [];
+    (async () => {
+      const pairs = await Promise.all(
+        inline.map(async (file) => {
+          try {
+            const { blob } = await fetchAttachment(file.blob_id, mailboxId, { inline: true });
+            const url = URL.createObjectURL(blob);
+            created.push(url);
+            return [cidToken(file.cid), url];
+          } catch {
+            return null;
+          }
+        })
+      );
+      if (active) setInlineUrls(Object.fromEntries(pairs.filter(Boolean)));
+    })();
+    return () => {
+      active = false;
+      created.forEach((url) => URL.revokeObjectURL(url));
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [message.id, mailboxId]);
 
   return (
     <article className="overflow-hidden rounded-card border border-line bg-white shadow-card">
@@ -98,7 +163,12 @@ function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyA
       {message.attachments?.length ? (
         <div className="flex flex-wrap gap-2 border-t border-line px-4 py-3">
           {message.attachments.map((file) => (
-            <Attachment key={file.blob_id} file={file} mailboxId={mailboxId} />
+            <Attachment
+              key={file.blob_id}
+              file={file}
+              mailboxId={mailboxId}
+              onPreview={() => setPreviewFile(file)}
+            />
           ))}
         </div>
       ) : null}
@@ -126,6 +196,14 @@ function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyA
           <Icon.Send size={15} /> Transférer
         </button>
       </div>
+
+      {previewFile ? (
+        <AttachmentPreview
+          file={previewFile}
+          mailboxId={mailboxId}
+          onClose={() => setPreviewFile(null)}
+        />
+      ) : null}
     </article>
   );
 }

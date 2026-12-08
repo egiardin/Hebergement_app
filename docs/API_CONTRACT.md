@@ -63,10 +63,13 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - `unavailable` : boîtes momentanément injoignables (vue unifiée uniquement), `[{ "mailbox_id": 3, "kind": "unavailable", "reason": "..." }]`. Une sélection mono-boîte en échec renvoie une erreur HTTP au lieu de `unavailable`.
 
 - `GET /api/mail/threads/{thread_id}?mailbox_id=1`
-  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "reply_to": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120 }] }] }`
+  - Réponse 200 : `{ "thread_id": "t1", "subject": "...", "messages": [{ "id": "m1", "from": {...}, "to": [...], "cc": [...], "reply_to": [...], "date": "...", "html_body": "...", "text_body": "...", "is_unread": false, "attachments": [{ "blob_id": "b1", "name": "devis.pdf", "type": "application/pdf", "size": 45120, "cid": null, "inline": false }] }] }`
   - `reply_to` : en-tête `Reply-To` du message résolu côté serveur (`[]` s'il est absent). Le client l'utilise en priorité sur `from` pour adresser une réponse.
+  - `cid` + `inline` : une pièce jointe incorporée porte son `cid` (identifiant `Content-ID`) et `inline: true` ; le client résout alors les `src="cid:<cid>"` du corps vers cette pièce (T12). `inline` vaut `false` pour une pièce jointe classique.
 - `POST /api/mail/send`
-  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "attachment_ids": [] }`
+  - Body (multipart/form-data ou JSON + blob_ids) : `{ "mailbox_id": 1, "to": ["client@ex.fr"], "cc": [], "bcc": [], "subject": "...", "html_body": "...", "in_reply_to": null, "draft_id": null, "attachment_ids": [], "inline_ids": [] }`
+  - `inline_ids` : sous-ensemble de `attachment_ids` inséré dans le corps (`disposition: inline`, référencé par `cid:` dans le HTML) plutôt qu'en pièce jointe classique (T12).
+  - Limites de transport : **413** si un fichier dépasse `MAIL_MAX_ATTACHMENT_BYTES` ou si le total dépasse `MAIL_MAX_ATTACHMENTS_BYTES` (défaut 50 Mo). Le message d'erreur nomme la limite (« Le message dépasse 50 Mo… »).
   - Réponse 201 : `{ "message_id": "m2", "status": "sent" }`
 - `POST /api/mail/drafts` -> sauvegarde ou met à jour un brouillon (auto-save 10s).
   - Même body que `POST /api/mail/send`. `draft_id` (facultatif) remplace le brouillon précédent : l'identifiant d'application reste stable, le serveur en crée un nouveau et détruit l'ancien sous verrou (`ifInState`).
@@ -79,8 +82,11 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - Cibles : `threads` (sélection / ligne / fil), `messages` (message précis) ou `scope` (dossier + recherche) résolu **côté serveur au moment de la confirmation** (« tous les résultats »).
   - Réponse 200 : `{ "action": "archive", "results": [{ "mailbox_id": 1, "status": "ok|partial|error", "count": 12, "failed": 0, "kind": "unavailable", "reason": "..." }], "undo": [{ "mailbox_id": 1, "message_id": "m1", "is_unread": true, "is_starred": false, "mailbox_ids": ["inbox_id"] }] }`
   - Chaque boîte est traitée séparément : une adresse en échec devient une entrée `results` (`status: "error"`) sans bloquer les autres. `undo` porte l'état antérieur exact de chaque message modifié ; `action: "undo"` avec `states` le rétablit à l'identique.
-- `POST /api/mail/attachments` (multipart upload) -> `{ "blob_id": "b1", "name": "...", "size": 1234 }`
-- `GET /api/mail/attachments/{blob_id}?mailbox_id=1` -> stream du fichier.
+- `POST /api/mail/attachments` (multipart form-data, champ `file` unique) -> `{ "blob_id": "b1", "name": "...", "size": 1234, "type": "image/png" }`
+  - `mailbox_id` (champ de formulaire) cible la boîte ; `inline=true` marque le dépôt comme image incorporée et fait apparaître un `cid` dans la réponse (égal à `blob_id`) : le client insère alors `cid:<cid>` dans le corps (T12).
+  - `blob_id` est une **référence signée** scellant compte, nom, type et taille : le client la transmet telle quelle.
+  - **413** si le fichier dépasse `MAIL_MAX_ATTACHMENT_BYTES` (défaut 50 Mo) ; **415** hors multipart ; **422** si le champ `file` est absent ou multiple.
+- `GET /api/mail/attachments/{blob_id}?mailbox_id=1[&inline=1]` -> flux du fichier (`Content-Disposition: inline` et `Content-Type` réel si `inline=1` pour un format de la liste blanche image/PDF/texte, `attachment` sinon) ; **404** si la référence ne concerne pas la boîte.
 - `PATCH /api/mail/accounts/{mailbox_id}/settings`
   - Body : `{ "display_name": "Direction Hôtel A", "signature_html": "<p>Cordialement...</p>", "color_tag": "#0f766e" }`
 - `GET /api/mail/labels?mailbox_id=1` — libellés de la boîte (union des adresses, ids préfixés `"<mailbox_id>:"`, en vue unifiée).

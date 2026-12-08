@@ -98,6 +98,13 @@ export const Icon = {
       <path d="M21.4 11.05 12.25 20.2a5 5 0 0 1-7.07-7.07l9.2-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a2 2 0 0 1-2.82-2.82l8.48-8.49" />
     </Svg>
   ),
+  Download: (props) => (
+    <Svg {...props}>
+      <path d="M12 3v12" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M5 21h14" />
+    </Svg>
+  ),
   Close: (props) => (
     <Svg {...props}>
       <path d="M18 6 6 18" />

@@ -1,13 +1,29 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
+import { previewKind } from "../lib/attachments.js";
 import { formatSize } from "../lib/format.js";
 import { htmlToText } from "../lib/sanitize.js";
 import { textToHtml } from "../lib/compose.js";
+import AttachmentPreview from "./AttachmentPreview.jsx";
 import { useMail } from "./MailProvider.jsx";
 
 const AUTOSAVE_MS = 10000;
+
+/** Échappe une valeur destinée à un attribut HTML (`alt` d'une image incorporée). */
+function escapeAttr(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Un fichier déposé est une image incorporable si son type MIME l'annonce. */
+function isImageFile(file) {
+  return (file?.type || "").startsWith("image/");
+}
 
 function Field({ label, value, onChange, placeholder, type = "text" }) {
   return (
@@ -48,11 +64,20 @@ export default function ComposeWindow({ compose }) {
     closeCompose,
     saveCompose,
     sendCompose,
-    uploadAttachment,
+    addAttachments,
+    cancelAttachment,
+    retryAttachment,
+    removeAttachment,
   } = useMail();
   const editorRef = useRef(null);
   const textRef = useRef(null);
   const fileRef = useRef(null);
+  const imageRef = useRef(null);
+  // Profondeur des survols : `dragenter`/`dragleave` se déclenchent sur chaque
+  // enfant, seul un compteur évite de faire clignoter la surbrillance.
+  const dragDepth = useRef(0);
+  const [dragging, setDragging] = useState(false);
+  const [preview, setPreview] = useState(null);
 
   // Éditeur non contrôlé : on n'écrit dans le DOM qu'au montage (ou au changement
   // de mode) pour préserver le curseur.
@@ -93,10 +118,71 @@ export default function ComposeWindow({ compose }) {
     await saveCompose(compose.id);
   };
 
-  const onAttach = (event) => {
-    const file = event.target.files?.[0];
-    if (file) uploadAttachment(compose.id, file);
+  /** Insère une image incorporée au curseur, dans l'éditeur enrichi. */
+  const insertInlineImage = (cid, name) => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+    document.execCommand(
+      "insertHTML",
+      false,
+      `<img src="cid:${escapeAttr(cid)}" alt="${escapeAttr(name)}">`
+    );
+    updateCompose(compose.id, { htmlBody: readBody() });
+  };
+
+  /**
+   * Joint une ou plusieurs pièces à la composition et lance leur dépôt.
+   * `inline` n'est retenu qu'en éditeur enrichi : une image incorporée est
+   * insérée dans le corps dès que le dépôt renvoie son `cid`.
+   */
+  const attachFiles = (files, { inline = false } = {}) => {
+    const list = Array.from(files || []).filter(Boolean);
+    if (!list.length) return;
+    const asInline = inline && !compose.textMode;
+    const promises = addAttachments(compose.id, list, { inline: asInline });
+    if (asInline) {
+      promises.forEach((promise, index) => {
+        promise?.then((result) => {
+          if (result?.cid) insertInlineImage(result.cid, list[index].name);
+        });
+      });
+    }
+  };
+
+  const onPickFiles = (event) => {
+    attachFiles(event.target.files);
     event.target.value = "";
+  };
+
+  const onDragEnter = (event) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
+
+  const onDragOver = (event) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+  };
+
+  const onDragLeave = () => {
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+
+  /** Dépôt : les images vont dans le corps, le reste part en pièces jointes. */
+  const onDrop = (event) => {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    const files = Array.from(event.dataTransfer?.files || []);
+    if (!files.length) return;
+    const images = files.filter(isImageFile);
+    const others = files.filter((file) => !isImageFile(file));
+    if (images.length) attachFiles(images, { inline: true });
+    if (others.length) attachFiles(others);
   };
 
   /** Applique une commande de mise en forme (`execCommand`) puis fige le corps. */
@@ -140,10 +226,19 @@ export default function ComposeWindow({ compose }) {
 
   return (
     <div
-      className={`pointer-events-auto flex flex-col overflow-hidden bg-white shadow-chat max-lg:fixed max-lg:inset-0 max-lg:z-50 max-lg:rounded-none max-lg:border-0 lg:rounded-t-card lg:border lg:border-line ${
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      className={`pointer-events-auto relative flex flex-col overflow-hidden bg-white shadow-chat max-lg:fixed max-lg:inset-0 max-lg:z-50 max-lg:rounded-none max-lg:border-0 lg:rounded-t-card lg:border lg:border-line ${
         compose.maximized ? "lg:h-[70vh] lg:w-[560px]" : "lg:h-[460px] lg:w-[460px]"
       }`}
     >
+      {dragging ? (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-white/75 p-6 text-center text-sm font-bold text-forest ring-2 ring-inset ring-forest">
+          Dépose ici — les images seront insérées dans le message, les autres fichiers joints.
+        </div>
+      ) : null}
       <header className="flex items-center gap-2 bg-ink px-4 py-3 text-white">
         <span className="min-w-0 flex-1 truncate text-sm font-bold">
           {compose.subject || "Nouveau message"}
@@ -245,7 +340,27 @@ export default function ComposeWindow({ compose }) {
           >
             <Icon.Attach size={15} /> Joindre
           </button>
-          <input ref={fileRef} type="file" hidden onChange={onAttach} />
+          {!compose.textMode ? (
+            <button
+              type="button"
+              onClick={() => imageRef.current?.click()}
+              className="flex items-center gap-1.5 text-xs font-bold text-muted hover:text-forest"
+            >
+              <Icon.Image size={15} /> Insérer une image
+            </button>
+          ) : null}
+          <input ref={fileRef} type="file" multiple hidden onChange={onPickFiles} />
+          <input
+            ref={imageRef}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(event) => {
+              attachFiles(event.target.files, { inline: true });
+              event.target.value = "";
+            }}
+          />
         </div>
 
         <div
@@ -298,15 +413,78 @@ export default function ComposeWindow({ compose }) {
 
         {compose.attachments?.length ? (
           <div className="flex flex-wrap gap-2 px-4 pb-2 pt-2">
-            {compose.attachments.map((file, index) => (
-              <span
-                key={file.blob_id || file.blobId || index}
-                className="flex items-center gap-2 rounded-full border border-line bg-cream px-3 py-1 text-[11px] font-bold text-ink"
-              >
-                <Icon.Attach size={13} /> {file.name}
-                {file.size ? <span className="text-muted">{formatSize(file.size)}</span> : null}
-              </span>
-            ))}
+            {compose.attachments.map((file) => {
+              const uploading = file.status === "uploading";
+              const failed = file.status === "error" || file.status === "canceled";
+              const ready = !file.status || file.status === "done";
+              const kind = ready ? previewKind(file.type) : null;
+              const percent = Math.round((file.progress || 0) * 100);
+              return (
+                <span
+                  key={file.key}
+                  className="flex max-w-[240px] flex-col gap-1 rounded-input border border-line bg-cream px-3 py-1.5"
+                >
+                  <span className="flex items-center gap-2 text-[11px] font-bold text-ink">
+                    <Icon.Attach size={13} className="flex-none" />
+                    <span className="truncate" title={file.name}>
+                      {file.name}
+                    </span>
+                    {file.size ? (
+                      <span className="flex-none text-muted">{formatSize(file.size)}</span>
+                    ) : null}
+                    {file.inline && ready ? (
+                      <span className="flex-none text-forest">incorporée</span>
+                    ) : null}
+                    {uploading ? <span className="flex-none text-muted">{percent} %</span> : null}
+                    {kind ? (
+                      <button
+                        type="button"
+                        onClick={() => setPreview(file)}
+                        className="flex-none text-forest hover:underline"
+                      >
+                        Aperçu
+                      </button>
+                    ) : null}
+                    {uploading ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelAttachment(compose.id, file.key)}
+                        className="flex-none text-muted hover:text-ink"
+                      >
+                        Annuler
+                      </button>
+                    ) : null}
+                    {failed ? (
+                      <button
+                        type="button"
+                        onClick={() => retryAttachment(compose.id, file.key)}
+                        className="flex-none text-forest hover:underline"
+                      >
+                        Réessayer
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => removeAttachment(compose.id, file.key)}
+                      aria-label={`Retirer ${file.name}`}
+                      title="Retirer"
+                      className="flex h-4 w-4 flex-none items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-ink"
+                    >
+                      <Icon.Close size={11} />
+                    </button>
+                  </span>
+                  {uploading ? (
+                    <span className="block h-1 w-full overflow-hidden rounded-full bg-line">
+                      <span
+                        className="block h-1 rounded-full bg-forest transition-[width]"
+                        style={{ width: `${percent}%` }}
+                      />
+                    </span>
+                  ) : null}
+                  {failed ? <span className="text-[10px] text-[#b45309]">{file.error}</span> : null}
+                </span>
+              );
+            })}
           </div>
         ) : null}
 
@@ -361,6 +539,14 @@ export default function ComposeWindow({ compose }) {
           {compose.status === "error" ? <span>{compose.error}</span> : null}
         </span>
       </footer>
+
+      {preview ? (
+        <AttachmentPreview
+          file={preview}
+          mailboxId={compose.mailboxId}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
     </div>
   );
 }

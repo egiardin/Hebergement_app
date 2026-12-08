@@ -21,3 +21,10 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = _int_env("JWT_EXPIRE_MINUTES", 720)
 # Jeton d'impersonation volontairement plus court.
 IMPERSONATION_EXPIRE_MINUTES = _int_env("IMPERSONATION_EXPIRE_MINUTES", 60)
+
+# Pièces jointes de la messagerie (T12). La borne par fichier reprend la limite
+# mesurée de Stalwart 1.2.4 (`maxSizeUpload`) ; la borne totale couvre le
+# transport (relais SMTP), qui refuse un message trop volumineux. Surchargeables
+# par l'environnement sans toucher au code.
+MAIL_MAX_ATTACHMENT_BYTES = _int_env("MAIL_MAX_ATTACHMENT_BYTES", 50_000_000)
+MAIL_MAX_ATTACHMENTS_BYTES = _int_env("MAIL_MAX_ATTACHMENTS_BYTES", 50_000_000)

@@ -77,4 +77,106 @@ export const api = {
   postForm: (path, form, options) => request(path, { ...options, method: "POST", form }),
   patch: (path, body, options) => request(path, { ...options, method: "PATCH", body }),
   delete: (path, options) => request(path, { ...options, method: "DELETE" }),
+  uploadFile,
+  downloadBlob,
 };
+
+/**
+ * Dépose un fichier en multipart avec **progression** et **annulation**.
+ *
+ * `fetch` n'expose pas la progression d'envoi : on passe par `XMLHttpRequest`,
+ * seul moyen d'alimenter une barre de progression et d'interrompre un dépôt en
+ * cours (`signal`). Le reste du contrat (jeton, `{ detail }`, `ApiError`) est
+ * identique à `request`.
+ */
+export function uploadFile(path, form, { onProgress, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Dépôt annulé.", "AbortError"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api${path}`);
+    const token = readToken();
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+
+    const abort = () => xhr.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const cleanup = () => signal?.removeEventListener("abort", abort);
+
+    if (onProgress) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(event.loaded / event.total);
+      };
+    }
+    xhr.onload = () => {
+      cleanup();
+      const type = xhr.getResponseHeader("content-type") || "";
+      let data = null;
+      if (xhr.responseText) {
+        try {
+          data = type.includes("application/json") ? JSON.parse(xhr.responseText) : xhr.responseText;
+        } catch {
+          data = null;
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+        return;
+      }
+      const detail = data && typeof data === "object" ? data.detail : null;
+      reject(new ApiError(xhr.status, typeof detail === "string" ? detail : null));
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError(0, "Le dépôt du fichier a échoué (réseau)."));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Dépôt annulé.", "AbortError"));
+    };
+    xhr.send(form);
+  });
+}
+
+/** Nom de fichier annoncé par `Content-Disposition` (`filename*=UTF-8''…`). */
+function filenameFromHeader(header) {
+  if (!header) return "";
+  const extended = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (extended) {
+    try {
+      return decodeURIComponent(extended[1].trim());
+    } catch {
+      return extended[1].trim();
+    }
+  }
+  const simple = /filename="?([^";]+)"?/i.exec(header);
+  return simple ? simple[1].trim() : "";
+}
+
+/**
+ * Récupère une pièce jointe en **flux authentifié** et renvoie son `Blob`.
+ *
+ * Le corps n'est jamais chargé dans le DOM : l'appelant décide d'enregistrer
+ * le fichier ou d'en faire un aperçu (`URL.createObjectURL`).
+ */
+export async function downloadBlob(path, { signal } = {}) {
+  const headers = {};
+  const token = readToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`/api${path}`, { headers, signal });
+  if (!response.ok) {
+    let detail = null;
+    try {
+      const data = await response.json();
+      detail = data?.detail;
+    } catch {
+      detail = null;
+    }
+    throw new ApiError(response.status, typeof detail === "string" ? detail : null);
+  }
+  return {
+    blob: await response.blob(),
+    filename: filenameFromHeader(response.headers.get("content-disposition")),
+  };
+}

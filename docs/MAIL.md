@@ -615,6 +615,67 @@ remplacent le brouillon précédent — transport JMAP simulé étendu à `Ident
 `EmailSubmission/set` avec `onSuccessUpdateEmail`, identifiants de création uniques).
 `npm run build` vert.
 
+### 5.11 Pièces jointes de bout en bout (T12 — livré)
+
+Objectif : joindre, suivre, retirer, reprendre et relire des pièces jointes sans jamais mentir
+sur leur état, jusqu'aux limites réelles du serveur.
+
+#### Limites réelles (fichier et total)
+
+- `MAIL_MAX_ATTACHMENT_BYTES` (fichier, défaut **50 Mo**) et `MAIL_MAX_ATTACHMENTS_BYTES`
+  (total du message, défaut **50 Mo**) sont lues au démarrage (`app/config.py`) — mêmes valeurs
+  que `maxSizeUpload` de Stalwart.
+- Le dépôt (`POST /mail/attachments`) et l'envoi (`POST /mail/send`) répondent **413** en nommant
+  la limite (`size_limit_label` : « 50 Mo » pour une limite ronde, sinon la valeur en octets). Un
+  dépassement **total** est refusé **avant** tout envoi JMAP.
+
+#### Références signées et association
+
+- `blob_id` est un **jeton HMAC** scellant `(mailbox_id, blobId, nom, type, taille)` : le client
+  ne l'interprète jamais, il le transmet tel quel ; `resolve_attachment` refuse une référence
+  émise pour une **autre boîte** (404).
+- Chaque pièce est associée à sa **composition** (clé d'application `att-<n>`) et déposée pour le
+  **compte** de la fenêtre : un brouillon reprise locale ne réémet que les pièces **déposées**
+  (`done`), jamais un `File` en mémoire.
+
+#### Dépôt côté client (glisser-déposer, progression, annulation, reprise)
+
+- Sélecteur **multi-fichiers** (« Joindre »), bouton **« Insérer une image »** (éditeur enrichi)
+  et **glisser-déposer** sur toute la fenêtre : les **images** vont dans le corps, les autres
+  fichiers en pièces jointes classiques.
+- Dépôt **asynchrone découplé** de la liste (`XMLHttpRequest` pour la progression réelle,
+  `AbortController` pour l'annulation) : états `uploading` (barre + pourcentage), `error`,
+  `canceled`, `done` ; actions **Aperçu**, **Annuler**, **Réessayer**, **Retirer** par pièce.
+- Fichiers de **même nom** : chaque pièce porte une clé stable distincte, aucune collision.
+
+#### Images incorporées (inline complet)
+
+- Le dépôt `inline=true` renvoie un `cid` (= `blobId`) ; le client insère `<img src="cid:…">`
+  dans le corps dès que le dépôt aboutit.
+- À l'envoi, `inline_ids` (sous-ensemble de `attachment_ids`) marque ces blobs `disposition:
+  inline` (partie rattachée au corps, pas une pièce jointe classique).
+- À la lecture, le détail de fil expose `cid` + `inline` ; `sanitize.js` **résout** les
+  `src="cid:…"` vers la pièce correspondante (flux authentifié → URL d'objet locale) et retire
+  celles restées sans correspondance.
+
+#### Aperçu et téléchargement
+
+- Aperçu par **surcouche** pour la liste blanche sûre — **image, PDF, texte brut** (miroir exact
+  de `can_inline` côté API) ; téléchargement par **flux authentifié** (l'en-tête `Authorization`
+  ne peut pas être porté par une simple balise `<a download>`), enregistré sous son nom d'origine.
+
+#### Envoyer pendant un dépôt
+
+- Comportement **explicite** : `sendCompose` **attend** tous les dépôts en vol
+  (`Promise.allSettled`) puis envoie ; si une pièce est en échec, annulée ou en cours, l'envoi est
+  **bloqué** avec un message clair (« relance-la, annule-la ou retire-la ») plutôt que de
+  l'omettre silencieusement.
+
+Vérification : 13 tests d'intégration T12 dans `test_mail.py` (octets identiques au dépôt et au
+téléchargement, nom accentué, fichier vide, 413 fichier, 413 Stalwart, 502 interruption, 404
+autre boîte, `inline` sélectif, deux noms identiques, 413 total, image incorporée `cid`,
+exposition `cid`/`inline`/`size`). `npm run build` vert.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -628,7 +689,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Fils vs messages | contrat §5 | `total` = fils ; `message_count` = messages du fil | `GET /mail/threads` | T06 | livré | distinction exposée au contrat §5 |
 | Isolation organisation / boîte | contrat §5 | Aucune lecture ni mutation ne franchit l'organisation ni la boîte du jeton | `org_id` + `mailbox_id` (query/header) | T03 | livré | — |
 | Circuit vertical Réception→Envoi | [1][5] | Lire, répondre, sauver le brouillon, envoyer, retrouver dans Envoyés et chez le destinataire | chaîne `/mail/*` sur Stalwart | T04 | livré | test navigateur automatisé à ajouter (6b) |
-| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | image distante bloquée par défaut, `cid:` absent supprimé, liens `noopener`, contenu intégré retiré, accents/HTML mal formé lisibles ; répondre au bon message (référence résolue serveur) |
+| Lecture d'un fil | [1] | Plus ancien → plus récent, dernier ouvert, citations repliées, HTML assaini | `GET /mail/threads/{id}` | T07 | livré | image distante bloquée par défaut, `cid:` **résolu** vers sa pièce (T12) sinon supprimé, liens `noopener`, contenu intégré retiré, accents/HTML mal formé lisibles ; répondre au bon message (référence résolue serveur) |
 | Répondre au bon message | [1] | La réponse au 1ᵉʳ message d'un fil utilise ses destinataires et sa référence | `in_reply_to` → `Email/get`(messageId/references) | T07 | livré | `Reply-To` (en-tête) pris en compte depuis T10 |
 | Archives | [2] | Retiré de Réception, présent dans Tous les messages, réapparaît si réponse | `POST /mail/messages/actions` (`archive`) | T08 | livré | autres libellés conservés ; repli sur le dossier Archive si le message n'avait plus de libellé |
 | Sélection & actions de masse | [2] | Sélection simple/multiple/page/tous-résultats ; lu, étoile, archive, réception, corbeille, spam, suppression + annulation | `POST /mail/messages/actions` | T08 | livré | commande unique pour barre, menus (souris + clavier) et fil ; périmètre « tous les résultats » figé serveur |
@@ -639,7 +700,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Répondre / répondre à tous | [1] | Réponse au bon message, `Reply-To` prioritaire, à tous = To+Cc dédupliqué sans adresses propres | `in_reply_to` → `Email/get`, `POST /mail/send` | T10 | livré | `Reply-To` exposé dans le détail de fil (`reply_to`) ; répondre à tous retire les identités de l'organisation et dédoublonne |
 | Transférer | [1] | Objet `Fwd:`, citation de l'original et pièces jointes d'origine repréparées | `POST /mail/send` (`attachment_ids`) | T10 | livré | la référence signée HMAC du fil est réutilisée telle quelle ; préfixe `Fwd:` ajouté une seule fois |
 | Brouillons | contrat §5 | Identifiant stable, sauvegarde au rythme du contrat, états « enregistrement/enregistré/à reprendre », reprise après rechargement | `POST /mail/drafts` | T11 | livré | copie locale récupérable séparée de la version serveur (`localStorage`, TTL 7 j, purge à l'envoi), enregistrements sérialisés + jeton d'ordre, tentative immédiate à la réduction/fermeture, envoi qui attend la sauvegarde en vol ; conflit (409) → « à reprendre » |
-| Pièces jointes | contrat §5 | Upload, retrait, progression, aperçu, téléchargement | `POST/GET /mail/attachments` | T12 | partiel | upload/retrait/téléchargement livrés (T05) ; aperçu/progression (T12) |
+| Pièces jointes | contrat §5 | Upload (multi-fichiers, glisser-déposer), retrait, progression, annulation/reprise, aperçu (image/PDF/texte), téléchargement, images incorporées, limites fichier/total | `POST/GET /mail/attachments`, `inline_ids` | T12 | livré | dépôt asynchrone (progression réelle, annulation/reprise), aperçu sûr en surcouche, téléchargement authentifié, `cid:` résolu au fil, 413 nommant la limite, envoi qui attend les dépôts |
 | Envoi unique / état honnête | [9][10] | Une seule remise, états brouillon→accepté→incertain | `EmailSubmission/set` | T13 | à faire | idempotence à concevoir |
 | Annuler / programmer | [5][6] | Délai 5/10/20/30 s, programmation avec fuseau | à étendre | T14 | dépendance ouverte | `holdUntil` à vérifier sur Stalwart 1.2.4 |
 | Mise en attente | [7] | Retour en réception à l'échéance | à étendre | T15 | dépendance ouverte | capacité native à vérifier |
@@ -773,4 +834,19 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   Reprendre. Transport JMAP simulé étendu (`Identity/get`, `EmailSubmission/set` +
   `onSuccessUpdateEmail`, identifiants de création uniques). Tests : 2 intégration T11 dans
   `test_mail.py` (60 passés) ; `npm run build` vert (55 modules).
+- **2026-12-08 (T12)** : pièces jointes de bout en bout. Backend : limites réelles lues au
+  démarrage (`MAIL_MAX_ATTACHMENT_BYTES` / `MAIL_MAX_ATTACHMENTS_BYTES`, défaut 50 Mo) → **413**
+  nommant la limite (« 50 Mo »), dépôt `inline=true` renvoyant un `cid`, `inline_ids` à l'envoi,
+  détail de fil exposant `cid`/`inline`/`size`, téléchargement `inline=1` avec `Content-Type` réel
+  et `Content-Disposition` cohérent, `bodyProperties` JMAP étendus (`cid`, `disposition`).
+  Frontend : `lib/attachments.js` (aperçu image/PDF/texte, téléchargement authentifié, `cidToken`),
+  `lib/api.js` (`uploadFile` via XHR + progression, `downloadBlob`), `AttachmentPreview.jsx`
+  (surcouche) ; `MailProvider.jsx` (dépôt asynchrone, progression, annulation `AbortController`,
+  nouvelle tentative, envoi qui **attend** les dépôts puis **bloque** si une pièce est en
+  échec/annulée) ; `ComposeWindow.jsx` (multi-fichiers, glisser-déposer avec surbrillance, puces
+  progression/aperçu/annuler/réessayer/retirer, bouton « Insérer une image », insertion
+  `cid:` au curseur) ; `ThreadReader.jsx` + `sanitize.js` (téléchargement authentifié, résolution
+  des images incorporées). Harnais de test raccordé à `http_client` (le GET de téléchargement
+  ouvre son propre client) ; `python-multipart` ajouté aux dépendances. Tests : 13 intégration T12
+  dans `test_mail.py` (72 passés) ; suite complète 132 passés, 1 ignoré ; `npm run build` vert.
 

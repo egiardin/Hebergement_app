@@ -8,11 +8,14 @@
  * - **images distantes** bloquées par défaut (pas de fuite de lecture vers
  *   l'expéditeur) : leur `src` est retiré et elles sont marquées
  *   `data-blocked-remote` jusqu'à accord explicite (`allowRemoteImages`) ;
- * - **images incorporées** (`cid:`) non résolues supprimées : sans pièce jointe
- *   correspondante elles n'afficheraient qu'une icône brisée.
+ * - **images incorporées** (`cid:`) résolues vers une pièce jointe du message
+ *   (`inlineImages`) sous forme d'URL d'objet locale ; sans correspondance elles
+ *   sont supprimées, faute de quoi elles n'afficheraient qu'une icône brisée.
  *
  * Le contenu est ensuite rendu dans le flux normal de l'application.
  */
+import { cidToken } from "./attachments.js";
+
 const BLOCKED_TAGS = new Set([
   "script",
   "iframe",
@@ -60,11 +63,13 @@ function clean(node) {
   }
 }
 
-function applyImagePolicy(doc, allowRemoteImages) {
+function applyImagePolicy(doc, allowRemoteImages, inlineImages) {
   doc.querySelectorAll("img").forEach((image) => {
     const src = image.getAttribute("src") || "";
     if (CID_IMAGE.test(src)) {
-      image.remove();
+      const url = inlineImages?.[cidToken(src)];
+      if (url) image.setAttribute("src", url);
+      else image.remove();
       return;
     }
     if (REMOTE_IMAGE.test(src) && !allowRemoteImages) {
@@ -75,12 +80,12 @@ function applyImagePolicy(doc, allowRemoteImages) {
   });
 }
 
-export function sanitizeHtml(html, { allowRemoteImages = false } = {}) {
+export function sanitizeHtml(html, { allowRemoteImages = false, inlineImages = null } = {}) {
   if (!html) return "";
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, "text/html");
   clean(doc.body);
-  applyImagePolicy(doc, allowRemoteImages);
+  applyImagePolicy(doc, allowRemoteImages, inlineImages);
   doc.querySelectorAll("a[href]").forEach((link) => {
     link.setAttribute("target", "_blank");
     link.setAttribute("rel", "noopener noreferrer");

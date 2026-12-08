@@ -515,6 +515,9 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     return httpx.MockTransport(handler)
 
 
+_REAL_HTTP_CLIENT = mail_router.http_client
+
+
 class MailHarness:
     def __init__(self, repository):
         self.repository = repository
@@ -525,10 +528,17 @@ class MailHarness:
         self._clients.append(http)
         return MailContext(self.repository, http)
 
+    def _wire(self, transport: httpx.MockTransport) -> None:
+        fastapi_app.dependency_overrides[mail_router.get_repository] = lambda: self.repository
+        # Le téléchargement d'une pièce jointe ouvre son propre client HTTP (il
+        # doit vivre plus longtemps que la dépendance, pour le flux). On le
+        # raccorde au même transport simulé que le reste de la messagerie.
+        mail_router.http_client = lambda: self._context(transport).http
+
     def install(self, transport: httpx.MockTransport) -> TestClient:
         context = self._context(transport)
         fastapi_app.dependency_overrides[mail_router.get_mail] = lambda: context
-        fastapi_app.dependency_overrides[mail_router.get_repository] = lambda: self.repository
+        self._wire(transport)
         return TestClient(fastapi_app)
 
     def install_per_request(self, transport: httpx.MockTransport) -> TestClient:
@@ -538,7 +548,7 @@ class MailHarness:
             yield self._context(transport)
 
         fastapi_app.dependency_overrides[mail_router.get_mail] = override
-        fastapi_app.dependency_overrides[mail_router.get_repository] = lambda: self.repository
+        self._wire(transport)
         return TestClient(fastapi_app)
 
 
@@ -549,6 +559,7 @@ def mail_app(monkeypatch):
     harness = MailHarness(FakeMailRepository(mailbox_rows()))
     yield harness
     fastapi_app.dependency_overrides.clear()
+    mail_router.http_client = _REAL_HTTP_CLIENT
     for http in harness._clients:
         asyncio.run(http.aclose())
 
@@ -770,8 +781,9 @@ def test_attachment_reference_is_bound_to_its_mailbox(mail_app):
     http = httpx.AsyncClient(transport=jmap_transport())
     context = MailContext(FakeMailRepository(mailbox_rows()), http)
     try:
-        reference = context.attachment_ref(1, "b1", "devis.pdf", "application/pdf")
+        reference = context.attachment_ref(1, "b1", "devis.pdf", "application/pdf", 45120)
         assert context.resolve_attachment(reference, 1)[0] == 1
+        assert context.resolve_attachment(reference, 1)[4] == 45120
         with pytest.raises(HTTPException) as excinfo:
             context.resolve_attachment(reference, 2)
         assert excinfo.value.status_code == 404
@@ -1682,4 +1694,213 @@ def test_each_draft_save_replaces_the_previous_one(mail_app):
 
     assert first != second
     assert draft_ids(store, CONTACT) == [second]
+
+
+# --- T12 : pièces jointes de bout en bout ------------------------------------
+
+def attachment_transport(store, blobs=None, *, upload_status=201, records=None):
+    """Transport JMAP étendu au dépôt (`upload`) et à la lecture (`download`).
+
+    Les octets déposés sont conservés par identifiant de blob et restitués tels
+    quels à la lecture : la comparaison d'octets est donc réelle, de bout en
+    bout. `upload_status` force le code de réponse du dépôt (limite Stalwart,
+    interruption) ; les autres requêtes sont déléguées au transport JMAP standard.
+    """
+    blobs = blobs if blobs is not None else {}
+    inner = mail_transport(store, records=records)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/jmap/upload/"):
+            if upload_status != 201:
+                return httpx.Response(upload_status, json={"type": "error"})
+            body = await request.aread()
+            mime = request.headers.get("content-type", "application/octet-stream")
+            blob_id = f"blob-{len(blobs) + 1}"
+            blobs[blob_id] = (body, mime)
+            return httpx.Response(201, json={
+                "accountId": "c", "blobId": blob_id, "type": mime, "size": len(body),
+            })
+        if path.startswith("/jmap/download/"):
+            blob_id = path.split("/")[4]
+            body, mime = blobs[blob_id]
+            return httpx.Response(200, content=body, headers={"Content-Type": mime})
+        return inner.handler(request)
+
+    return httpx.MockTransport(handler)
+
+
+def upload_attachment(client, data: bytes, *, name="fichier.bin", mime="application/octet-stream", **fields):
+    """Dépose un fichier sur `POST /mail/attachments` et renvoie la réponse."""
+    return client.post(
+        "/api/mail/attachments",
+        data={"mailbox_id": "1", **fields},
+        files={"file": (name, data, mime)},
+    )
+
+
+def test_attachment_upload_then_download_returns_identical_bytes(mail_app):
+    """Les octets déposés sont restitués à l'identique, avec le bon type."""
+    client = mail_app.install(attachment_transport({CONTACT: []}))
+    payload = b"%PDF-1.4 devis hotel 0123456789"
+    uploaded = upload_attachment(client, payload, name="devis.pdf", mime="application/pdf")
+    assert uploaded.status_code == 200
+    body = uploaded.json()
+    assert body["size"] == len(payload)
+    assert body["type"] == "application/pdf"
+    assert "cid" not in body
+
+    downloaded = client.get(
+        f"/api/mail/attachments/{body['blob_id']}", params={"mailbox_id": 1}
+    )
+    assert downloaded.status_code == 200
+    assert downloaded.content == payload
+    assert downloaded.headers["content-type"] == "application/pdf"
+    assert downloaded.headers["content-disposition"].startswith("attachment")
+
+
+def test_attachment_upload_keeps_accented_name(mail_app):
+    """Un nom accentué traverse le dépôt sans être altéré."""
+    client = mail_app.install(attachment_transport({CONTACT: []}))
+    uploaded = upload_attachment(
+        client, b"plan", name="Plan d'accès été.pdf", mime="application/pdf"
+    )
+    assert uploaded.json()["name"] == "Plan d'accès été.pdf"
+
+
+def test_empty_attachment_is_accepted(mail_app):
+    """Politique explicite : un fichier vide est accepté (comme Gmail)."""
+    client = mail_app.install(attachment_transport({CONTACT: []}))
+    uploaded = upload_attachment(client, b"", name="vide.txt", mime="text/plain")
+    assert uploaded.status_code == 200
+    assert uploaded.json()["size"] == 0
+
+
+def test_oversized_attachment_is_rejected_before_upload(mail_app, monkeypatch):
+    """La limite par fichier est refusée franchement (413) sans contacter Stalwart."""
+    monkeypatch.setattr(mail_router, "MAIL_MAX_ATTACHMENT_BYTES", 8)
+    client = mail_app.install(attachment_transport({CONTACT: []}))
+    uploaded = upload_attachment(client, b"0123456789", name="gros.bin")
+    assert uploaded.status_code == 413
+    assert "dépasse" in uploaded.json()["detail"]
+
+
+def test_stalwart_upload_limit_is_surfaced(mail_app):
+    """La limite réelle de Stalwart (413 à l'upload) remonte telle quelle."""
+    client = mail_app.install(attachment_transport({CONTACT: []}, upload_status=413))
+    uploaded = upload_attachment(client, b"trop gros", name="gros.bin")
+    assert uploaded.status_code == 413
+
+
+def test_attachment_upload_interruption_is_reported(mail_app):
+    """Une coupure pendant le dépôt donne une erreur serveur, sans pièce jointe créée."""
+    client = mail_app.install(attachment_transport({CONTACT: []}, upload_status=500))
+    uploaded = upload_attachment(client, b"data", name="x.bin")
+    assert uploaded.status_code == 502
+
+
+def test_attachment_download_from_another_mailbox_is_not_found(mail_app):
+    """La référence scelle le compte : la même référence est introuvable ailleurs."""
+    client = mail_app.install(attachment_transport({CONTACT: []}))
+    reference = upload_attachment(client, b"secret", name="d.pdf", mime="application/pdf").json()["blob_id"]
+    assert client.get(
+        f"/api/mail/attachments/{reference}", params={"mailbox_id": 2}
+    ).status_code == 404
+
+
+def test_attachment_is_rendered_inline_only_for_previewable_types(mail_app):
+    """`inline=true` rend l'aperçu possible, mais jamais pour un type non sûr."""
+    client = mail_app.install(attachment_transport({CONTACT: []}))
+    image = upload_attachment(client, b"png", name="logo.png", mime="image/png").json()["blob_id"]
+    inline = client.get(f"/api/mail/attachments/{image}", params={"mailbox_id": 1, "inline": "true"})
+    assert inline.headers["content-disposition"].startswith("inline")
+
+    page = upload_attachment(client, b"<b>x</b>", name="page.html", mime="text/html").json()["blob_id"]
+    forced = client.get(f"/api/mail/attachments/{page}", params={"mailbox_id": 1, "inline": "true"})
+    assert forced.headers["content-disposition"].startswith("attachment")
+
+
+def test_two_attachments_with_the_same_name_are_both_kept(mail_app):
+    """Deux fichiers de même nom restent deux pièces jointes distinctes."""
+    store = {CONTACT: []}
+    records: list = []
+    client = mail_app.install(attachment_transport(store, records=records))
+    references = [
+        upload_attachment(client, data, name="contrat.pdf", mime="application/pdf").json()["blob_id"]
+        for data in (b"premier", b"second")
+    ]
+    assert references[0] != references[1]
+
+    saved = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "subject": "Deux contrats",
+        "html_body": "<p>x</p>",
+        "attachment_ids": references,
+    })
+    assert saved.status_code == 200
+    parts = created_message(records)["attachments"]
+    assert [part["name"] for part in parts] == ["contrat.pdf", "contrat.pdf"]
+    assert len({part["blobId"] for part in parts}) == 2
+
+
+def test_total_attachment_limit_is_enforced_at_save(mail_app, monkeypatch):
+    """Le total (transport) est refusé avant tout envoi au serveur de messagerie."""
+    monkeypatch.setattr(mail_router, "MAIL_MAX_ATTACHMENTS_BYTES", 10)
+    store = {CONTACT: []}
+    client = mail_app.install(attachment_transport(store))
+    references = [
+        upload_attachment(client, b"A" * 8, name="a.bin").json()["blob_id"],
+        upload_attachment(client, b"B" * 8, name="b.bin").json()["blob_id"],
+    ]
+    response = client.post("/api/mail/send", json={
+        "mailbox_id": 1,
+        "to": ["alice@ex.fr"],
+        "subject": "Trop lourd",
+        "html_body": "<p>x</p>",
+        "attachment_ids": references,
+    })
+    assert response.status_code == 413
+    assert "total" in response.json()["detail"]
+    assert store[CONTACT] == []  # rien n'a été créé côté serveur
+
+
+def test_inline_image_is_marked_inline_with_cid(mail_app):
+    """Une image déposée en `inline` rejoint le corps (disposition inline + cid)."""
+    store = {CONTACT: []}
+    records: list = []
+    client = mail_app.install(attachment_transport(store, records=records))
+    image = upload_attachment(
+        client, b"\x89PNG", name="logo.png", mime="image/png", inline="true"
+    ).json()
+    assert image["cid"]
+
+    saved = client.post("/api/mail/drafts", json={
+        "mailbox_id": 1,
+        "subject": "Avec image",
+        "html_body": f'<p><img src="cid:{image["cid"]}"></p>',
+        "attachment_ids": [image["blob_id"]],
+        "inline_ids": [image["blob_id"]],
+    })
+    assert saved.status_code == 200
+    part = created_message(records)["attachments"][0]
+    assert part["disposition"] == "inline"
+    assert part["cid"] == image["cid"]
+
+
+def test_thread_detail_exposes_inline_attachment_cid(mail_app):
+    """La lecture expose `cid`/`inline` : le client peut résoudre les images incorporées."""
+    store = {CONTACT: [detail_row(
+        "m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+        attachments=[{
+            "blobId": "blob-1", "name": "logo.png", "type": "image/png",
+            "size": 1234, "disposition": "inline", "cid": "abc@ex.fr",
+        }],
+    )]}
+    client = mail_app.install(mail_transport(store))
+    parts = client.get(
+        "/api/mail/threads/t1", params={"mailbox_id": 1}
+    ).json()["messages"][0]["attachments"]
+    assert parts[0]["cid"] == "abc@ex.fr"
+    assert parts[0]["inline"] is True
+    assert parts[0]["size"] == 1234
 

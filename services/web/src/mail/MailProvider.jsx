@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api } from "../lib/api.js";
+import { api, uploadFile } from "../lib/api.js";
 import { parseRecipients } from "../lib/compose.js";
 import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
 
@@ -17,6 +17,7 @@ const MailContext = createContext(null);
 
 const PAGE_SIZE = 30;
 let composeSeed = 0;
+let attachmentSeed = 0;
 
 /** Champs dont une modification marque la composition « à sauvegarder ». */
 const CONTENT_FIELDS = new Set(["to", "cc", "bcc", "subject", "htmlBody", "attachments"]);
@@ -80,6 +81,33 @@ function signatureBlock(account) {
   return html ? `<p></p><div class="pw-signature">${html}</div>` : "";
 }
 
+/**
+ * Normalise une pièce jointe : clé stable côté application et état d'envoi.
+ *
+ * Une pièce reprise (transfert, copie locale) est déjà déposée : `status` vaut
+ * `done`. Une pièce en cours de dépôt porte sa progression et son échec.
+ */
+function asAttachment(item) {
+  return {
+    key: item.key || `att-${(attachmentSeed += 1)}`,
+    name: item.name || "pièce jointe",
+    size: item.size || 0,
+    type: item.type || "",
+    status: item.status || "done",
+    progress: item.progress ?? 1,
+    error: "",
+    blob_id: item.blob_id,
+    blobId: item.blobId,
+    cid: item.cid || null,
+    inline: Boolean(item.inline),
+  };
+}
+
+/** Une pièce jointe est utilisable si elle est déposée (`done`) ou reprise. */
+function attachmentReady(item) {
+  return !item.status || item.status === "done";
+}
+
 /** Une composition a du contenu à sauvegarder si son corps, son objet ou ses
  * destinataires ne sont pas vides (ou qu'une pièce jointe est présente). */
 function hasContent(compose) {
@@ -131,6 +159,9 @@ export function MailProvider({ children }) {
   // d'un rendu) et suivi, par composition, des enregistrements en vol.
   const composesRef = useRef([]);
   const saveTrackers = useRef(new Map());
+  // Dépôts de pièces jointes en vol, par clé de pièce jointe : permet
+  // l'annulation (AbortController) et l'attente avant envoi.
+  const uploadsRef = useRef(new Map());
   const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState([]);
   const [undo, setUndo] = useState(null);
@@ -585,6 +616,7 @@ export function MailProvider({ children }) {
       const compose = {
         ...emptyCompose(mailboxId),
         ...partial,
+        attachments: (partial.attachments || []).map(asAttachment),
         htmlBody: `${partial.htmlBody || ""}${signatureBlock(account)}`,
       };
       replaceComposes([...composesRef.current, compose]);
@@ -622,19 +654,28 @@ export function MailProvider({ children }) {
     [replaceComposes]
   );
 
-  const composePayload = (compose) => ({
-    mailbox_id: compose.mailboxId,
-    to: parseRecipients(compose.to),
-    cc: parseRecipients(compose.cc),
-    bcc: parseRecipients(compose.bcc),
-    subject: compose.subject,
-    html_body: compose.htmlBody,
-    in_reply_to: compose.inReplyTo,
-    draft_id: compose.draftId,
-    // Les pièces jointes téléversées portent `blob_id` ; celles reprises d'un
-    // transfert portent `blobId` : les deux références sont acceptées par l'API.
-    attachment_ids: compose.attachments.map((item) => item.blobId ?? item.blob_id),
-  });
+  /**
+   * Charge utile d'enregistrement/envoi. Seules les pièces jointes **déposées**
+   * sont envoyées ; `inline_ids` reprend les références des images incorporées
+   * (`cid`) pour que le serveur les rattache au corps (`disposition: inline`).
+   */
+  const composePayload = (compose) => {
+    const ready = (compose.attachments || []).filter(attachmentReady);
+    return {
+      mailbox_id: compose.mailboxId,
+      to: parseRecipients(compose.to),
+      cc: parseRecipients(compose.cc),
+      bcc: parseRecipients(compose.bcc),
+      subject: compose.subject,
+      html_body: compose.htmlBody,
+      in_reply_to: compose.inReplyTo,
+      draft_id: compose.draftId,
+      // Les pièces jointes téléversées portent `blob_id` ; celles reprises d'un
+      // transfert portent `blobId` : les deux références sont acceptées par l'API.
+      attachment_ids: ready.map((item) => item.blob_id ?? item.blobId),
+      inline_ids: ready.filter((item) => item.cid && item.blob_id).map((item) => item.blob_id),
+    };
+  };
 
   /**
    * Enregistre le brouillon. Les enregistrements d'une même composition sont
@@ -708,6 +749,10 @@ export function MailProvider({ children }) {
    * Envoie puis ferme. Si un enregistrement est en vol, on l'attend d'abord pour
    * envoyer avec le `draftId` confirmé : le brouillon intermédiaire est bien
    * remplacé, et une réponse tardive ne peut plus le faire réapparaître.
+   *
+   * Si un dépôt de pièce jointe est encore en cours, on l'**attend** aussi avant
+   * d'envoyer (comportement explicite : « envoyer pendant un upload ») ; une
+   * pièce jointe en échec ou annulée bloque l'envoi plutôt que d'être omise.
    */
   const sendCompose = useCallback(
     async (id) => {
@@ -719,8 +764,23 @@ export function MailProvider({ children }) {
           /* un échec de sauvegarde ne bloque pas l'envoi */
         }
       }
+      const pending = [...uploadsRef.current.values()]
+        .filter((entry) => entry.composeId === id)
+        .map((entry) => entry.promise);
+      if (pending.length) {
+        updateCompose(id, { status: "sending", error: "" });
+        await Promise.allSettled(pending);
+      }
       const compose = composesRef.current.find((item) => item.id === id);
       if (!compose) return false;
+      const blocked = (compose.attachments || []).find((item) => !attachmentReady(item));
+      if (blocked) {
+        updateCompose(id, {
+          status: "error",
+          error: "Une pièce jointe est en cours, en échec ou annulée : relance-la, annule-la ou retire-la.",
+        });
+        return false;
+      }
       updateCompose(id, { status: "sending", error: "" });
       try {
         await api.post("/mail/send", composePayload(compose));
@@ -740,29 +800,148 @@ export function MailProvider({ children }) {
     [updateCompose, removeCompose]
   );
 
-  const uploadAttachment = useCallback(
-    async (id, file) => {
-      const compose = composesRef.current.find((item) => item.id === id);
-      if (!compose) return;
-      const form = new FormData();
-      form.append("file", file);
-      form.append("mailbox_id", String(compose.mailboxId));
-      try {
-        const result = await api.postForm("/mail/attachments", form);
-        replaceComposes(
-          composesRef.current.map((item) =>
-            item.id === id
-              ? { ...item, attachments: [...item.attachments, result] }
-              : item
-          )
-        );
-      } catch (failure) {
-        updateCompose(id, {
-          error: failure?.detail || "Le fichier n'a pas pu être joint.",
-        });
-      }
+  /** Remplace l'état d'une pièce jointe identifiée par sa clé. */
+  const patchAttachment = useCallback(
+    (id, key, values) => {
+      replaceComposes(
+        composesRef.current.map((compose) =>
+          compose.id === id
+            ? {
+                ...compose,
+                attachments: (compose.attachments || []).map((item) =>
+                  item.key === key ? { ...item, ...values } : item
+                ),
+              }
+            : compose
+        )
+      );
     },
-    [replaceComposes, updateCompose]
+    [replaceComposes]
+  );
+
+  /**
+   * Dépose une pièce jointe : progression, annulation et nouvelle tentative.
+   * Renvoie la promesse du dépôt (résolue en `null` en cas d'échec/annulation),
+   * ce qui permet à la fenêtre d'insérer une image incorporée dès qu'elle est prête.
+   */
+  const startUpload = useCallback(
+    (id, item) => {
+      const compose = composesRef.current.find((entry) => entry.id === id);
+      if (!compose || !item?.file) return Promise.resolve(null);
+      const form = new FormData();
+      form.append("file", item.file, item.name);
+      form.append("mailbox_id", String(compose.mailboxId));
+      if (item.inline) form.append("inline", "true");
+      const controller = new AbortController();
+      const promise = uploadFile("/mail/attachments", form, {
+        signal: controller.signal,
+        onProgress: (ratio) => patchAttachment(id, item.key, { progress: ratio }),
+      })
+        .then((result) => {
+          const done = {
+            blob_id: result.blob_id,
+            name: result.name || item.name,
+            size: result.size ?? item.size,
+            type: result.type || item.type,
+            cid: result.cid || null,
+            inline: Boolean(item.inline),
+            status: "done",
+            progress: 1,
+            error: "",
+          };
+          patchAttachment(id, item.key, done);
+          return done;
+        })
+        .catch((failure) => {
+          if (failure?.name === "AbortError") {
+            patchAttachment(id, item.key, { status: "canceled", error: "Dépôt annulé." });
+            return null;
+          }
+          patchAttachment(id, item.key, {
+            status: "error",
+            error: failure?.detail || "Le fichier n’a pas pu être joint.",
+          });
+          return null;
+        })
+        .finally(() => {
+          uploadsRef.current.delete(item.key);
+        });
+      uploadsRef.current.set(item.key, { composeId: id, controller, promise });
+      return promise;
+    },
+    [patchAttachment]
+  );
+
+  /** Ajoute un ou plusieurs fichiers à une composition et lance leur dépôt. */
+  const addAttachments = useCallback(
+    (id, files, { inline = false } = {}) => {
+      const compose = composesRef.current.find((item) => item.id === id);
+      const list = Array.from(files || []);
+      if (!compose || !list.length) return [];
+      const items = list.map((file) =>
+        asAttachment({
+          name: file.name,
+          size: file.size,
+          type: file.type || "application/octet-stream",
+          status: "uploading",
+          progress: 0,
+          inline,
+        })
+      );
+      items.forEach((item, index) => {
+        item.file = list[index];
+      });
+      updateCompose(id, {
+        attachments: [...(compose.attachments || []), ...items],
+        error: "",
+      });
+      return items.map((item) => startUpload(id, item));
+    },
+    [startUpload, updateCompose]
+  );
+
+  /** Interrompt un dépôt en cours ; la pièce reste en place, annulée. */
+  const cancelAttachment = useCallback(
+    (id, key) => {
+      const entry = uploadsRef.current.get(key);
+      if (!entry) {
+        patchAttachment(id, key, { status: "canceled", error: "Dépôt annulé." });
+        return;
+      }
+      entry.controller.abort();
+    },
+    [patchAttachment]
+  );
+
+  /** Relance le dépôt d'une pièce jointe en échec ou annulée. */
+  const retryAttachment = useCallback(
+    (id, key) => {
+      const compose = composesRef.current.find((item) => item.id === id);
+      const item = (compose?.attachments || []).find((entry) => entry.key === key);
+      if (!item?.file) return Promise.resolve(null);
+      patchAttachment(id, key, { status: "uploading", progress: 0, error: "" });
+      return startUpload(id, item);
+    },
+    [patchAttachment, startUpload]
+  );
+
+  /** Retire une pièce jointe (interrompt le dépôt s'il est encore en cours). */
+  const removeAttachment = useCallback(
+    (id, key) => {
+      uploadsRef.current.get(key)?.controller.abort();
+      uploadsRef.current.delete(key);
+      replaceComposes(
+        composesRef.current.map((compose) =>
+          compose.id === id
+            ? {
+                ...compose,
+                attachments: (compose.attachments || []).filter((item) => item.key !== key),
+              }
+            : compose
+        )
+      );
+    },
+    [replaceComposes]
   );
 
   // Reprise au chargement : les copies locales encore valides réapparaissent,
@@ -790,7 +969,7 @@ export function MailProvider({ children }) {
           htmlBody: entry.htmlBody || "",
           inReplyTo: entry.inReplyTo ?? null,
           draftId: entry.draftId ?? null,
-          attachments: entry.attachments || [],
+          attachments: (entry.attachments || []).map(asAttachment),
           status: "idle",
           error: "",
           minimized: false,
@@ -849,7 +1028,10 @@ export function MailProvider({ children }) {
       closeCompose,
       saveCompose,
       sendCompose,
-      uploadAttachment,
+      addAttachments,
+      cancelAttachment,
+      retryAttachment,
+      removeAttachment,
     }),
     [
       accounts,
@@ -892,7 +1074,10 @@ export function MailProvider({ children }) {
       closeCompose,
       saveCompose,
       sendCompose,
-      uploadAttachment,
+      addAttachments,
+      cancelAttachment,
+      retryAttachment,
+      removeAttachment,
     ]
   );
 

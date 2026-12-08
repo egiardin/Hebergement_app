@@ -35,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.responses import Response, StreamingResponse
 
+from app.config import MAIL_MAX_ATTACHMENT_BYTES, MAIL_MAX_ATTACHMENTS_BYTES
 from app.deps import get_current_user, get_db
 from app.services import mail_search
 from app.services.jmap_client import (
@@ -94,7 +95,7 @@ DETAIL_PROPERTIES = [
     "keywords", "htmlBody", "textBody", "bodyValues", "attachments",
 ]
 SETTINGS_FIELDS = ("display_name", "signature_html", "color_tag")
-ARRAY_FIELDS = {"to", "cc", "bcc", "attachment_ids"}
+ARRAY_FIELDS = {"to", "cc", "bcc", "attachment_ids", "inline_ids"}
 MIME_TYPE = re.compile(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
 MAX_JMAP_INT = (1 << 53) - 1
 MAX_MAILBOX_ID = (1 << 31) - 1
@@ -313,11 +314,17 @@ class MailContext:
         self._folder_cache.pop(mailbox_id, None)
 
     def attachment_ref(
-        self, mailbox_id: int, blob_id: str, name: str, mime: str
+        self, mailbox_id: int, blob_id: str, name: str, mime: str, size: int
     ) -> str:
+        """Référence signée d'une pièce jointe : scelle compte, nom, type et taille.
+
+        La taille est scellée dans la référence (et donc non falsifiable) pour que
+        la limite **totale** d'un message soit vérifiable à l'enregistrement, sans
+        relire le fichier.
+        """
         self._load_key()
         payload = json.dumps(
-            [mailbox_id, blob_id, filename(name), media_type(mime)],
+            [mailbox_id, blob_id, filename(name), media_type(mime), max(int(size), 0)],
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -326,11 +333,12 @@ class MailContext:
 
     def resolve_attachment(
         self, reference: str, selector: int | str
-    ) -> tuple[int, str, str, str]:
+    ) -> tuple[int, str, str, str, int]:
         if JMAP_ID.fullmatch(reference):
             if selector == "all":
                 raise fail(422, "Utilise l’identifiant fourni par la boîte unifiée.")
-            return selector, reference, "piece-jointe", "application/octet-stream"
+            # Identifiant JMAP brut : la taille n'est pas connue côté application.
+            return selector, reference, "piece-jointe", "application/octet-stream", 0
 
         self._load_key()
         try:
@@ -341,14 +349,16 @@ class MailContext:
             expected = hmac.digest(self._attachment_key, payload, hashlib.sha256)
             if not hmac.compare_digest(unb64(tag), expected):
                 raise ValueError
-            mailbox_id, blob_id, name, mime = json.loads(payload)
+            mailbox_id, blob_id, name, mime, size = json.loads(payload)
             if type(mailbox_id) is not int or not JMAP_ID.fullmatch(blob_id):
+                raise ValueError
+            if type(size) is not int or size < 0:
                 raise ValueError
         except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
             raise fail(422, "L’identifiant de la pièce jointe est invalide.") from exc
         if selector != "all" and mailbox_id != selector:
             raise fail(404, "Cette pièce jointe est introuvable dans la boîte sélectionnée.")
-        return mailbox_id, blob_id, name, mime
+        return mailbox_id, blob_id, name, mime, size
 
 
 async def get_mail(repository: MailRepository = Depends(get_repository)):
@@ -371,6 +381,9 @@ class Compose(StrictBody):
     in_reply_to: StrictStr | None = None
     draft_id: StrictStr | None = None
     attachment_ids: list[StrictStr] = Field(default_factory=list)
+    # Sous-ensemble de `attachment_ids` à insérer dans le corps (`cid:`) plutôt
+    # qu'en pièce jointe classique : images incorporées.
+    inline_ids: list[StrictStr] = Field(default_factory=list)
 
 
 class MessagePatch(StrictBody):
@@ -1258,11 +1271,16 @@ async def get_thread(
                 continue
             name = filename(part.get("name"))
             mime = media_type(part.get("type"))
+            size = part.get("size") if isinstance(part.get("size"), int) else 0
             attachments.append({
-                "blob_id": mail.attachment_ref(mailbox_id, part["blobId"], name, mime),
+                "blob_id": mail.attachment_ref(mailbox_id, part["blobId"], name, mime, size),
                 "name": name,
                 "type": mime,
-                "size": part["size"],
+                "size": size,
+                # `cid` + `inline` permettent au client de résoudre les images
+                # incorporées (`cid:`) du corps vers leur pièce jointe.
+                "cid": part.get("cid") or None,
+                "inline": part.get("disposition") == "inline",
             })
         items.append({
             "id": message_id,
@@ -1337,6 +1355,14 @@ def parse_compose(payload: Any) -> Compose:
 async def upload_file(
     client: JMAPClient, file: UploadFile
 ) -> tuple[dict[str, Any], str, str]:
+    # Limite **par fichier** (miroir de `maxSizeUpload` de Stalwart) : refusée
+    # franchement avant l'envoi au serveur. Un fichier vide reste accepté.
+    if isinstance(file.size, int) and file.size > MAIL_MAX_ATTACHMENT_BYTES:
+        raise fail(
+            413,
+            f"Cette pièce jointe dépasse {size_limit_label(MAIL_MAX_ATTACHMENT_BYTES)}.",
+        )
+
     async def chunks():
         while chunk := await file.read(64 * 1024):
             yield chunk
@@ -1347,13 +1373,25 @@ async def upload_file(
     return result, name, mime
 
 
-def mime_part(blob_id: str, name: str, mime: str) -> dict[str, str]:
-    return {
+def mime_part(blob_id: str, name: str, mime: str, *, cid: str | None = None) -> dict[str, str]:
+    """Partie de message JMAP. `cid` non nul marque une image incorporée
+    (`disposition: inline`), référencée par `cid:` dans le HTML du corps."""
+    part = {
         "blobId": blob_id,
         "name": name,
         "type": mime,
-        "disposition": "attachment",
+        "disposition": "inline" if cid else "attachment",
     }
+    if cid:
+        part["cid"] = cid
+    return part
+
+
+def size_limit_label(limit: int) -> str:
+    """« 50 Mo » pour une limite ronde en mégaoctets, sinon la valeur brute."""
+    if limit and limit % 1_000_000 == 0:
+        return f"{limit // 1_000_000} Mo"
+    return f"{limit} octets"
 
 
 async def prepare_message(
@@ -1421,13 +1459,28 @@ async def write_message(
             part["blobId"]: part for part in previous.get("attachments") or []
             if part.get("blobId")
         }
+        inline = set(body.inline_ids)
         attachments = []
+        total = 0
         for reference in body.attachment_ids:
-            _, blob_id, name, mime = mail.resolve_attachment(reference, mailbox_id)
+            _, blob_id, name, mime, size = mail.resolve_attachment(reference, mailbox_id)
             if JMAP_ID.fullmatch(reference) and blob_id in existing:
                 name = filename(existing[blob_id].get("name"))
                 mime = media_type(existing[blob_id].get("type"))
-            attachments.append(mime_part(blob_id, name, mime))
+                size = existing[blob_id].get("size") or size
+            total += max(size, 0)
+            # Image incorporée : même blob, rattaché au corps par son `cid`.
+            cid = blob_id if reference in inline else None
+            attachments.append(mime_part(blob_id, name, mime, cid=cid))
+        for file in files:
+            total += file.size or 0
+        # Limite **totale** du message (transport) : refusée avant tout envoi.
+        if total > MAIL_MAX_ATTACHMENTS_BYTES:
+            raise fail(
+                413,
+                "Le total des pièces jointes dépasse "
+                f"{size_limit_label(MAIL_MAX_ATTACHMENTS_BYTES)}.",
+            )
         for file in files:
             uploaded, name, mime = await upload_file(client, file)
             attachments.append(mime_part(uploaded["blobId"], name, mime))
@@ -1870,24 +1923,54 @@ async def upload_attachment(request: Request, mail: MailContext = Depends(get_ma
         ids = form.getlist("mailbox_id")
         if len(ids) > 1 or (ids and not isinstance(ids[0], str)):
             raise fail(422, "Le champ mailbox_id est invalide.")
+        flags = form.getlist("inline")
+        if len(flags) > 1 or (flags and not isinstance(flags[0], str)):
+            raise fail(422, "Le champ inline est invalide.")
+        inline = bool(flags) and flags[0].strip().lower() in {"1", "true", "yes"}
         mailbox_id = mailbox_selector(request, ids[0] if ids else None, unified=False)
         uploaded, name, mime = await upload_file(await mail.client(mailbox_id), file)
-        return {
-            "blob_id": mail.attachment_ref(mailbox_id, uploaded["blobId"], name, mime),
+        result = {
+            "blob_id": mail.attachment_ref(
+                mailbox_id, uploaded["blobId"], name, mime, uploaded["size"]
+            ),
             "name": name,
             "size": uploaded["size"],
+            # Type réel : le client choisit l'aperçu (image, PDF, texte) dessus.
+            "type": mime,
         }
+        if inline:
+            # `cid` = identifiant du blob : le client insère `cid:<cid>` dans le
+            # corps et le serveur le retrouve à l'enregistrement (même blob).
+            result["cid"] = uploaded["blobId"]
+        return result
+
+
+def can_inline(mime: str) -> bool:
+    """Formats qu'on accepte de rendre en aperçu dans le navigateur.
+
+    Liste blanche stricte : tout le reste reste en téléchargement, même si le
+    client demande `inline` (un HTML arbitraire ne doit jamais être rendu).
+    """
+    return mime.startswith("image/") or mime in {"application/pdf", "text/plain"}
 
 
 class AttachmentResponse(StreamingResponse):
-    def __init__(self, upstream: httpx.Response, http: httpx.AsyncClient, name: str):
+    def __init__(
+        self,
+        upstream: httpx.Response,
+        http: httpx.AsyncClient,
+        name: str,
+        mime: str,
+        inline: bool = False,
+    ):
         self.upstream = upstream
         self.http = http
+        disposition = "inline" if inline else "attachment"
         super().__init__(
             upstream.aiter_bytes(),
-            media_type="application/octet-stream",
+            media_type=mime,
             headers={
-                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "private, no-store",
             },
@@ -1912,10 +1995,11 @@ async def download_attachment(
     http = http_client()
     mail = MailContext(repository, http)
     try:
-        mailbox_id, local_id, name, _ = mail.resolve_attachment(blob_id, selector)
+        mailbox_id, local_id, name, mime, _ = mail.resolve_attachment(blob_id, selector)
+        inline = (request.query_params.get("inline") or "").lower() in {"1", "true", "yes"}
         client = await mail.client(mailbox_id)
         upstream = await client.download(local_id, name)
-        return AttachmentResponse(upstream, http, name)
+        return AttachmentResponse(upstream, http, name, mime, inline and can_inline(mime))
     except BaseException:
         with CancelScope(shield=True):
             await http.aclose()
