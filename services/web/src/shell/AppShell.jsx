@@ -7,7 +7,13 @@ import Logo from "../components/Logo.jsx";
 import Avatar from "../components/Avatar.jsx";
 import { useFocusScope } from "../lib/focus.js";
 
-const NAV = [{ to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox }];
+/**
+ * Destinations de premier niveau du Workspace : c'est le **sélecteur de brique**.
+ * Chaque entrée change de section (messagerie, dashboard, facturation…). Ajouter
+ * une brique se limite à une entrée ici (et à une route dans `App.jsx`), sans
+ * toucher aux autres briques : elles restent indépendantes.
+ */
+const DESTINATIONS = [{ to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox }];
 
 function SidebarLink({ to, label, Icon: Component }) {
   return (
@@ -37,12 +43,12 @@ function SidebarContent({ onNavigate }) {
 
   return (
     <>
-      <div className="px-5 py-6">
-        <Logo size={26} tagline={user?.org_name || "Workspace"} />
+      <div className="px-4 py-5">
+        <Logo size={24} tagline={user?.org_name || "Workspace"} />
       </div>
 
-      <nav className="flex flex-col gap-1 px-3" onClick={onNavigate}>
-        {NAV.map((item) => (
+      <nav className="flex flex-col gap-1 px-2" onClick={onNavigate}>
+        {DESTINATIONS.map((item) => (
           <SidebarLink key={item.to} {...item} />
         ))}
         {isAdmin ? (
@@ -52,7 +58,7 @@ function SidebarContent({ onNavigate }) {
         ) : null}
       </nav>
 
-      <div className="mt-auto border-t border-line p-4">
+      <div className="mt-auto border-t border-line p-3">
         <div className="flex items-center gap-3">
           <Avatar person={{ name: user?.full_name, email: user?.email }} color="#252722" size="md" />
           <div className="min-w-0">
@@ -72,7 +78,11 @@ function SidebarContent({ onNavigate }) {
   );
 }
 
-/** Cadre applicatif : navigation Workspace (colonne ou tiroir), contenu à droite. */
+/**
+ * Cadre applicatif : **première** barre latérale (sélecteur de brique), puis le
+ * contenu de la brique active. La brique garde sa propre navigation : la
+ * messagerie affiche la sienne en colonne voisine (voir `MailPage`).
+ */
 export default function AppShell() {
   const [navOpen, setNavOpen] = useState(false);
   const drawerRef = useRef(null);
@@ -80,7 +90,7 @@ export default function AppShell() {
   useFocusScope(navOpen, drawerRef, () => setNavOpen(false), { trap: true });
 
   return (
-    <div className="flex h-full flex-col bg-white lg:flex-row">
+    <div className="flex h-full flex-col overflow-hidden bg-white lg:flex-row">
       <header className="flex items-center gap-3 border-b border-line px-4 py-3 lg:hidden">
         <button
           type="button"
@@ -104,14 +114,14 @@ export default function AppShell() {
       <aside
         ref={drawerRef}
         aria-label="Navigation du Workspace"
-        className={`fixed inset-y-0 left-0 z-50 flex w-[248px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
+        className={`fixed inset-y-0 left-0 z-50 flex w-[208px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
           navOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
         <SidebarContent onNavigate={() => setNavOpen(false)} />
       </aside>
 
-      <main className="flex min-w-0 flex-1 flex-col">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <Outlet />
       </main>
     </div>

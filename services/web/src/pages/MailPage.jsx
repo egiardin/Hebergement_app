@@ -13,7 +13,6 @@ import ScheduledList from "../mail/ScheduledList.jsx";
 import ThreadList from "../mail/ThreadList.jsx";
 import ThreadReader from "../mail/ThreadReader.jsx";
 import ComposeWindow from "../mail/ComposeWindow.jsx";
-import PreferencesDialog from "../mail/PreferencesDialog.jsx";
 import RulesDialog from "../mail/RulesDialog.jsx";
 
 function ComposeDock() {
@@ -29,16 +28,20 @@ function ComposeDock() {
 }
 
 /**
- * Rail de navigation : colonne fixe sur grand écran (rétractable), tiroir
- * glissant sur petit écran porté par le bouton menu de l'en-tête.
+ * **Seconde** barre latérale, propre à la messagerie : rédaction, sélecteur de
+ * boîte, règles de classement, dossiers et libellés. Elle est indépendante de la
+ * barre de navigation du Workspace (première colonne) : une brique apporte ici
+ * sa propre navigation sans que le cadre ait à la connaître.
+ *
+ * Colonne fixe sur grand écran, tiroir glissant sur petit écran (bouton dans le
+ * bandeau mobile de `MailWorkspace`).
  */
-function MailRail({ drawerOpen, railCollapsed, onClose }) {
+function MailRail({ drawerOpen, onClose }) {
   const { openCompose, activeMailboxId } = useMail();
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const drawerRef = useRef(null);
   // Tiroir mobile : le focus reste dedans, « Échap » le referme (T19).
-  useFocusScope(drawerOpen, drawerRef, onClose, { trap: true, initial: '[data-drawer-close]' });
+  useFocusScope(drawerOpen, drawerRef, onClose, { trap: true, initial: "[data-drawer-close]" });
   // Une règle de classement est propre à une adresse : pas de vue unifiée.
   const canRules = Number.isInteger(activeMailboxId);
   return (
@@ -47,7 +50,7 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
       aria-label="Navigation de la messagerie"
       className={`fixed inset-y-0 left-0 z-40 flex w-[262px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
         drawerOpen ? "translate-x-0" : "-translate-x-full"
-      } ${railCollapsed ? "lg:hidden" : ""}`}
+      }`}
     >
       <div className="flex items-center justify-between border-b border-line px-3 py-3 lg:hidden">
         <span className="pierre-eyebrow">Navigation</span>
@@ -77,17 +80,6 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
         <button
           type="button"
           onClick={() => {
-            setSettingsOpen(true);
-            onClose();
-          }}
-          className="mt-2 flex w-full items-center gap-2.5 rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark"
-        >
-          <Icon.Settings size={16} />
-          Réglages
-        </button>
-        <button
-          type="button"
-          onClick={() => {
             if (!canRules) return;
             setRulesOpen(true);
             onClose();
@@ -103,7 +95,6 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 pb-4">
         <FolderList />
       </div>
-      {settingsOpen ? <PreferencesDialog onClose={() => setSettingsOpen(false)} /> : null}
       {rulesOpen && canRules ? (
         <RulesDialog mailboxId={activeMailboxId} onClose={() => setRulesOpen(false)} />
       ) : null}
@@ -324,8 +315,6 @@ function MailWorkspace() {
     runAction,
   } = useMail();
   const [railOpen, setRailOpen] = useState(false);
-  const [railCollapsed, setRailCollapsed] = useState(false);
-  const [readerPaneOn, setReaderPaneOn] = useState(true);
   const [helpOpen, setHelpOpen] = useState(false);
 
   // Commandes globales au clavier (T19) : mêmes gestes que Gmail, **désactivables**
@@ -423,48 +412,25 @@ function MailWorkspace() {
     openForward,
   ]);
 
-  // Toute navigation referme le tiroir mobile.
+  // Toute navigation referme le tiroir mobile de la messagerie.
   useEffect(() => {
     setRailOpen(false);
   }, [activeMailboxId, activeFolderId, activeThread]);
 
-  const showReader = Boolean(activeThread) || readerPaneOn;
-  const listColumn = activeThread ? "hidden lg:flex" : "flex";
-  const readerColumn = activeThread ? "flex" : "hidden lg:flex";
   const density = prefs.density === "compact" ? "density-compact" : "";
 
   return (
     <div className={`flex min-h-0 flex-1 flex-col ${density}`}>
-      <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3 sm:px-5 sm:py-4">
+      {/* Bandeau mobile : ouvre la navigation de la messagerie. Sur grand écran
+          la barre est une colonne fixe : aucun en-tête n'est nécessaire ici. */}
+      <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3 lg:hidden">
         <button
           type="button"
           onClick={() => setRailOpen(true)}
           aria-label="Ouvrir la navigation"
-          className="flex h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink lg:hidden"
+          className="flex h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
         >
           <Icon.Menu size={20} />
-        </button>
-        <button
-          type="button"
-          onClick={() => setRailCollapsed((value) => !value)}
-          aria-label={railCollapsed ? "Afficher la navigation" : "Masquer la navigation"}
-          title={railCollapsed ? "Afficher la navigation" : "Masquer la navigation"}
-          className="hidden h-9 w-9 items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink lg:flex"
-        >
-          <Icon.Panel size={18} />
-        </button>
-        <span className="pierre-eyebrow">Webmail</span>
-        <h1 className="text-lg font-extrabold tracking-[-0.03em] text-ink">Messagerie</h1>
-        <button
-          type="button"
-          onClick={() => setReaderPaneOn((value) => !value)}
-          aria-label={readerPaneOn ? "Masquer le volet de lecture" : "Afficher le volet de lecture"}
-          title={readerPaneOn ? "Masquer le volet de lecture" : "Afficher le volet de lecture"}
-          className={`ml-auto hidden h-9 w-9 items-center justify-center rounded-full transition hover:bg-cream hover:text-ink lg:flex ${
-            readerPaneOn ? "text-forest" : "text-muted"
-          }`}
-        >
-          <Icon.Panel size={18} className="rotate-180" />
         </button>
       </header>
       <ErrorBanner />
@@ -478,17 +444,16 @@ function MailWorkspace() {
             aria-hidden="true"
           />
         ) : null}
-        <MailRail
-          drawerOpen={railOpen}
-          railCollapsed={railCollapsed}
-          onClose={() => setRailOpen(false)}
-        />
-        {scheduledView ? (
-          <ScheduledList className={listColumn} />
+        <MailRail drawerOpen={railOpen} onClose={() => setRailOpen(false)} />
+        {/* Une seule zone de contenu : la liste, ou la conversation ouverte en
+            pleine page (retour à la liste via la flèche du lecteur). */}
+        {activeThread ? (
+          <ThreadReader className="flex" />
+        ) : scheduledView ? (
+          <ScheduledList className="flex" />
         ) : (
-          <ThreadList className={listColumn} />
+          <ThreadList className="flex" />
         )}
-        {showReader ? <ThreadReader className={readerColumn} /> : null}
       </div>
       <ComposeDock />
       <UndoSendToast />
@@ -497,7 +462,7 @@ function MailWorkspace() {
   );
 }
 
-/** Page Messagerie : fournit l'état du webmail puis compose les trois volets. */
+/** Page Messagerie : fournit l'état du webmail puis compose la barre, la liste et le lecteur. */
 export default function MailPage() {
   return (
     <MailProvider>

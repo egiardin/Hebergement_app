@@ -7,6 +7,7 @@ import { displayName, listDate, pluralize } from "../lib/format.js";
 import { SORT_OPTIONS, sortThreads } from "../lib/prefs.js";
 import { useMail } from "./MailProvider.jsx";
 import AdvancedSearch from "./AdvancedSearch.jsx";
+import PreferencesDialog from "./PreferencesDialog.jsx";
 import SnoozeMenu from "./SnoozeMenu.jsx";
 
 function StarMark({ starred }) {
@@ -526,6 +527,7 @@ export default function ThreadList({ className = "flex" }) {
   const [scopeExtended, setScopeExtended] = useState(false);
   const [pendingDelete, setPendingDelete] = useState(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [toolbarLabels, setToolbarLabels] = useState(false);
   const [toolbarSnooze, setToolbarSnooze] = useState(false);
 
@@ -616,7 +618,15 @@ export default function ThreadList({ className = "flex" }) {
   return (
     <section className={`min-w-0 flex-1 flex-col border-r border-line bg-white ${className}`}>
       <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3">
-        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-full border border-border-nav bg-surface-warm px-3 py-2">
+        <button
+          type="button"
+          onClick={() => refresh()}
+          aria-label="Rafraîchir"
+          className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-border-nav text-muted transition hover:border-forest hover:text-forest"
+        >
+          <Icon.Refresh size={17} className={loadingThreads ? "animate-spin" : ""} />
+        </button>
+        <div className="flex min-w-0 max-w-[420px] flex-1 items-center gap-2 rounded-full border border-border-nav bg-surface-warm px-3 py-2">
           <Icon.Search size={17} className="flex-none text-muted" />
           <input
             value={query}
@@ -651,11 +661,12 @@ export default function ThreadList({ className = "flex" }) {
         </button>
         <button
           type="button"
-          onClick={() => refresh()}
-          aria-label="Rafraîchir"
-          className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-border-nav text-muted transition hover:border-forest hover:text-forest"
+          onClick={() => setSettingsOpen(true)}
+          aria-label="Réglages"
+          title="Réglages"
+          className="ml-auto flex h-9 w-9 flex-none items-center justify-center rounded-full border border-border-nav text-muted transition hover:border-forest hover:text-forest"
         >
-          <Icon.Refresh size={17} className={loadingThreads ? "animate-spin" : ""} />
+          <Icon.Settings size={17} />
         </button>
       </header>
 
@@ -849,6 +860,8 @@ export default function ThreadList({ className = "flex" }) {
           onConfirm={confirmDelete}
         />
       ) : null}
+
+      {settingsOpen ? <PreferencesDialog onClose={() => setSettingsOpen(false)} /> : null}
     </section>
   );
 }

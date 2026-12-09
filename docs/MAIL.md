@@ -294,15 +294,17 @@ rechargement fonctionnent.
 Sans boîte dans l'URL : redirection `replace` vers la boîte par défaut ; sans dossier :
 vers la Réception. Correspondance de route vérifiée avec `matchRoutes` (react-router 6.30.6).
 
-#### 6b.2 — Responsive (rail rétractable, tiroir, volet optionnel)
+#### 6b.2 — Responsive (deux barres latérales, tiroirs, lecture pleine page)
 
 `src/pages/MailPage.jsx` et `src/shell/AppShell.jsx` :
 
-- **Rail** : colonne statique sur grand écran, rétractable par bouton ; **tiroir glissant**
-  avec voile sur petit écran, refermé à toute navigation.
-- **Volet de lecture optionnel** (`readerPaneOn`) : masquable, choix non persistant.
-- **Colonnes** : liste et lecture partagent l'écran sur grand écran ; sur petit écran,
-  ouvrir une conversation remplace la liste, un bouton retour revient à la liste.
+- **Sélecteur de brique** (`AppShell`) : colonne statique sur grand écran, **tiroir glissant** avec
+  voile sur petit écran ; largeur resserrée (208 px).
+- **Navigation messagerie** (`MailRail`) : colonne statique voisine sur grand écran, **tiroir
+  glissant** sur petit écran (bouton dans le bandeau mobile `lg:hidden` de la messagerie),
+  refermé à toute navigation.
+- **Lecture pleine page** (T23, §5.28) : la messagerie n'affiche **que la liste** ; ouvrir une
+  conversation la remplace par le lecteur, un bouton retour revient à la liste.
 - **Rédaction plein écran** sur petit écran (`ComposeWindow` : `max-lg:fixed max-lg:inset-0`).
 
 #### 6b.3 — Listes, compteurs et états
@@ -1472,6 +1474,38 @@ MAIL_E2E=1 python3 -m pytest services/api/tests/test_e2e_mail.py -q   # 1 passed
 4. Un rejet **ultérieur** du relais revient en **rebond (DSN)** dans la boîte, hors réponse HTTP.
 5. Journaux : `docker compose logs api --no-color | grep ' outcome='` (§5.24, §5.26).
 
+### 5.28 Deux barres latérales distinctes et lecture pleine page (T23 — livré)
+
+Refonte de **présentation** demandée par le propriétaire, **sans toucher à la logique métier** :
+**deux** barres latérales distinctes (le **sélecteur de brique** du Workspace, puis la
+**navigation de la messagerie** — jamais fusionnées), la **boîte de réception seule** à l'écran,
+l'ouverture d'un message en **pleine page** (façon Gmail) et une **page fixe** (aucun défilement
+de la page entière).
+
+- **Première barre — sélecteur de brique** (`src/shell/AppShell.jsx`) : marque, **destinations**
+  de premier niveau (`DESTINATIONS` — Messagerie, et demain dashboard / facturation) et pied de
+  page utilisateur. Cliquer une destination **change de section**. Ajouter une brique = **une
+  entrée** dans `DESTINATIONS` **et une route** dans `App.jsx` ; les briques restent
+  **indépendantes**. Largeur resserrée (**`w-[208px]`**, contre 248 auparavant).
+- **Seconde barre — navigation de la messagerie** (`src/pages/MailPage.jsx`, `MailRail`) :
+  rédaction, sélecteur de boîte, « Règles et filtres », dossiers et libellés. Elle est **propre à
+  la brique** : la messagerie apporte sa colonne, le cadre n'a pas à la connaître. Colonne fixe
+  sur grand écran, **tiroir glissant** sur petit écran.
+- **Barre d'outils de la liste** (`src/mail/ThreadList.jsx`) : **Rafraîchir** *avant* la barre de
+  recherche, recherche **raccourcie** (`max-w-[420px]`), **Filtre** (recherche avancée) après la
+  recherche, puis l'icône **Réglages** repoussée **tout à droite** (`ml-auto`) — qui ouvre
+  `PreferencesDialog`. L'en-tête « Webmail · Messagerie / Conversation » du cadre est **supprimé**
+  (seul un bandeau mobile, `lg:hidden`, subsiste pour ouvrir le tiroir de messagerie).
+- **Messagerie = liste seule** : plus de volet liste+lecteur côte à côte. Ouvrir un fil
+  (`?thread=`) affiche `ThreadReader` **en pleine page** ; la flèche de retour (`closeThread`)
+  revient à la liste. Changer de dossier ou d'adresse **referme** le fil (l'URL ciblée ne porte
+  plus `thread`).
+- **Page fixe** : `overflow-hidden` sur la racine du cadre et sur `<main>` ; le défilement reste
+  **interne** aux zones (liste, lecture, barres latérales).
+- **Libellés** : le bouton « + » devant « Libellés » (`FolderList`, `LabelSection`) reste la
+  création à la racine. **Accroches préservées** : `data-thread-row`, `data-search-input`,
+  `data-drawer-close`, `role="dialog"`/`aria-modal`, focus (`useFocusScope`).
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -1825,4 +1859,15 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   navigateur **non exécutés** (manuel). Procédure de **reprise sur clone propre**, de **reprise
   d'un worker** (aucun worker de remise — natif Stalwart ; réveil `snooze` avec verrou advisory)
   et de **diagnostic de soumission** (`accepted`/`uncertain`/`scheduled`) documentées.
+- **2026-12-09 (T23)** : **deux barres latérales distinctes** et lecture pleine page (§5.28).
+  **Front seul** — aucune route ni migration (**base gelée** intacte), **aucune logique métier**
+  touchée. La **première** barre (`AppShell`) reste le **sélecteur de brique** (`DESTINATIONS`
+  extensibles : messagerie, demain dashboard / facturation), resserrée à **208 px** ; la
+  **seconde** (`MailRail`) est la **navigation de la messagerie** — les deux ne sont **pas**
+  fusionnées. En-tête « Webmail · Messagerie » **supprimé** ; barre d'outils de la liste
+  réordonnée (Rafraîchir avant la recherche, recherche raccourcie, Filtre après, **Réglages**
+  tout à droite). Messagerie = **liste seule** ; ouvrir un fil l'affiche **en pleine page**
+  (retour par `closeThread`). Page **fixe** (`overflow-hidden`, défilement interne). Accroches
+  DOM conservées (`data-thread-row`, `data-search-input`, `data-drawer-close`, `role="dialog"`).
+  `./scripts/verify.sh` → **219 passés, 1 ignoré**, build **70 modules**.
 
