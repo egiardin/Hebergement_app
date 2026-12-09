@@ -17,13 +17,12 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`29f998f`** « feat(mail): T18 — mode hors connexion (tranche B) ».
+- Dernier commit : **`4369f3f`** « feat(mail): T19 — clavier, accessibilité et confort de lecture ».
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
 - **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
-  (B, mode hors connexion) — **FAIT et committé**.
-- **T19 (raccourcis clavier / accessibilité / confort de lecture)** : **code prêt et vérifié**
-  (`./scripts/verify.sh` vert : 204 passés, 1 ignoré, build **70 modules**), **commit en attente
-  d'autorisation** du propriétaire.
+  (B, mode hors connexion).
+- **T19 (raccourcis clavier / accessibilité / confort de lecture)** : **FAIT et committé**
+  (`4369f3f` ; `./scripts/verify.sh` vert : 204 passés, 1 ignoré, build **70 modules**).
 - **Prochain lot : T20 (fonctions étendues — cartographie + implémentation)**.
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
@@ -130,7 +129,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   des Réglages, bandeau de fraîcheur (`MailPage`), statut « en attente réseau » du brouillon
   (`ComposeWindow`). Docs : `MAIL.md` §5.19/§5.20/§6/§8. Build **67 modules** ; `./scripts/verify.sh`
   → **204 passés, 1 ignoré**. **T18 complet** (tranches A/B).
-- **T19 — FAIT** (code prêt, **commit à autoriser**) : **clavier, accessibilité et confort de
+- **T19 — FAIT** (commit `4369f3f`) : **clavier, accessibilité et confort de
   lecture** (cible WCAG 2.2 AA), **front seul**, aucune route ni migration (**base gelée** intacte).
   `lib/shortcuts.js` (schéma « lettres seules » type Gmail, `isTypingTarget`, `modalOpen`,
   `moveThreadFocus`) et `lib/focus.js` (`useFocusScope` : entrée + **retour** du focus, piège Tab,
@@ -211,7 +210,7 @@ avant d'écrire du code.
 
 ### Suite immédiate — T20 (fonctions étendues)
 
-- **T19** : **FAIT** (code prêt, **commit à autoriser**). **Ne pas casser** : schéma de raccourcis
+- **T19** : **FAIT et committé** (`4369f3f`). **Ne pas casser** : schéma de raccourcis
   « lettres seules » **actif par défaut et désactivable** (`prefs.shortcuts`), séparation
   édition de texte / commandes globales (`isTypingTarget`, `modalOpen`), hook de focus unique
   `useFocusScope` (entrée + retour du focus, piège Tab, flèches des menus, Échap), anneau
