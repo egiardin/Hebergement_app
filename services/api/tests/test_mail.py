@@ -953,7 +953,11 @@ class FakeCursor:
 
     def execute(self, sql: str, params: tuple = ()) -> None:
         statement = " ".join(sql.split())
-        if statement.startswith("SELECT") and "FROM mailboxes" in statement:
+        if statement.startswith("SELECT") and "FROM user_mailboxes" in statement:
+            user_id = params[0]
+            self._rows = [(mailbox_id,) for mailbox_id in sorted(self._database.grants.get(user_id, set()))]
+            self.rowcount = len(self._rows)
+        elif statement.startswith("SELECT") and "FROM mailboxes" in statement:
             org_id = params[0]
             self._rows = [
                 dict(row) for row in self._database.mailboxes if row["org_id"] == org_id
@@ -976,8 +980,10 @@ class FakeCursor:
 class FakeDatabase:
     """Connexion PostgreSQL simulée, limitée aux requêtes réellement utilisées par `MailRepository`."""
 
-    def __init__(self, mailboxes: list[dict]):
+    def __init__(self, mailboxes: list[dict], grants: dict | None = None):
         self.mailboxes = mailboxes
+        # Rattachements `user_id -> {mailbox_id}` pour le filtrage par droits (Lot 8).
+        self.grants = grants or {}
 
     def __enter__(self):
         return self
@@ -1029,6 +1035,34 @@ def test_get_repository_binds_the_user_organization():
     assert isinstance(repository, mail_router.MailRepository)
     assert repository.org_id == 7
     assert repository.db is database
+
+
+def test_get_repository_carries_the_login():
+    """Le dépôt porte l'identifiant du login pour borner les boîtes visibles (Lot 8)."""
+    database = FakeDatabase([])
+    repository = mail_router.get_repository(user={"id": 42, "org_id": 7}, db=database)
+    assert repository.user_id == 42
+
+
+def test_repository_list_filters_by_grants():
+    """Un login rattaché à certaines adresses ne voit que celles-ci (Lot 8)."""
+    database = FakeDatabase(TWO_ORGANIZATIONS, grants={5: {1}})
+    assert [row["id"] for row in mail_router.MailRepository(database, 1, user_id=5).list()] == [1]
+
+
+def test_repository_list_owner_without_grants_sees_everything():
+    """Sans rattachement, le login est propriétaire : toutes les boîtes de l'organisation."""
+    database = FakeDatabase(TWO_ORGANIZATIONS, grants={})
+    assert [row["id"] for row in mail_router.MailRepository(database, 1, user_id=5).list()] == [1, 2]
+
+
+def test_repository_update_settings_hidden_mailbox_is_not_found():
+    """Un réglage ne peut pas viser une adresse non rattachée au login."""
+    database = FakeDatabase(TWO_ORGANIZATIONS, grants={5: {1}})
+    repository = mail_router.MailRepository(database, 1, user_id=5)
+    with pytest.raises(HTTPException) as excinfo:
+        repository.update_settings(2, {"display_name": "Réservations"})
+    assert excinfo.value.status_code == 404
 
 
 def test_mailbox_outside_organization_is_invisible(mail_app):

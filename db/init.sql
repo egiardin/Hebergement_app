@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 3.1 Droits d'accès par boîte (Lot 8) : un login ne voit que les adresses qui lui
+--     sont rattachées. Aucun rattachement pour un utilisateur = accès complet à son
+--     organisation (propriétaire) ; dès qu'un rattachement existe, il est restrictif.
+CREATE TABLE IF NOT EXISTS user_mailboxes (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, mailbox_id)
+);
+
 -- 4. Archives PDF (comptes rendus du lundi + factures)
 CREATE TABLE IF NOT EXISTS documents (
     id           SERIAL PRIMARY KEY,

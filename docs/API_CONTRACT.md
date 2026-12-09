@@ -43,9 +43,12 @@ Format d'erreur standard : `{ "detail": "Message clair en français" }`.
   - Réponse 200 : `[{ "id": 1, "doc_type": "weekly_report", "title": "Bilan semaine 49", "period_start": "2026-11-30", "period_end": "2026-12-06", "amount_cents": null, "status": "ready", "created_at": "2026-12-07T08:00:00Z" }]`
 - `GET /api/documents/{id}/download?inline=true|false` -> stream `application/pdf` (vérifie que `doc.org_id == user.org_id` ou `role == admin`).
 
-## 4. Admin & Impersonation (Lot 2 — TRAE)
+## 4. Admin & Impersonation (Lot 2 — TRAE ; droits d'accès Lot 8 — TRAE)
 - `GET /api/admin/organizations` -> liste toutes les organisations + nb de boîtes mail + nb de hits 7j.
 - `POST /api/admin/impersonate/{org_id}` -> renvoie un nouveau JWT temporaire scopé sur `org_id` avec `"impersonating": true`.
+- `GET /api/admin/organizations/{org_id}/access` -> état des accès : `{ "organization": {...}, "mailboxes": [{ "id", "address", "display_name" }], "users": [{ "id", "email", "full_name", "role", "mailbox_ids": [int] }] }`. `mailbox_ids` vide = login propriétaire (voit toutes les boîtes de l'organisation).
+- `POST /api/admin/organizations/{org_id}/users` -> crée un login `client` rattaché à l'organisation. Corps : `{ "email", "password", "full_name", "mailbox_ids": [int] }`. Réponses : `201` `{ "id", "email", "full_name", "role", "mailbox_ids" }`, `409` e-mail déjà utilisé, `422` (e-mail/mot de passe/nom invalide, ou adresse hors organisation).
+- `PUT /api/admin/users/{user_id}/mailboxes` -> remplace les adresses autorisées d'un login. Corps : `{ "mailbox_ids": [int] }` (vide = propriétaire). Réponses : `200` `{ "id", "mailbox_ids" }`, `404` login inconnu, `422` adresse hors organisation. Ces routes exigent le rôle `admin` (sinon `403`).
 
 ## 5. Messagerie JMAP Multi-Comptes (Lot 3 — ChatGPT)
 Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `?mailbox_id=all` (boîte unifiée).

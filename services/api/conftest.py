@@ -95,6 +95,17 @@ class FakeRepo:
         self.summary = SUMMARY_PAYLOAD
         self.daily_rows = []
         self.org_stats = ORG_STATS
+        # Droits d'accès par boîte (Lot 8) : boîtes de chaque organisation et
+        # rattachements `user_id -> {mailbox_id}` (vide = propriétaire).
+        self.org_mailboxes = {
+            1: [
+                {"id": 1, "address": "contact@hotel-a.localhost", "display_name": "Réception"},
+                {"id": 2, "address": "reservations@hotel-a.localhost", "display_name": "Réservations"},
+                {"id": 3, "address": "direction@hotel-a.localhost", "display_name": "Direction"},
+            ],
+            2: [],
+        }
+        self.grants: dict[int, set[int]] = {}
 
     # --- Injection de données ---------------------------------------------
     def add_user(self, user):
@@ -108,6 +119,40 @@ class FakeRepo:
 
     def get_user_by_id(self, user_id):
         return self.users_by_id.get(user_id)
+
+    def list_org_users(self, org_id):
+        users = [
+            {
+                "id": user["id"],
+                "email": user["email"],
+                "full_name": user["full_name"],
+                "role": user["role"],
+                "mailbox_ids": sorted(self.grants.get(user["id"], set())),
+            }
+            for user in self.users_by_id.values()
+            if user.get("org_id") == org_id
+        ]
+        return sorted(users, key=lambda item: item["id"])
+
+    def list_org_mailboxes(self, org_id):
+        return [dict(mailbox) for mailbox in self.org_mailboxes.get(org_id, [])]
+
+    def create_user(self, org_id, email, password_hash, full_name, role):
+        user_id = max(self.users_by_id, default=0) + 1
+        self.add_user(
+            {
+                "id": user_id,
+                "email": email,
+                "password_hash": password_hash,
+                "full_name": full_name,
+                "role": role,
+                "org_id": org_id,
+            }
+        )
+        return {"id": user_id, "email": email, "full_name": full_name, "role": role}
+
+    def set_user_mailboxes(self, user_id, mailbox_ids):
+        self.grants[user_id] = set(mailbox_ids)
 
     def get_org(self, org_id):
         return self.orgs.get(org_id)

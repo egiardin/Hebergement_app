@@ -215,9 +215,12 @@ router = APIRouter(prefix="/api/mail", tags=["mail"], route_class=MailRoute)
 
 
 class MailRepository:
-    def __init__(self, db, org_id: int):
+    def __init__(self, db, org_id: int, user_id: int | None = None):
         self.db = db
         self.org_id = org_id
+        # Lot 8 : identifiant du login courant. `None` (appels techniques, fixtures)
+        # laisse l'accès borné à l'organisation, sans filtrage par personne.
+        self.user_id = user_id
 
     def list(self) -> list[dict[str, Any]]:
         with self.db, self.db.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -231,9 +234,35 @@ class MailRepository:
                 """,
                 (self.org_id,),
             )
-            return [dict(row) for row in cursor.fetchall()]
+            rows = [dict(row) for row in cursor.fetchall()]
+        if self.user_id is None:
+            return rows
+        granted = self.granted_mailbox_ids()
+        if not granted:
+            # Aucun rattachement explicite : l'utilisateur est propriétaire de
+            # l'organisation et voit toutes ses boîtes (comportement historique).
+            return rows
+        return [row for row in rows if row["id"] in granted]
+
+    def granted_mailbox_ids(self) -> set[int]:
+        """Boîtes explicitement rattachées à `self.user_id` (vide = propriétaire)."""
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                "SELECT mailbox_id FROM user_mailboxes WHERE user_id = %s",
+                (self.user_id,),
+            )
+            return {row[0] for row in cursor.fetchall()}
+
+    def is_visible(self, mailbox_id: int) -> bool:
+        """La boîte est visible par ce login (mêmes règles que `list`)."""
+        if self.user_id is None:
+            return True
+        granted = self.granted_mailbox_ids()
+        return not granted or mailbox_id in granted
 
     def update_settings(self, mailbox_id: int, values: dict[str, Any]) -> None:
+        if not self.is_visible(mailbox_id):
+            raise fail(404, "Cette boîte de messagerie est introuvable.")
         columns = [field for field in SETTINGS_FIELDS if field in values]
         assignments = ", ".join(f"{column} = %s" for column in columns)
         params = [values[column] for column in columns]
@@ -275,7 +304,9 @@ def get_repository(
     org_id = user.get("org_id") if isinstance(user, Mapping) else getattr(user, "org_id", None)
     if org_id is None:
         raise fail(403, "Sélectionne une organisation pour accéder à sa messagerie.")
-    return MailRepository(db, org_id)
+    # Lot 8 : le login courant borne les boîtes visibles (droits par adresse).
+    user_id = user.get("id") if isinstance(user, Mapping) else getattr(user, "id", None)
+    return MailRepository(db, org_id, user_id)
 
 
 def http_client() -> httpx.AsyncClient:

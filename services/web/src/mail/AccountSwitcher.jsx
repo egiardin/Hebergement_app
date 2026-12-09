@@ -24,14 +24,20 @@ export default function AccountSwitcher() {
     return () => document.removeEventListener("mousedown", onClick);
   }, [open]);
 
-  const label =
+  const current = accounts.find((box) => box.id === activeMailboxId);
+
+  // L'adresse est l'identité de la boîte dont on lit les messages : elle est
+  // écrite en premier (le nom convivial vient en appoint).
+  const address =
     activeMailboxId === "all"
       ? "Toutes les boîtes"
-      : activeMailbox
-      ? displayName({ name: activeMailbox.display_name, email: activeMailbox.address })
-      : "Boîte";
-
-  const current = accounts.find((box) => box.id === activeMailboxId);
+      : activeMailbox?.address ||
+        displayName({ name: activeMailbox?.display_name, email: activeMailbox?.address }) ||
+        "Boîte";
+  const name =
+    activeMailboxId === "all"
+      ? `${accounts.length} adresse${accounts.length > 1 ? "s" : ""}`
+      : activeMailbox?.display_name || "";
 
   return (
     <div className="relative" ref={ref}>
@@ -40,7 +46,7 @@ export default function AccountSwitcher() {
         onClick={() => setOpen((value) => !value)}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Boîte d’envoi : ${label}`}
+        aria-label={`Boîte d’envoi : ${address}`}
         className="flex w-full items-center gap-2.5 rounded-input border border-border-nav bg-white px-3 py-2 text-left transition hover:border-forest"
       >
         <span
@@ -48,12 +54,10 @@ export default function AccountSwitcher() {
           style={{ backgroundColor: current?.color_tag || "#666" }}
         />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-bold text-ink">{label}</span>
-          <span className="block truncate text-[11px] text-muted">
-            {activeMailboxId === "all"
-              ? `${accounts.length} adresses`
-              : activeMailbox?.address}
-          </span>
+          <span className="block truncate text-sm font-bold text-ink">{address}</span>
+          {name ? (
+            <span className="block truncate text-[11px] text-muted">{name}</span>
+          ) : null}
         </span>
         <Icon.Chevron size={16} className="text-muted" />
       </button>

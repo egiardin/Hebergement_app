@@ -52,9 +52,12 @@ function SidebarContent({ onNavigate }) {
           <SidebarLink key={item.to} {...item} />
         ))}
         {isAdmin ? (
-          <div className="mt-2 px-3 py-2 text-[11px] font-bold uppercase tracking-[1.8px] text-muted">
-            Administration
-          </div>
+          <>
+            <div className="mt-2 px-3 py-2 text-[11px] font-bold uppercase tracking-[1.8px] text-muted">
+              Administration
+            </div>
+            <SidebarLink to="/admin" label="Accès messagerie" Icon={Icon.User} />
+          </>
         ) : null}
       </nav>
 

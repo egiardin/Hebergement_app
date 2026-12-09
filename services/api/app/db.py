@@ -79,6 +79,62 @@ class PgRepo:
             (user_id,),
         )
 
+    # --- Utilisateurs & droits d'accès (Lot 8) ----------------------------
+    def list_org_users(self, org_id: int) -> list[dict]:
+        """Logins d'une organisation et les boîtes qui leur sont rattachées."""
+        return self._query(
+            """
+            SELECT u.id, u.email, u.full_name, u.role,
+                   COALESCE(array_agg(um.mailbox_id ORDER BY um.mailbox_id)
+                            FILTER (WHERE um.mailbox_id IS NOT NULL),
+                            ARRAY[]::int[]) AS mailbox_ids
+              FROM users u
+              LEFT JOIN user_mailboxes um ON um.user_id = u.id
+             WHERE u.org_id = %s
+             GROUP BY u.id
+             ORDER BY u.id
+            """,
+            (org_id,),
+        )
+
+    def list_org_mailboxes(self, org_id: int) -> list[dict]:
+        return self._query(
+            """
+            SELECT id, address, display_name
+              FROM mailboxes
+             WHERE org_id = %s
+             ORDER BY is_default DESC, id
+            """,
+            (org_id,),
+        )
+
+    def create_user(
+        self, org_id: int, email: str, password_hash: str, full_name: str, role: str
+    ) -> Optional[dict]:
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                INSERT INTO users (org_id, email, password_hash, full_name, role)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, email, full_name, role
+                """,
+                (org_id, email, password_hash, full_name, role),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def set_user_mailboxes(self, user_id: int, mailbox_ids: list[int]) -> None:
+        """Remplace les rattachements d'un login (liste vide = propriétaire)."""
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute("DELETE FROM user_mailboxes WHERE user_id = %s", (user_id,))
+            if mailbox_ids:
+                cur.executemany(
+                    "INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)",
+                    [(user_id, mailbox_id) for mailbox_id in mailbox_ids],
+                )
+
     # --- Organisations / Admin --------------------------------------------
     def get_org(self, org_id: int) -> Optional[dict]:
         return self._one(

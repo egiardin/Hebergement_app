@@ -4,6 +4,7 @@ import { useAuth } from "./auth/AuthProvider.jsx";
 import AppShell from "./shell/AppShell.jsx";
 import LoginPage from "./pages/LoginPage.jsx";
 import MailPage from "./pages/MailPage.jsx";
+import AdminPage from "./pages/AdminPage.jsx";
 
 function Splash() {
   return (
@@ -35,6 +36,7 @@ export default function App() {
         {/* Une seule route à segments optionnels : MailProvider reste monté,
             donc les brouillons survivent aux changements d'URL. */}
         <Route path="messagerie/:mailboxId?/:folderId?" element={<MailPage />} />
+        <Route path="admin" element={<AdminPage />} />
         <Route path="*" element={<Navigate to="/messagerie" replace />} />
       </Route>
     </Routes>

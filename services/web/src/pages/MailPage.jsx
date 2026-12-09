@@ -64,6 +64,13 @@ function MailRail({ drawerOpen, onClose }) {
           <Icon.Close size={16} />
         </button>
       </div>
+      {/* Carré blanc du haut : adresse de la boîte dont on lit les messages, avec
+          bascule vers une autre adresse consultable. Aligné sur la barre d'outils
+          (recherche) de la liste. */}
+      <div className="border-b border-line p-3">
+        <AccountSwitcher />
+      </div>
+      {/* Rédaction — aligné sur la ligne « N conversation · Plus récent » de la liste. */}
       <div className="border-b border-line p-3">
         <Button
           className="w-full"
@@ -76,7 +83,6 @@ function MailRail({ drawerOpen, onClose }) {
         </Button>
       </div>
       <div className="p-3">
-        <AccountSwitcher />
         <button
           type="button"
           onClick={() => {
@@ -86,7 +92,7 @@ function MailRail({ drawerOpen, onClose }) {
           }}
           disabled={!canRules}
           title={canRules ? undefined : "Sélectionne une adresse pour gérer ses règles"}
-          className="mt-0.5 flex w-full items-center gap-2.5 rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted"
+          className="flex w-full items-center gap-2.5 rounded-input px-3 py-2 text-left text-xs font-bold text-muted transition hover:bg-white hover:text-forest-dark disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted"
         >
           <Icon.Filter size={16} />
           Règles et filtres
