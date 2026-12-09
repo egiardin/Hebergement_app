@@ -2827,6 +2827,63 @@ def test_lifespan_starts_and_cancels_the_wakeup_loop(monkeypatch):
     assert state["cancelled"] is True
 
 
+# --- T20 : fonctions étendues (message & confort, Tranche A) ------------------
+
+def test_importance_is_a_keyword_reflected_in_the_list(mail_app):
+    """Marquer important pose `$important` ; la liste l'expose et le retrait l'efface."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z", keywords={}),
+    ]}
+    client = mail_app.install_per_request(mail_transport(store))
+
+    marked = action(client, "important", threads=[{"mailbox_id": 1, "thread_id": "t1"}])
+    assert marked["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    assert store[CONTACT][0]["keywords"]["$important"] is True
+    listed = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert listed["items"][0]["is_important"] is True
+
+    cleared = action(client, "unimportant", threads=[{"mailbox_id": 1, "thread_id": "t1"}])
+    assert cleared["results"] == [{"mailbox_id": 1, "status": "ok", "count": 1, "failed": 0}]
+    assert "$important" not in store[CONTACT][0]["keywords"]
+    after = client.get("/api/mail/threads", params={"mailbox_id": 1}).json()
+    assert after["items"][0]["is_important"] is False
+
+
+def test_search_by_importance_goes_through_the_whole_mailbox(mail_app):
+    """`is:important` (requête tapée) est résolu côté serveur et restreint la liste."""
+    store = {CONTACT: [
+        message_row("m1", "t1", "f-inbox", "2026-12-07T10:00:00Z",
+                    keywords={"$important": True}),
+        message_row("m2", "t2", "f-inbox", "2026-12-07T09:00:00Z", keywords={}),
+    ]}
+    client = mail_app.install_per_request(mail_transport(store))
+    body = client.get(
+        "/api/mail/threads", params={"mailbox_id": 1, "q": "is:important"}
+    ).json()
+    assert [item["thread_id"] for item in body["items"]] == ["t1"]
+    assert body["items"][0]["is_important"] is True
+
+
+def test_original_message_downloads_as_eml(mail_app):
+    """« Télécharger l'original » restitue les octets RFC 5322, servis en `message/rfc822`."""
+    original = b"From: Alice <alice@example.com>\r\nSubject: Devis\r\n\r\nBonjour\r\n"
+    row = message_row(
+        "m1", "t1", "f-inbox", "2026-12-07T10:00:00Z", subject="Devis / hiver"
+    )
+    row["blobId"] = "blob-original"
+    client = mail_app.install(
+        attachment_transport({CONTACT: [row]}, {"blob-original": (original, "message/rfc822")})
+    )
+
+    response = client.get("/api/mail/messages/m1/source", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    assert response.content == original
+    assert response.headers["content-type"].startswith("message/rfc822")
+    assert response.headers["content-disposition"].startswith("attachment")
+    assert "Devis" in response.headers["content-disposition"]
+    assert response.headers["content-disposition"].endswith(".eml")
+
+
 # --- T17 : règles de classement (filtres Sieve) -------------------------------
 
 def filter_rule(rule_id: str = "r1", **overrides) -> dict:

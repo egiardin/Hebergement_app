@@ -1076,6 +1076,75 @@ Vérification : `npm run build` (seule vérification front) ; parcours clavier
 recherche → ouverture → réponse → pièce jointe → envoi à recette manuelle (VoiceOver/Safari ou
 NVDA/Firefox).
 
+### 5.22 Fonctions étendues — message & confort (T20, tranche A — livré)
+
+Périmètre arbitré : **« message & confort »**. Base **gelée** intacte (aucune migration).
+
+#### Recherche avancée restante (compléments T09)
+
+Le parseur unique `mail_search.py` et son miroir client `lib/mailSearch.js` couvrent désormais
+**toute** la grammaire du formulaire : états étendus (`is:read|unread|starred|important|muted|snoozed`,
+`has:attachment`), bornes de **taille** (`larger:`/`smaller:`, unités K/M/G ; `size:` = alias de
+`larger:`) et d'**ancienneté relative** (`older_than:`/`newer_than:`, unités `d/m/y` → bornes absolues
+`before:`/`after:`). L'ordre canonique de la requête reconstruite reste significatif
+(`larger, smaller, older_than, newer_than, is:…`) : saisie libre et formulaire produisent les **mêmes
+critères**. `AdvancedSearch.jsx` expose les nouveaux champs et cases.
+
+#### Importance (façon Gmail, `$important`)
+
+- Marquer / ne plus marquer important depuis la **barre d'actions**, le **menu de ligne** et la
+  **barre du fil** (icône fanion) ; actions `important`/`unimportant` de
+  `POST /mail/messages/actions`.
+- C'est un **mot-clé JMAP** (`$important`) posé sur tous les messages du fil — **aucune colonne ni
+  migration** (base gelée). `is_important` est exposé par `GET /mail/threads` et le détail de fil ;
+  une pastille « Important » le signale dans la liste.
+- Notable : `is:important` **recherche** au niveau de la boîte entière (le mot-clé est un critère
+  `Email/query` natif).
+
+#### Télécharger l'original (`.eml`)
+
+`GET /mail/messages/{message_id}/source?mailbox_id=` (mono-boîte) restitue les **octets RFC 5322**
+tels que reçus (`Email/get` → propriété `blobId`, RFC 8621 §4.1.1) en tant que `message/rfc822` avec
+`Content-Disposition: attachment` et un nom dérivé de l'objet (`source_filename`). Front :
+`downloadMessageSource()` (`lib/attachments.js`) puis bouton « Télécharger l’original » sur chaque
+message déplié.
+
+#### Transférer en pièce jointe
+
+Le message d'origine est joint **tel quel** (`.eml`, `message/rfc822`) à une nouvelle composition
+(objet `Fwd:`, corps vide). Front : `openForwardAsAttachment()` récupère l'octet-source par le flux
+authentifié, le dépose comme une pièce jointe ordinaire (`POST /mail/attachments`) puis le rattache —
+**même chemin d'envoi** que les autres pièces, aucun schéma nouveau.
+
+#### Notifications bureau (opt-in)
+
+Préférence **locale par utilisateur** (`prefs.notifications`, **désactivée par défaut**) et section
+« Notifications bureau » des Réglages : le navigateur demande son autorisation à l'activation
+(`Notification.requestPermission()`). L'alerte est émise à la fin d'un chargement, pour les fils
+**non lus réellement nouveaux** de la portée affichée (la première liste d'une portée sert de
+référence — pas de fausse alerte à l'ouverture, au changement de dossier, de page ou de recherche).
+Un clic ramène au webmail et ouvre le fil.
+**Écart expliqué** : Stalwart n'expose pas d'abonnement **push VAPID** (`webpush` non supporté) → la
+notification s'appuie sur la synchronisation déjà en place (SSE + sondage 30 s) et l'onglet doit
+rester ouvert.
+
+#### Import / export de filtres
+
+Depuis l'écran **Règles et filtres** : **Exporter** télécharge les règles courantes en `.json` au
+format strict du contrat (`{ "rules": [ … ] }`) ; **Importer** relit un tel fichier, **remplace** les
+règles de l'éditeur (rien n'est envoyé au serveur avant « Enregistrer ») et refuse sans rien changer
+un fichier hors format. Le fichier exporté est donc réimportable tel quel sur une autre adresse.
+
+#### Dépendances ouvertes (non engagées dans cette tranche)
+
+- **Délégation / boîtes partagées** : Stalwart 1.2.4 n'expose pas `mail:share` → à statuer.
+- **Alias / identités multiples**, **accusés de lecture (MDN)**, **catégories**, **traduction** :
+  non engagés (relèvent d'une tranche B ou d'un arbitrage).
+- **Integrations externes** (Drive/Chat/Meet) : hors pile, `dépendance ouverte`.
+
+Vérification : `npm run build` (seule vérification front) ; côté API, 3 tests d'intégration et
+l'extension du parseur (`test_mail_search.py`).
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -1115,6 +1184,13 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | livré | schéma « lettres seules » façon Gmail **activé par défaut**, **désactivable** en Réglages (WCAG 2.2 SC 2.1.4), aide intégrée par « ? » **et** dans les Réglages ; les commandes globales se taisent pendant une saisie, un dialogue modal ou avec Ctrl/Cmd/Alt (§5.21) |
 | Accessibilité clavier (WCAG 2.2 AA) | cahier §T19 | Focus visible, piège/retour de focus, noms de contrôles, régions live | client | T19 | livré | hook unique `useFocusScope` (menus, tiroirs, rédaction, dialogues) ; ligne de conversation décrite ; régions `role="status"` ; fenêtre de rédaction non modale (pas de piège) ; focus reposé en tête de liste après suppression (§5.21) |
 | Confort de lecture | cahier §T19 | Densité, mouvement réduit, focus visible | client | T19 | livré | densité « Confortable »/« Compacte » (Réglages), `prefers-reduced-motion` respecté, anneau `:focus-visible` global (§5.21) |
+| Recherche avancée étendue | [4] | Taille, ancienneté relative et états étendus au formulaire comme à la saisie | `q` (parseur `mail_search`) | T20 | livré | `larger`/`smaller` (K/M/G), `older_than`/`newer_than` (d/m/y → bornes absolues), `is:important/muted/snoozed`, `has:attachment` ; ordre canonique partagé formulaire ↔ saisie (§5.22) |
+| Importance | [2] | Marquer comme important, visible dans la liste, recherche `is:important` | `POST /mail/messages/actions` (`important`/`unimportant`) | T20 | livré | mot-clé JMAP `$important` sur tous les messages du fil (**aucune migration**) ; `is_important` exposé par la liste et le détail ; pastille + boutons barre d'actions, menu de ligne et barre du fil |
+| Télécharger l'original | [1] | Restituer le message tel que reçu (`.eml`, RFC 5322) | `GET /mail/messages/{id}/source` | T20 | livré | `blobId` JMAP → flux `message/rfc822`, `Content-Disposition: attachment`, nom dérivé de l'objet ; **mono-boîte** (vue unifiée non éligible) |
+| Transférer en pièce jointe | [1] | Joindre le message d'origine (`.eml`) à une nouvelle composition | `POST /mail/attachments` + `POST /mail/send` | T20 | livré | l'octet-source est déposé comme une pièce jointe ordinaire (objet `Fwd:`, corps vide) — même chemin d'envoi que les autres pièces |
+| Notifications bureau | [13] | Alerte à l'arrivée de nouveaux messages | client (`Notification` API) | T20 | livré | **opt-in** (autorisation à l'activation), alerte sur les fils non lus **réellement nouveaux** de la portée affichée ; **écart** : pas de push VAPID Stalwart → l'onglet doit rester ouvert (§5.22) |
+| Import / export de filtres | [11] | Exporter puis réimporter les règles | client (`{ "rules": […] }`) | T20 | livré | export `.json` du format du contrat, import **remplaçant l'éditeur** (envoi serveur seulement au « Enregistrer »), fichier hors format refusé sans changement (§5.22) |
+| Délégation / boîtes partagées | [2] | — | — | T20 | dépendance ouverte | Stalwart 1.2.4 n'expose pas `mail:share` ; à statuer (§5.22) |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
 
 ## 7. Commandes
@@ -1342,4 +1418,23 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   global, `prefers-reduced-motion`, `scroll-margin`, densité ; lignes de conversation décrites et
   régions `role="status"` (statut de sauvegarde/envoi de la rédaction). `npm run build` vert
   (**70 modules**), `./scripts/verify.sh` → 204 passés, 1 ignoré.
+- **2026-12-09 (T20 — tranche A)** : fonctions étendues « message & confort » (§5.22). **Base gelée**
+  intacte : l'importance est le **mot-clé JMAP** `$important` (aucune migration). **Recherche avancée
+  restante** : `FORM_RELATIVES` (`older_than`/`newer_than`) ajouté au parseur serveur unique
+  `mail_search.py` et à son miroir `lib/mailSearch.js` (`SIZES`/`RELATIVES`/`IS_VALUES` étendus).
+  **Importance** : `IMPORTANT_KEYWORD`, `MASS_ACTIONS` étendu, `is_important` dans `summaries()`/
+  `get_thread()`, `action_patch` `important`/`unimportant` ; icône `Icon.Flag`, bouton de barre de fil,
+  menu de ligne et barre d'actions (`ThreadReader.jsx`/`ThreadList.jsx`). **Télécharger l'original** :
+  `Email/get` `blobId` → `GET /mail/messages/{id}/source` (`message/rfc822`, `AttachmentResponse`),
+  helpers `attachments.js` (`fetchMessageSource`/`downloadMessageSource`). **Transférer en pièce
+  jointe** : l'octet-source est déposé comme pièce ordinaire (`MailProvider.openForwardAsAttachment`,
+  chemin `attachment_ids` de `Compose`). **Notifications bureau** : opt-in `prefs.notifications` +
+  `NotificationsSection` (autorisation navigateur), alerte à la fin d'un chargement sur les fils non
+  lus **nouveaux** par portée (SSE + sondage ; **onglet requis**, Stalwart n'expose pas de push VAPID
+  — écart expliqué). **Import/export de filtres** : format strict `{ rules: [...] }` via
+  `rulesPayload`, import **remplaçant** l'éditeur sans écriture serveur (`RulesDialog.jsx`), icône
+  `Icon.Upload`/`Icon.Bell`. **Dépendances ouvertes** (non engagées) : délégation `mail:share`,
+  alias/identités, MDN, catégories, traduction, intégrations externes. Tests : `test_mail_search.py`
+  étendu (`older_than`/`newer_than`) + 3 intégration `test_mail.py`. `npm run build` vert (**70
+  modules**), `./scripts/verify.sh` → **215 passés, 1 ignoré**.
 

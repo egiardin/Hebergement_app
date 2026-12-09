@@ -80,3 +80,32 @@ export async function downloadAttachment(reference, mailboxId, name) {
   // Laisse le navigateur démarrer le téléchargement avant de libérer l'URL.
   window.setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
+
+/** Chemin API du message d'origine (`.eml`, RFC 5322) — flux mono-boîte (T20). */
+export function messageSourcePath(messageId, mailboxId) {
+  const params = new URLSearchParams({ mailbox_id: String(mailboxId) });
+  return `/mail/messages/${encodeURIComponent(messageId)}/source?${params.toString()}`;
+}
+
+/**
+ * Récupère le message d'origine (`.eml`) sous forme de `Blob` + nom de fichier.
+ *
+ * Sert deux usages de T20 : « télécharger l'original » et « transférer en pièce
+ * jointe » (l'octet-source est alors déposé comme une pièce jointe ordinaire).
+ */
+export async function fetchMessageSource(messageId, mailboxId, { signal } = {}) {
+  return downloadBlob(messageSourcePath(messageId, mailboxId), { signal });
+}
+
+/** Télécharge « l'original » d'un message et l'enregistre en `.eml`. */
+export async function downloadMessageSource(messageId, mailboxId, name) {
+  const { blob, filename } = await fetchMessageSource(messageId, mailboxId);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name || filename || "message.eml";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+}

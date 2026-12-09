@@ -9,7 +9,9 @@
 // Valeurs du formulaire, dans l'ordre de la requête reconstruite.
 const FIELDS = ["from", "to", "cc", "subject", "label", "in"];
 const INSTANTS = ["after", "before"];
-const IS_VALUES = ["read", "unread", "starred"];
+const SIZES = ["larger", "smaller"];
+const RELATIVES = ["older_than", "newer_than"];
+const IS_VALUES = ["read", "unread", "starred", "important", "muted", "snoozed"];
 
 const NEEDS_QUOTE = /\s|"/;
 
@@ -27,7 +29,7 @@ export function buildSearchQuery(fields) {
     const value = String(fields[name] || "").trim();
     if (value) parts.push(`${name}:${quote(value)}`);
   }
-  for (const name of INSTANTS) {
+  for (const name of [...INSTANTS, ...SIZES, ...RELATIVES]) {
     const value = String(fields[name] || "").trim();
     if (value) parts.push(`${name}:${value}`);
   }

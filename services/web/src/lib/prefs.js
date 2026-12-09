@@ -35,6 +35,10 @@ export const DEFAULT_PREFS = {
   shortcuts: true,
   // Densité des listes : « comfort » (défaut) ou « compact ».
   density: "comfort",
+  // Notifications bureau (T20) : **désactivées par défaut** (opt-in). Le
+  // navigateur demande son autorisation à l'activation ; rien ne s'affiche
+  // tant qu'elle n'est pas accordée.
+  notifications: false,
 };
 
 function readStore() {

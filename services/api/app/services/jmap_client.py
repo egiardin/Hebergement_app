@@ -366,6 +366,23 @@ class JMAPClient:
             )
         return await self._get("Email/get", ids, **arguments)
 
+    async def message_source(self, message_id: str) -> tuple[str, str]:
+        """Blob brut d'un message (RFC 8621 §4.1.1, propriété `blobId`) et objet.
+
+        Alimente le téléchargement de l'original (`.eml`, T20) et le transfert
+        d'un message en pièce jointe : on récupère les octets RFC 5322 tels que
+        reçus, sans reconstruction.
+        """
+        message = (
+            await self._get(
+                "Email/get", [message_id], properties=["id", "blobId", "subject"]
+            )
+        ).get(message_id)
+        blob_id = (message or {}).get("blobId")
+        if not blob_id:
+            raise JMAPError("notFound")
+        return blob_id, (message.get("subject") or "")
+
     async def email_query(
         self,
         mailbox_filter: str | dict[str, Any],

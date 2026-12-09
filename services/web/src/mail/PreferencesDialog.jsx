@@ -541,6 +541,70 @@ function AccessibilitySection() {
 }
 
 /**
+ * Notifications bureau (T20). **Opt-in** : rien ne s'affiche tant que
+ * l'interrupteur n'est pas activé *et* que le navigateur a accordé son
+ * autorisation (`Notification.requestPermission()`). Stalwart n'expose pas
+ * d'abonnement push VAPID : l'alerte s'appuie sur la synchronisation déjà en
+ * place (flux SSE et sondage de secours), donc navigateur ouvert.
+ */
+function NotificationsSection() {
+  const { prefs, setPref } = useMail();
+  const [supported] = useState(() => typeof Notification !== "undefined");
+  const [permission, setPermission] = useState(() =>
+    typeof Notification === "undefined" ? "denied" : Notification.permission
+  );
+  const enabled = Boolean(prefs.notifications);
+
+  const toggle = async (next) => {
+    if (!next) {
+      setPref("notifications", false);
+      return;
+    }
+    if (!supported) return;
+    let state = Notification.permission;
+    if (state === "default") state = await Notification.requestPermission();
+    setPermission(state);
+    setPref("notifications", state === "granted");
+  };
+
+  return (
+    <section className="mt-6">
+      <h3 className="pierre-eyebrow">Notifications bureau</h3>
+      <p className="mt-1 text-xs text-muted">
+        Préviens-moi à l’arrivée de nouveaux messages, même quand l’onglet n’est pas au premier
+        plan. Le navigateur demande son autorisation à l’activation.
+      </p>
+
+      <label className="mt-3 flex cursor-pointer items-center gap-2.5 rounded-input px-2 py-2 text-sm text-ink transition hover:bg-white">
+        <input
+          type="checkbox"
+          checked={enabled && permission === "granted"}
+          disabled={!supported || permission === "denied"}
+          onChange={(event) => toggle(event.target.checked)}
+          className="h-4 w-4 accent-[#568B47] disabled:opacity-40"
+        />
+        <span className="min-w-0 flex-1">Afficher une notification de nouveau message</span>
+      </label>
+
+      {!supported ? (
+        <p className="mt-1 pl-6 text-[11px] text-muted">
+          Ce navigateur ne prend pas en charge les notifications.
+        </p>
+      ) : permission === "denied" ? (
+        <p className="mt-1 pl-6 text-[11px] text-muted">
+          Les notifications sont bloquées pour ce site&nbsp;: autorise-les dans les réglages du
+          navigateur puis reviens ici.
+        </p>
+      ) : (
+        <p className="mt-1 pl-6 text-[11px] text-muted">
+          L’alerte suit la synchronisation du webmail&nbsp;: l’onglet doit rester ouvert.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
  * Fenêtre de réglages (T16) : préférences **personnelles** d'affichage (tri de
  * la liste, stockées localement par utilisateur), **identités** par adresse
  * (nom, couleur, signature — persistées côté serveur) et **répondeur d'absence**
@@ -640,6 +704,8 @@ export default function PreferencesDialog({ onClose }) {
           <TemplatesSection />
 
           <OfflineSection />
+
+          <NotificationsSection />
 
           <AccessibilitySection />
         </div>

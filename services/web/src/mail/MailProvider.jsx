@@ -10,6 +10,7 @@ import {
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, readToken, uploadFile } from "../lib/api.js";
+import { fetchMessageSource } from "../lib/attachments.js";
 import {
   parseRecipients,
   quoteForward,
@@ -97,6 +98,8 @@ export const ACTION_LABELS = {
   unsnooze: "réactiver",
   mute: "ignorer",
   unmute: "ne plus ignorer",
+  important: "marquer comme important",
+  unimportant: "ne plus marquer comme important",
 };
 
 /** Actions qui font sortir le message de sa vue courante (le fil ouvert se referme). */
@@ -540,6 +543,61 @@ export function MailProvider({ children }) {
   );
 
   const refresh = useCallback(() => setReloadToken((token) => token + 1), []);
+
+  // --- Notifications bureau (T20) ------------------------------------------
+  // Opt-in et honnêtes : on ne signale que les fils **non lus réellement
+  // nouveaux** pour la portée affichée. La comparaison se fait à la fin d'un
+  // chargement (transition `loadingThreads` vrai → faux) : la première liste
+  // d'une portée sert de référence, sans alerte — ni au tout premier affichage,
+  // ni au changement de dossier, de page ou de recherche. L'alerte s'appuie sur
+  // la synchronisation déjà en place (SSE + sondage) : l'onglet reste requis.
+  const notificationsEnabled = Boolean(prefs.notifications);
+  const notifRef = useRef({ loading: false, scope: null, ids: new Set() });
+
+  useEffect(() => {
+    const wasLoading = notifRef.current.loading;
+    notifRef.current.loading = loadingThreads;
+    if (!wasLoading || loadingThreads) return;
+    if (
+      !notificationsEnabled ||
+      typeof Notification === "undefined" ||
+      Notification.permission !== "granted"
+    ) {
+      return;
+    }
+    const scope = `${activeMailboxId}:${activeFolderId}:${query}:${page}`;
+    const items = threads.items || [];
+    if (notifRef.current.scope !== scope) {
+      notifRef.current.scope = scope;
+      notifRef.current.ids = new Set(items.map((item) => item.thread_id));
+      return;
+    }
+    const fresh = items.filter((item) => item.is_unread && !notifRef.current.ids.has(item.thread_id));
+    notifRef.current.ids = new Set(items.map((item) => item.thread_id));
+    for (const item of fresh.slice(0, 3)) {
+      try {
+        const alert = new Notification(item.subject || "Nouveau message", {
+          body: item.from?.name || item.from?.email || "Nouveau message",
+          tag: item.thread_id,
+        });
+        alert.onclick = () => {
+          window.focus();
+          openThread(item.thread_id);
+        };
+      } catch {
+        /* notification refusée par le navigateur : on continue sans */
+      }
+    }
+  }, [
+    loadingThreads,
+    threads,
+    notificationsEnabled,
+    activeMailboxId,
+    activeFolderId,
+    query,
+    page,
+    openThread,
+  ]);
 
   // --- Envois programmés / différés (T14) ----------------------------------
   // Une remise est propre à une adresse : la vue n'existe qu'en mono-boîte.
@@ -1470,6 +1528,36 @@ export function MailProvider({ children }) {
     [startUpload, updateCompose]
   );
 
+  /**
+   * Transfert **en pièce jointe** (T20) : le message d'origine (`message/rfc822`)
+   * est joint tel quel à une nouvelle composition, sans citation inline. On
+   * récupère l'octet-source par le flux authentifié puis on le dépose comme une
+   * pièce jointe ordinaire : même chemin d'envoi que les autres pièces, aucun
+   * schéma nouveau.
+   */
+  const openForwardAsAttachment = useCallback(
+    async (message = null) => {
+      const messages = activeThread?.messages || [];
+      const target = message || messages[messages.length - 1];
+      if (!target) return null;
+      const id = openCompose({
+        mailboxId: threadMailboxId,
+        mode: "forward",
+        subject: replySubject(activeThread?.subject, "Fwd"),
+        htmlBody: "",
+      });
+      try {
+        const { blob, filename } = await fetchMessageSource(target.id, threadMailboxId);
+        const name = filename || "message.eml";
+        addAttachments(id, [new File([blob], name, { type: "message/rfc822" })]);
+      } catch (failure) {
+        setError(failure?.detail || "Le message d’origine n’a pas pu être joint.");
+      }
+      return id;
+    },
+    [activeThread, threadMailboxId, openCompose, addAttachments]
+  );
+
   /** Interrompt un dépôt en cours ; la pièce reste en place, annulée. */
   const cancelAttachment = useCallback(
     (id, key) => {
@@ -1623,6 +1711,7 @@ export function MailProvider({ children }) {
       openCompose,
       openReply,
       openForward,
+      openForwardAsAttachment,
       updateCompose,
       closeCompose,
       saveCompose,
@@ -1686,6 +1775,7 @@ export function MailProvider({ children }) {
       openCompose,
       openReply,
       openForward,
+      openForwardAsAttachment,
       updateCompose,
       closeCompose,
       saveCompose,

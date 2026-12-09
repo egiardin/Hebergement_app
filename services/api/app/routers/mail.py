@@ -75,6 +75,9 @@ SNOOZE_UNTIL_PREFIX = "$snoozed-until:"
 # Ignorer (T15) : fil archivé et marqué `$muted` ; une nouvelle réponse arrive en
 # réception mais reste hors de la vue « non lus » tant que le fil est ignoré.
 MUTED_KEYWORD = "$muted"
+# Importance (T20) : marque un fil comme important (`$important`, façon Gmail),
+# sans changement de schéma — c'est un mot-clé JMAP comme `$flagged`.
+IMPORTANT_KEYWORD = "$important"
 # Dossiers soumis à la rétention de Stalwart : l'API en affiche l'échéance.
 RETENTION_ROLES = frozenset({"trash", "junk"})
 # Clé du verrou consultatif PostgreSQL protégeant la tâche de fond de réveil : un
@@ -103,9 +106,9 @@ UNDO_DELAYS = (5, 10, 20, 30)
 # `snooze`/`unsnooze` mettent en attente / réactivent ; `mute`/`unmute` ignorent /
 # réactivent (T15).
 MASS_ACTIONS = frozenset({
-    "read", "unread", "star", "unstar", "archive", "inbox",
-    "trash", "restore", "spam", "unspam", "delete", "label", "unlabel",
-    "snooze", "unsnooze", "mute", "unmute",
+    "read", "unread", "star", "unstar", "important", "unimportant",
+    "archive", "inbox", "trash", "restore", "spam", "unspam", "delete",
+    "label", "unlabel", "snooze", "unsnooze", "mute", "unmute",
 })
 # Couleur des libellés : Stalwart n'en persiste aucune, on la déduit du nom pour
 # qu'elle soit stable, identique d'un appareil à l'autre, sans changer le schéma.
@@ -121,6 +124,7 @@ IN_ROLES = {
     "trash": "trash", "corbeille": "trash", "deleted": "trash",
     "junk": "junk", "spam": "junk", "indesirables": "junk", "indésirables": "junk",
     "archive": "archive", "archives": "archive",
+    "snoozed": "snoozed", "en-attente": "snoozed", "attente": "snoozed",
 }
 SUMMARY_PROPERTIES = [
     "id", "threadId", "receivedAt", "subject", "preview", "from",
@@ -1315,6 +1319,10 @@ async def summaries(
                 (message.get("keywords") or {}).get(MUTED_KEYWORD, False)
                 for message in messages
             ),
+            "is_important": any(
+                (message.get("keywords") or {}).get(IMPORTANT_KEYWORD, False)
+                for message in messages
+            ),
             "snoozed_until": (
                 min(deadlines).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
                 if deadlines else None
@@ -1489,6 +1497,7 @@ async def get_thread(
             "html_body": body_text(message, "htmlBody"),
             "text_body": body_text(message, "textBody"),
             "is_unread": unread(message),
+            "is_important": bool((message.get("keywords") or {}).get(IMPORTANT_KEYWORD)),
             "attachments": attachments,
             # Échéance de purge indicative pour un message en Corbeille/Indésirables.
             "expires_at": retention_expiry(message, retention_ids),
@@ -2214,6 +2223,10 @@ def action_patch(
         return {"keywords/$flagged": True}
     if action == "unstar":
         return {"keywords/$flagged": None}
+    if action == "important":
+        return {f"keywords/{IMPORTANT_KEYWORD}": True}
+    if action == "unimportant":
+        return {f"keywords/{IMPORTANT_KEYWORD}": None}
     if action == "archive":
         if not roles.inbox or roles.inbox not in mailboxes:
             return None
@@ -2754,6 +2767,36 @@ async def download_attachment(
         client = await mail.client(mailbox_id)
         upstream = await client.download(local_id, name)
         return AttachmentResponse(upstream, http, name, mime, inline and can_inline(mime))
+    except BaseException:
+        with CancelScope(shield=True):
+            await http.aclose()
+        raise
+
+
+def source_filename(subject: str) -> str:
+    """Nom du fichier `.eml` d'un message, tiré de son objet (caractères retirés)."""
+    base = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", subject or "").strip()
+    return f"{(base or 'message')[:120]}.eml"
+
+
+@router.get("/messages/{message_id}/source")
+async def download_message_source(
+    message_id: str, request: Request, repository: MailRepository = Depends(get_repository)
+):
+    """Télécharge le message d'origine (`.eml`, RFC 5322) tel que reçu (T20).
+
+    Flux borné à la boîte du jeton (mono-boîte) : « télécharger l'original » et
+    « transférer en pièce jointe » partagent ce même octet-source.
+    """
+    mailbox_id = mailbox_selector(request, unified=False)
+    http = http_client()
+    mail = MailContext(repository, http)
+    try:
+        client = await mail.client(mailbox_id)
+        blob_id, subject = await client.message_source(jmap_id(message_id))
+        name = source_filename(subject)
+        upstream = await client.download(blob_id, name)
+        return AttachmentResponse(upstream, http, name, "message/rfc822")
     except BaseException:
         with CancelScope(shield=True):
             await http.aclose()

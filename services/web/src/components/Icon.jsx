@@ -56,6 +56,13 @@ export const Icon = {
       <path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z" />
     </Svg>
   ),
+  // Importance (T20) : fanion — marque un fil comme important (`$important`).
+  Flag: ({ filled, ...props }) => (
+    <Svg {...props} fill={filled ? "#e0a500" : "none"} stroke={filled ? "#e0a500" : "currentColor"}>
+      <path d="M4 21V4" />
+      <path d="M4 4h13l-2.5 4 2.5 4H4" />
+    </Svg>
+  ),
   Archive: (props) => (
     <Svg {...props}>
       <rect x="3" y="4" width="18" height="4" rx="1" />
@@ -109,6 +116,14 @@ export const Icon = {
       <path d="M12 3v12" />
       <path d="m7 10 5 5 5-5" />
       <path d="M5 21h14" />
+    </Svg>
+  ),
+  // Import (T20) : flèche vers le haut, pendant de « Download ».
+  Upload: (props) => (
+    <Svg {...props}>
+      <path d="M12 21V9" />
+      <path d="m7 14 5-5 5 5" />
+      <path d="M5 3h14" />
     </Svg>
   ),
   Close: (props) => (
@@ -291,6 +306,13 @@ export const Icon = {
       <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
       <path d="M18 8a6 6 0 0 0-9.33-5" />
       <path d="m2 2 20 20" />
+    </Svg>
+  ),
+  // Notifications bureau (T20) : cloche active, posée à côté de sa variante barrée.
+  Bell: (props) => (
+    <Svg {...props}>
+      <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+      <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
     </Svg>
   ),
   // Réglages (T16) : engrenage.

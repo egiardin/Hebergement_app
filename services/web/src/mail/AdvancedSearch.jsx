@@ -19,6 +19,9 @@ const IS_OPTIONS = [
   { value: "unread", label: "Non lu" },
   { value: "read", label: "Lu" },
   { value: "starred", label: "Suivi d’une étoile" },
+  { value: "important", label: "Important" },
+  { value: "muted", label: "Ignoré" },
+  { value: "snoozed", label: "En attente" },
 ];
 
 const EMPTY = {
@@ -33,6 +36,10 @@ const EMPTY = {
   has_attachment: false,
   after: "",
   before: "",
+  larger: "",
+  smaller: "",
+  older_than: "",
+  newer_than: "",
 };
 
 function Field({ label, children }) {
@@ -157,6 +164,38 @@ export default function AdvancedSearch({ onClose }) {
             type="date"
             value={fields.before}
             onChange={(event) => set("before", event.target.value)}
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Plus grand que">
+          <input
+            value={fields.larger}
+            onChange={(event) => set("larger", event.target.value)}
+            placeholder="ex. 5M (K, M, G)"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Plus petit que">
+          <input
+            value={fields.smaller}
+            onChange={(event) => set("smaller", event.target.value)}
+            placeholder="ex. 500K"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Plus vieux que">
+          <input
+            value={fields.older_than}
+            onChange={(event) => set("older_than", event.target.value)}
+            placeholder="ex. 1y (d, m, y)"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Plus récent que">
+          <input
+            value={fields.newer_than}
+            onChange={(event) => set("newer_than", event.target.value)}
+            placeholder="ex. 7d"
             className={inputClass}
           />
         </Field>

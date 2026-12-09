@@ -7,6 +7,8 @@ Aucun accès réseau n'est requis.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from app.services import mail_search
@@ -160,6 +162,58 @@ def test_date_bounds_map_inclusively_to_jmap():
     }
 
 
+# --- États étendus (T20) ------------------------------------------------------
+
+def test_importance_and_state_keywords_map_to_jmap():
+    resolve = resolve_with({})
+    assert mail_search.to_jmap(mail_search.parse("is:important"), resolve) == {
+        "hasKeyword": "$important"
+    }
+    assert mail_search.to_jmap(mail_search.parse("is:muted"), resolve) == {"hasKeyword": "$muted"}
+    assert mail_search.to_jmap(mail_search.parse("is:snoozed"), resolve) == {"hasKeyword": "$snoozed"}
+
+
+def test_in_snoozed_resolves_to_a_mailbox():
+    resolve = resolve_with({("in", "snoozed"): "f-snoozed"})
+    assert mail_search.to_jmap(mail_search.parse("in:snoozed"), resolve) == {"inMailbox": "f-snoozed"}
+
+
+# --- Tailles (T20) ------------------------------------------------------------
+
+def test_size_operators_map_to_jmap_bytes():
+    resolve = resolve_with({})
+    assert mail_search.to_jmap(mail_search.parse("larger:10M"), resolve) == {"minSize": 10485760}
+    assert mail_search.to_jmap(mail_search.parse("size:1K"), resolve) == {"minSize": 1024}
+    assert mail_search.to_jmap(mail_search.parse("smaller:2G"), resolve) == {"maxSize": 2 * 1024 ** 3}
+    assert mail_search.to_jmap(mail_search.parse("larger:500"), resolve) == {"minSize": 500}
+
+
+def test_invalid_size_is_rejected():
+    with pytest.raises(SearchError):
+        mail_search.parse("larger:gros")
+    with pytest.raises(SearchError):
+        mail_search.parse("smaller:1T")
+
+
+# --- Bornes relatives (T20) ---------------------------------------------------
+
+def test_relative_dates_map_to_absolute_bounds():
+    resolve = resolve_with({})
+    older = mail_search.to_jmap(mail_search.parse("older_than:1d"), resolve)
+    newer = mail_search.to_jmap(mail_search.parse("newer_than:1d"), resolve)
+    assert set(older) == {"before"}
+    assert set(newer) == {"after"}
+    form = "%Y-%m-%dT%H:%M:%SZ"
+    when = datetime.strptime(older["before"], form).replace(tzinfo=timezone.utc)
+    delta = datetime.now(timezone.utc) - when
+    assert timedelta(hours=23) < delta < timedelta(hours=25)
+
+
+def test_relative_unit_is_mandatory():
+    with pytest.raises(SearchError):
+        mail_search.parse("older_than:7")
+
+
 # --- Équivalence saisie libre ↔ formulaire avancé ----------------------------
 
 def test_form_and_typed_query_build_the_same_tree():
@@ -176,6 +230,21 @@ def test_form_and_typed_query_build_the_same_tree():
         "after:2026-01-02 is:unread has:attachment"
     )
     assert mail_search.parse(mail_search.build_query(fields)) == mail_search.parse(typed)
+
+
+def test_form_and_typed_query_agree_on_extended_criteria():
+    """Les nouveaux critères (importance, tailles) suivent la même équivalence."""
+    fields = {"is": ["important", "snoozed"], "larger": "1048576", "smaller": "5242880"}
+    typed = "larger:1048576 smaller:5242880 is:important is:snoozed"
+    assert mail_search.parse(mail_search.build_query(fields)) == mail_search.parse(typed)
+
+
+def test_form_relative_bounds_are_emitted_in_order():
+    """Les bornes relatives du formulaire suivent l'ordre canonique de la requête."""
+    fields = {"larger": "1M", "older_than": "2y", "newer_than": "7d", "is": ["muted"]}
+    assert mail_search.build_query(fields) == (
+        "larger:1M older_than:2y newer_than:7d is:muted"
+    )
 
 
 def test_equivalent_entry_points_yield_the_same_jmap_filter():

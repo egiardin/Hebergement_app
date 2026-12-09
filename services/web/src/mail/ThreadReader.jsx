@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import Avatar from "../components/Avatar.jsx";
 import Icon from "../components/Icon.jsx";
-import { cidToken, downloadAttachment, fetchAttachment, previewKind } from "../lib/attachments.js";
+import { cidToken, downloadAttachment, downloadMessageSource, fetchAttachment, previewKind } from "../lib/attachments.js";
 import { displayName, fullDate, formatSize, listDate, recipientsLabel } from "../lib/format.js";
 import { collapseQuotes, countRemoteImages, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
 import AttachmentPreview from "./AttachmentPreview.jsx";
@@ -50,7 +50,17 @@ function Attachment({ file, mailboxId, onPreview }) {
 }
 
 /** Message déplié : en-têtes détaillés, corps HTML assaini (citations repliées) ou texte. */
-function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyAll, onForward }) {
+function MessageCard({
+  message,
+  mailboxId,
+  showText,
+  onToggle,
+  onReply,
+  onReplyAll,
+  onForward,
+  onDownloadSource,
+  onForwardAsAttachment,
+}) {
   const [imagesShown, setImagesShown] = useState(false);
   const [previewFile, setPreviewFile] = useState(null);
   // Images incorporées (`cid:`) du corps, résolues en URL d'objet locales via le
@@ -198,6 +208,20 @@ function MessageCard({ message, mailboxId, showText, onToggle, onReply, onReplyA
         >
           <Icon.Send size={15} /> Transférer
         </button>
+        <button
+          type="button"
+          onClick={onForwardAsAttachment}
+          className="flex items-center gap-1.5 text-xs font-bold text-muted transition hover:text-forest"
+        >
+          <Icon.Attach size={15} /> Transférer en pièce jointe
+        </button>
+        <button
+          type="button"
+          onClick={onDownloadSource}
+          className="flex items-center gap-1.5 text-xs font-bold text-muted transition hover:text-forest"
+        >
+          <Icon.Download size={15} /> Télécharger l’original
+        </button>
       </div>
 
       {previewFile ? (
@@ -242,6 +266,7 @@ export default function ThreadReader({ className = "flex" }) {
     activeMailboxId,
     openReply,
     openForward,
+    openForwardAsAttachment,
     closeThread,
     runAction,
     threads,
@@ -267,12 +292,13 @@ export default function ThreadReader({ className = "flex" }) {
   const mailboxId =
     activeMailboxId === "all" ? Number((activeThread?.thread_id || "").split(":")[0]) : activeMailboxId;
 
-  // Le détail du fil ne porte ni l'étoile, ni la mise en attente, ni le silence (T15) :
-  // on les lit sur la ligne correspondante de la liste.
+  // Le détail du fil ne porte ni l'étoile, ni la mise en attente, ni le silence (T15),
+  // ni l'importance (T20) : on les lit sur la ligne correspondante de la liste.
   const row = threads.items.find((item) => item.thread_id === activeThread?.thread_id);
   const starred = Boolean(row?.is_starred);
   const snoozed = Boolean(row?.snoozed_until);
   const muted = Boolean(row?.is_muted);
+  const important = Boolean(row?.is_important);
 
   /**
    * Actions du fil : mêmes commandes métier que la barre d'actions et les menus.
@@ -319,6 +345,17 @@ export default function ThreadReader({ className = "flex" }) {
                 }`}
               >
                 <Icon.Star size={17} filled={starred} />
+              </button>
+              <button
+                type="button"
+                onClick={() => command(important ? "unimportant" : "important")}
+                aria-label={important ? "Ne plus marquer comme important" : "Marquer comme important"}
+                title={important ? "Ne plus marquer comme important" : "Marquer comme important"}
+                className={`flex h-9 w-9 flex-none items-center justify-center rounded-full transition hover:bg-cream ${
+                  important ? "text-[#e0a500]" : "text-muted hover:text-ink"
+                }`}
+              >
+                <Icon.Flag size={17} filled={important} />
               </button>
               <button
                 type="button"
@@ -456,6 +493,10 @@ export default function ThreadReader({ className = "flex" }) {
                   onReply={() => openReply(message)}
                   onReplyAll={() => openReply(message, true)}
                   onForward={() => openForward(message)}
+                  onForwardAsAttachment={() => openForwardAsAttachment(message)}
+                  onDownloadSource={() =>
+                    downloadMessageSource(message.id, mailboxId).catch(() => {})
+                  }
                 />
               ) : (
                 <CollapsedMessage

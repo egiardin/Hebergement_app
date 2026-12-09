@@ -307,6 +307,7 @@ function RuleCard({ rule, folders, index, count, onPatch, onMove, onRemove }) {
 export default function RulesDialog({ mailboxId, onClose }) {
   const { folders } = useMail();
   const dialogRef = useRef(null);
+  const fileRef = useRef(null);
   useFocusScope(true, dialogRef, onClose, { trap: true, initial: '[data-rules-close]' });
   const [rules, setRules] = useState([]);
   const [blocks, setBlocks] = useState([]);
@@ -442,6 +443,48 @@ export default function RulesDialog({ mailboxId, onClose }) {
       setError(failure?.detail || "L’application rétroactive a échoué.");
     } finally {
       setStatus("idle");
+    }
+  };
+
+  /**
+   * Exporte les règles courantes en `.json`, au format strict du contrat
+   * (`{ "rules": [ … ] }`). Le fichier est **réimportable** tel quel sur une
+   * autre adresse, ou conservé comme sauvegarde.
+   */
+  const exportRules = () => {
+    setError("");
+    setNotice("");
+    const blob = new Blob([JSON.stringify(rulesPayload(rules), null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "regles-classement.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+    setNotice(`${rules.length} règle(s) exportée(s).`);
+  };
+
+  /**
+   * Importe des règles depuis un fichier `.json`. Le contenu **remplace** les
+   * règles de l'éditeur ; rien n'est envoyé au serveur avant « Enregistrer ».
+   * Un fichier hors format (`{ "rules": [ … ] }`) est refusé sans rien changer.
+   */
+  const importRules = async (file) => {
+    setError("");
+    setNotice("");
+    try {
+      const parsed = JSON.parse(await file.text());
+      const list = Array.isArray(parsed?.rules) ? parsed.rules : null;
+      if (!list) throw new Error("format");
+      setRules(list.map(fromServer));
+      setPreview(null);
+      setNotice(`${list.length} règle(s) importée(s). Enregistre pour les appliquer.`);
+    } catch {
+      setError('Fichier invalide : format attendu { "rules": [ … ] }.');
     }
   };
 
@@ -620,6 +663,34 @@ export default function RulesDialog({ mailboxId, onClose }) {
             className="rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest disabled:opacity-40"
           >
             {status === "applying" ? "Application…" : "Appliquer aux messages reçus"}
+          </button>
+          <span className="flex-1" />
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file) importRules(file);
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileRef.current?.click()}
+            disabled={loading}
+            className="flex items-center gap-1.5 rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest disabled:opacity-40"
+          >
+            <Icon.Upload size={14} /> Importer
+          </button>
+          <button
+            type="button"
+            onClick={exportRules}
+            disabled={loading || !rules.length}
+            className="flex items-center gap-1.5 rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest disabled:opacity-40"
+          >
+            <Icon.Download size={14} /> Exporter
           </button>
         </footer>
       </div>

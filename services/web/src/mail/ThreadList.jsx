@@ -64,6 +64,11 @@ function RowMenu({ item, onCommand, onSnooze, onLabels, onClose }) {
       icon: Icon.BellOff,
       label: item.is_muted ? "Ne plus ignorer" : "Ignorer",
     },
+    {
+      action: item.is_important ? "unimportant" : "important",
+      icon: Icon.Flag,
+      label: item.is_important ? "Ne plus marquer comme important" : "Marquer comme important",
+    },
     { action: "label", icon: Icon.Tag, label: "Étiqueter" },
     { action: "archive", icon: Icon.Archive, label: "Archiver" },
     { action: "inbox", icon: Icon.Inbox, label: "Remettre en réception" },
@@ -258,8 +263,17 @@ function ThreadRow({
 
           <p className="mt-0.5 truncate text-xs text-muted">{item.snippet}</p>
 
-          {account || item.labels?.length || item.is_muted || item.snoozed_until || item.expires_at ? (
+          {account || item.labels?.length || item.is_muted || item.is_important || item.snoozed_until || item.expires_at ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              {item.is_important ? (
+                <span
+                  className="flex items-center gap-1 rounded-full border border-line bg-soft px-2 py-0.5 text-[10px] font-bold text-amber-700"
+                  title="Conversation marquée importante"
+                >
+                  <Icon.Flag size={11} filled />
+                  Important
+                </span>
+              ) : null}
               {item.snoozed_until ? (
                 <span
                   className="flex items-center gap-1 rounded-full border border-line bg-soft px-2 py-0.5 text-[10px] font-bold text-forest-dark"
@@ -739,6 +753,7 @@ export default function ThreadList({ className = "flex" }) {
             <ToolbarButton icon={Icon.Inbox} label="Lu" onClick={() => runSelection("read")} />
             <ToolbarButton icon={Icon.Inbox} label="Non lu" onClick={() => runSelection("unread")} />
             <ToolbarButton icon={Icon.Star} label="Étoile" onClick={() => runSelection("star")} />
+            <ToolbarButton icon={Icon.Flag} label="Important" onClick={() => runSelection("important")} />
             {labels.length && !scopeExtended ? (
               <ToolbarButton
                 icon={Icon.Tag}

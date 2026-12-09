@@ -10,10 +10,12 @@ Première grammaire livrée :
 - texte libre et « expression entre guillemets » ;
 - `from:`, `to:`, `cc:`, `bcc:`, `subject:`, `body:` ;
 - `label:` (nom de libellé, espaces admis entre guillemets) ;
-- `in:` (`inbox`, `sent`, `drafts`, `trash`, `junk`/`spam`, `archive`, `anywhere`) ;
-- `is:read`, `is:unread`, `is:starred` ;
+- `in:` (`inbox`, `sent`, `drafts`, `trash`, `junk`/`spam`, `archive`, `snoozed`,
+  `anywhere`) ;
+- `is:read`, `is:unread`, `is:starred`, `is:important`, `is:muted`, `is:snoozed` ;
 - `has:attachment` ;
-- `after:`, `before:` (dates) ;
+- `after:`, `before:`, `older_than:`, `newer_than:` (dates absolues ou relatives) ;
+- `larger:`, `smaller:`, `size:` (taille en octets, `K`/`M`/`G` binaires) ;
 - négation `-terme` et opérateur `OR`.
 
 `filename:` est **reconnu mais indisponible** : Stalwart 1.2.4 n'expose aucun filtre
@@ -31,23 +33,42 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 _FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _DATE_ONLY = re.compile(r"(\d{4})[/-](\d{2})[/-](\d{2})")
 _QUOTE_NEEDED = re.compile(r'\s|"')
+_SIZE_VALUE = re.compile(r"(\d+)([KMG]?)", re.IGNORECASE)
+_RELATIVE_VALUE = re.compile(r"(\d+)([dmy])", re.IGNORECASE)
 
 # `in:` sans contrainte de dossier : la condition est vide (tout correspond).
 IN_ANYWHERE = frozenset({"anywhere", "all", "tous", "partout"})
 
 # Champs textuels acceptés : le filtre JMAP porte le même nom.
 _TEXT_FIELDS = frozenset({"text", "from", "to", "cc", "bcc", "subject", "body"})
-_IS_VALUES = frozenset({"read", "unread", "starred"})
+# `is:` → mot-clé JMAP. `unread` est une **négation** de `$seen`.
+_IS_KEYWORDS = {
+    "read": ("hasKeyword", "$seen"),
+    "unread": ("notKeyword", "$seen"),
+    "starred": ("hasKeyword", "$flagged"),
+    "important": ("hasKeyword", "$important"),
+    "muted": ("hasKeyword", "$muted"),
+    "snoozed": ("hasKeyword", "$snoozed"),
+}
+_IS_VALUES = frozenset(_IS_KEYWORDS)
+# Multiplicateurs binaires des tailles (`larger:10M`).
+_SIZE_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+# Unités des bornes relatives (`older_than:2y`) — jours, mois (30 j), années (365 j).
+_RELATIVE_UNITS = {"d": 1, "m": 30, "y": 365}
 
 # Champs du formulaire avancé, dans l'ordre de la requête reconstruite.
 FORM_FIELDS = ("from", "to", "cc", "subject", "label", "in")
 FORM_INSTANTS = ("after", "before")
+# Bornes de taille du formulaire (`larger` ⇒ minSize, `smaller` ⇒ maxSize).
+FORM_SIZES = ("larger", "smaller")
+# Bornes relatives du formulaire (`older_than`/`newer_than`, unité obligatoire).
+FORM_RELATIVES = ("older_than", "newer_than")
 
 
 class SearchError(Exception):
@@ -128,6 +149,14 @@ def build_query(fields: dict[str, Any]) -> str:
         value = str(fields.get(name) or "").strip()
         if value:
             parts.append(f"{name}:{value}")
+    for name in FORM_SIZES:
+        value = str(fields.get(name) or "").strip()
+        if value:
+            parts.append(f"{name}:{value}")
+    for name in FORM_RELATIVES:
+        value = str(fields.get(name) or "").strip()
+        if value:
+            parts.append(f"{name}:{value}")
     state = fields.get("is")
     for item in [state] if isinstance(state, str) else (state or []):
         item = str(item or "").strip()
@@ -180,6 +209,15 @@ def _term(field: str | None, value: str) -> Node:
         return Term("has", key) if key == "attachment" else Term("text", f"{field}:{value}")
     if field in {"after", "before"}:
         return Term(field, _instant(field, value))
+    if field in {"larger", "size"}:
+        # `size:` et `larger:` visent les messages plus grands (Gmail).
+        return Term("minSize", _size(field, value))
+    if field == "smaller":
+        return Term("maxSize", _size(field, value))
+    if field in {"older_than", "newer_than"}:
+        # `older_than:` ⇒ reçu **avant** (maintenant − durée) ; `newer_than:` ⇒ après.
+        bound = "before" if field == "older_than" else "after"
+        return Term(bound, _relative(field, value))
     # Opérateur inconnu : conservé comme texte libre (comportement Gmail).
     return Term("text", f"{field}:{value}")
 
@@ -205,20 +243,46 @@ def _instant(field: str, value: str) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _size(field: str, value: str) -> str:
+    """Taille en octets (`10`, `10K`, `1M`, `2G`), telle qu'attendue par JMAP."""
+    match = _SIZE_VALUE.fullmatch(value.strip())
+    if match is None:
+        raise SearchError(
+            f"La taille de « {field}: » est invalide (attendu un nombre, éventuellement suivi de K, M ou G)."
+        )
+    number, unit = match.groups()
+    return str(int(number) * _SIZE_UNITS[unit.casefold()])
+
+
+def _relative(field: str, value: str) -> str:
+    """Borne relative (`older_than:1y`) convertie en date absolue UTC.
+
+    L'unité est obligatoire : `d` (jours), `m` (mois, 30 jours), `y` (années, 365
+    jours). L'horloge est lue ici, à l'instant de la recherche.
+    """
+    match = _RELATIVE_VALUE.fullmatch(value.strip())
+    if match is None:
+        raise SearchError(
+            f"La durée de « {field}: » est invalide (attendu un nombre suivi de d, m ou y)."
+        )
+    number, unit = match.groups()
+    moment = datetime.now(timezone.utc) - timedelta(days=int(number) * _RELATIVE_UNITS[unit.casefold()])
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _term_filter(term: Term, resolve: Callable[[str, str], str]) -> dict[str, Any]:
     field, value = term.field, term.value
     if field in _TEXT_FIELDS:
         return {field: value}
     if field == "is":
-        if value == "read":
-            return {"hasKeyword": "$seen"}
-        if value == "unread":
-            return {"notKeyword": "$seen"}
-        return {"hasKeyword": "$flagged"}
+        operator, keyword = _IS_KEYWORDS[value]
+        return {operator: keyword}
     if field == "has":
         return {"hasAttachment": True}
     if field in {"after", "before"}:
         return {field: value}
+    if field in {"minSize", "maxSize"}:
+        return {field: int(value)}
     if field == "in":
         if value.casefold() in IN_ANYWHERE:
             return {}
