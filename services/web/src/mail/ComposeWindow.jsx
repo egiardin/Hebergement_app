@@ -94,7 +94,7 @@ function SchedulePanel({ compose, onClose }) {
   ];
 
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-line bg-cream px-4 py-2">
+    <div className="flex flex-wrap items-center gap-2 rounded-input border border-[#dadce0] bg-white px-3 py-2">
       <label className="flex items-center gap-2 text-[11px] font-bold text-muted">
         Date et heure
         <input
@@ -138,16 +138,20 @@ function SchedulePanel({ compose, onClose }) {
   );
 }
 
+/** Ligne de champ « façon Gmail » : libellé gris, valeur, soulignement fin. */
 function Field({ label, value, onChange, placeholder, type = "text" }) {
   return (
-    <label className="flex items-center gap-2 border-b border-line px-4 py-2">
-      <span className="w-8 flex-none text-xs font-bold text-muted">{label}</span>
+    <label
+      data-compose-field
+      className="flex items-center gap-3 border-b border-[#dadce0] px-5 py-2.5"
+    >
+      <span className="w-[42px] flex-none text-sm text-[#5f6368]">{label}</span>
       <input
         type={type}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
-        className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted"
+        className="min-w-0 flex-1 bg-transparent text-sm text-[#202124] outline-none placeholder:text-[#9aa0a6]"
       />
     </label>
   );
@@ -159,7 +163,7 @@ function Field({ label, value, onChange, placeholder, type = "text" }) {
  * fragment en cours de frappe et laisse une virgule pour enchaîner — la saisie
  * libre reste toujours possible.
  */
-function RecipientField({ label, value, onChange, placeholder, suggestions, primary = false }) {
+function RecipientField({ label, value, onChange, placeholder, suggestions, primary = false, trailing = null }) {
   const [open, setOpen] = useState(false);
   const tokens = String(value || "").split(/[,;]/);
   const typing = (tokens[tokens.length - 1] || "").trim().toLowerCase();
@@ -179,9 +183,9 @@ function RecipientField({ label, value, onChange, placeholder, suggestions, prim
   };
 
   return (
-    <div className="relative border-b border-line">
-      <label className="flex items-center gap-2 px-4 py-2">
-        <span className="w-8 flex-none text-xs font-bold text-muted">{label}</span>
+    <div data-compose-field className="relative border-b border-[#dadce0]">
+      <label className="flex items-center gap-3 px-5 py-2.5">
+        <span className="w-[42px] flex-none text-sm text-[#5f6368]">{label}</span>
         <input
           value={value}
           data-compose-primary={primary ? "" : undefined}
@@ -195,18 +199,19 @@ function RecipientField({ label, value, onChange, placeholder, suggestions, prim
             if (event.key === "Escape") setOpen(false);
           }}
           placeholder={placeholder}
-          className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted"
+          className="min-w-0 flex-1 bg-transparent text-sm text-[#202124] outline-none placeholder:text-[#9aa0a6]"
         />
+        {trailing}
       </label>
       {open && visible.length ? (
-        <ul className="absolute left-8 right-2 top-full z-20 max-h-56 overflow-y-auto rounded-input border border-line bg-white py-1 shadow-card">
+        <ul className="absolute left-[68px] right-2 top-full z-20 max-h-56 overflow-y-auto rounded-input border border-[#dadce0] bg-white py-1 shadow-card">
           {visible.map((item) => (
             <li key={item.email}>
               <button
                 type="button"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => commit(item.email)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition hover:bg-cream"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition hover:bg-[#f2f6fc]"
               >
                 <span className="min-w-0 flex-1 truncate text-xs">
                   <span className="font-bold text-ink">{item.name || item.email}</span>
@@ -233,7 +238,7 @@ function ToolButton({ icon, label, onClick }) {
       aria-label={label}
       onMouseDown={(event) => event.preventDefault()}
       onClick={onClick}
-      className="flex h-7 w-7 flex-none items-center justify-center rounded text-muted transition hover:bg-cream hover:text-ink"
+      className="flex h-8 w-8 flex-none items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.06] hover:text-[#202124]"
     >
       {icon}
     </button>
@@ -451,11 +456,11 @@ export default function ComposeWindow({ compose }) {
 
   if (compose.minimized) {
     return (
-      <div className="pointer-events-auto w-[320px] overflow-hidden rounded-t-card border border-line bg-ink shadow-chat">
+      <div className="compose-window pointer-events-auto w-[320px] overflow-hidden rounded-t-xl border border-[#dadce0] bg-[#f2f6fc] shadow-[0_8px_28px_rgba(0,0,0,.24)]">
         <button
           type="button"
           onClick={() => updateCompose(compose.id, { minimized: false })}
-          className="flex w-full items-center gap-3 px-4 py-3 text-left text-white"
+          className="flex w-full items-center gap-3 px-4 py-3 text-left text-[#202124] transition hover:bg-black/[.06]"
         >
           <Icon.Compose size={16} />
           <span className="min-w-0 flex-1 truncate text-sm font-bold">
@@ -478,8 +483,10 @@ export default function ComposeWindow({ compose }) {
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
-      className={`pointer-events-auto relative flex flex-col overflow-hidden bg-white shadow-chat max-lg:fixed max-lg:inset-0 max-lg:z-50 max-lg:rounded-none max-lg:border-0 lg:rounded-t-card lg:border lg:border-line ${
-        compose.maximized ? "lg:h-[70vh] lg:w-[560px]" : "lg:h-[460px] lg:w-[460px]"
+      className={`compose-window pointer-events-auto relative flex flex-col overflow-hidden bg-white shadow-[0_8px_28px_rgba(0,0,0,.24)] max-lg:fixed max-lg:inset-0 max-lg:z-50 max-lg:rounded-none max-lg:border-0 lg:rounded-t-xl lg:border lg:border-[#dadce0] ${
+        compose.maximized
+          ? "lg:h-[88vh] lg:w-[92vw] lg:max-w-[1180px]"
+          : "lg:h-[76vh] lg:w-[680px] lg:max-w-[92vw]"
       }`}
     >
       {dragging ? (
@@ -487,15 +494,15 @@ export default function ComposeWindow({ compose }) {
           Dépose ici — les images seront insérées dans le message, les autres fichiers joints.
         </div>
       ) : null}
-      <header className="flex items-center gap-2 bg-ink px-4 py-3 text-white">
-        <span className="min-w-0 flex-1 truncate text-sm font-bold">
+      <header className="flex items-center gap-1 bg-[#f2f6fc] px-4 py-2.5 text-[#202124]">
+        <span className="min-w-0 flex-1 truncate text-sm font-medium">
           {compose.subject || "Nouveau message"}
         </span>
         <button
           type="button"
           aria-label={compose.maximized ? "Réduire" : "Agrandir"}
           onClick={() => updateCompose(compose.id, { maximized: !compose.maximized })}
-          className="flex h-6 w-6 items-center justify-center rounded transition hover:bg-white/15"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.08]"
         >
           {compose.maximized ? <Icon.Minimize size={15} /> : <Icon.Maximize size={15} />}
         </button>
@@ -507,7 +514,7 @@ export default function ComposeWindow({ compose }) {
             saveCompose(compose.id);
             updateCompose(compose.id, { minimized: true });
           }}
-          className="flex h-6 w-6 items-center justify-center rounded transition hover:bg-white/15"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.08]"
         >
           <Icon.Chevron size={15} className="rotate-180" />
         </button>
@@ -518,15 +525,18 @@ export default function ComposeWindow({ compose }) {
             updateCompose(compose.id, { htmlBody: readBody() });
             closeCompose(compose.id);
           }}
-          className="flex h-6 w-6 items-center justify-center rounded transition hover:bg-white/15"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.08]"
         >
           <Icon.Close size={15} />
         </button>
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <label className="flex items-center gap-2 border-b border-line px-4 py-2">
-          <span className="w-8 flex-none text-xs font-bold text-muted">De</span>
+        <label
+          data-compose-field
+          className="flex items-center gap-3 border-b border-[#dadce0] px-5 py-2.5"
+        >
+          <span className="w-[42px] flex-none text-sm text-[#5f6368]">De</span>
           <select
             value={senderKnown ? compose.mailboxId : ""}
             disabled={!canChangeSender}
@@ -534,7 +544,7 @@ export default function ComposeWindow({ compose }) {
               updateCompose(compose.id, { mailboxId: Number(event.target.value) })
             }
             title={canChangeSender ? "Adresse d’expédition" : "Expéditeur imposé par la conversation"}
-            className="min-w-0 flex-1 truncate bg-transparent text-sm outline-none disabled:text-muted"
+            className="min-w-0 flex-1 truncate bg-transparent text-sm text-[#202124] outline-none disabled:text-[#9aa0a6]"
           >
             {!senderKnown ? <option value="">Adresse d’expédition indisponible</option> : null}
             {accounts.map((box) => (
@@ -551,6 +561,17 @@ export default function ComposeWindow({ compose }) {
           placeholder="destinataire@exemple.fr, autre@exemple.fr"
           suggestions={suggestions}
           primary
+          trailing={
+            !compose.showCc ? (
+              <button
+                type="button"
+                onClick={() => updateCompose(compose.id, { showCc: true })}
+                className="flex-none rounded-full px-2 py-1 text-xs font-medium text-[#444746] transition hover:bg-black/[.06]"
+              >
+                Cc Cci
+              </button>
+            ) : null
+          }
         />
         {compose.showCc ? (
           <>
@@ -577,149 +598,8 @@ export default function ComposeWindow({ compose }) {
           placeholder="Objet du message"
         />
 
-        <div className="flex items-center gap-3 px-4 py-1.5">
-          {!compose.showCc ? (
-            <button
-              type="button"
-              onClick={() => updateCompose(compose.id, { showCc: true })}
-              className="text-xs font-bold text-muted hover:text-forest"
-            >
-              Cc / Cci
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => fileRef.current?.click()}
-            className="flex items-center gap-1.5 text-xs font-bold text-muted hover:text-forest"
-          >
-            <Icon.Attach size={15} /> Joindre
-          </button>
-          {!compose.textMode ? (
-            <button
-              type="button"
-              onClick={() => imageRef.current?.click()}
-              className="flex items-center gap-1.5 text-xs font-bold text-muted hover:text-forest"
-            >
-              <Icon.Image size={15} /> Insérer une image
-            </button>
-          ) : null}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setTemplateOpen((value) => !value)}
-              disabled={!templates.length}
-              aria-expanded={templateOpen}
-              title={
-                templates.length
-                  ? "Insérer un modèle de réponse"
-                  : "Aucun modèle — ajoutes-en dans les Réglages"
-              }
-              className="flex items-center gap-1.5 text-xs font-bold text-muted hover:text-forest disabled:opacity-40"
-            >
-              <Icon.Draft size={15} /> Modèle
-            </button>
-            {templateOpen && templates.length ? (
-              <>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-hidden="true"
-                  onClick={() => setTemplateOpen(false)}
-                  className="fixed inset-0 z-10 cursor-default"
-                />
-                <ul
-                  ref={templateMenuRef}
-                  role="menu"
-                  aria-label="Insérer un modèle de réponse"
-                  className="absolute left-0 top-full z-20 mt-1 w-64 rounded-input border border-line bg-white py-1 shadow-card"
-                >
-                  {templates.map((template) => (
-                    <li key={template.id}>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => applyTemplate(template)}
-                        className="block w-full px-3 py-1.5 text-left transition hover:bg-cream"
-                      >
-                        <span className="block truncate text-xs font-bold text-ink">
-                          {template.name || "Modèle sans nom"}
-                        </span>
-                        {template.subject ? (
-                          <span className="block truncate text-[10px] text-muted">
-                            {template.subject}
-                          </span>
-                        ) : null}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            ) : null}
-          </div>
-          <input ref={fileRef} type="file" multiple hidden onChange={onPickFiles} />
-          <input
-            ref={imageRef}
-            type="file"
-            accept="image/*"
-            multiple
-            hidden
-            onChange={(event) => {
-              attachFiles(event.target.files, { inline: true });
-              event.target.value = "";
-            }}
-          />
-        </div>
-
-        <div
-          role="toolbar"
-          aria-label="Mise en forme"
-          className="flex flex-wrap items-center gap-0.5 border-y border-line px-2 py-1"
-        >
-          {!compose.textMode ? (
-            <>
-              <ToolButton icon={<Icon.Bold size={15} />} label="Gras" onClick={() => format("bold")} />
-              <ToolButton
-                icon={<Icon.Italic size={15} />}
-                label="Italique"
-                onClick={() => format("italic")}
-              />
-              <ToolButton
-                icon={<Icon.Underline size={15} />}
-                label="Souligné"
-                onClick={() => format("underline")}
-              />
-              <span className="mx-1 h-5 w-px flex-none bg-line" aria-hidden="true" />
-              <ToolButton icon={<Icon.Link size={15} />} label="Insérer un lien" onClick={insertLink} />
-              <ToolButton
-                icon={<Icon.Bullets size={15} />}
-                label="Liste à puces"
-                onClick={() => format("insertUnorderedList")}
-              />
-              <ToolButton
-                icon={<Icon.Numbered size={15} />}
-                label="Liste numérotée"
-                onClick={() => format("insertOrderedList")}
-              />
-              <span className="mx-1 h-5 w-px flex-none bg-line" aria-hidden="true" />
-              <ToolButton icon={<Icon.Undo size={15} />} label="Annuler" onClick={() => format("undo")} />
-              <ToolButton icon={<Icon.Redo size={15} />} label="Rétablir" onClick={() => format("redo")} />
-            </>
-          ) : null}
-          <button
-            type="button"
-            onClick={toggleTextMode}
-            aria-pressed={compose.textMode}
-            title={compose.textMode ? "Revenir au format enrichi" : "Écrire en texte simple"}
-            className={`ml-auto flex-none rounded px-2 py-1 text-xs font-bold transition hover:bg-cream ${
-              compose.textMode ? "text-forest" : "text-muted hover:text-ink"
-            }`}
-          >
-            Texte simple
-          </button>
-        </div>
-
         {compose.attachments?.length ? (
-          <div className="flex flex-wrap gap-2 px-4 pb-2 pt-2">
+          <div className="flex flex-wrap gap-2 px-5 pb-2 pt-2">
             {compose.attachments.map((file) => {
               const uploading = file.status === "uploading";
               const failed = file.status === "error" || file.status === "canceled";
@@ -801,7 +681,7 @@ export default function ComposeWindow({ compose }) {
             ref={textRef}
             defaultValue={htmlToText(compose.htmlBody)}
             aria-label="Corps du message en texte simple"
-            className="scroll-thin min-h-0 flex-1 resize-none px-4 py-3 font-sans text-sm leading-relaxed text-ink outline-none"
+            className="scroll-thin min-h-0 flex-1 resize-none px-5 py-4 font-sans text-sm leading-relaxed text-ink outline-none"
           />
         ) : (
           <div
@@ -812,16 +692,65 @@ export default function ComposeWindow({ compose }) {
             role="textbox"
             aria-multiline="true"
             aria-label="Corps du message"
-            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
           />
         )}
       </div>
 
-      <footer className="flex flex-col gap-2 border-t border-line px-4 py-3">
+      <footer className="flex flex-col gap-2 border-t border-[#dadce0] px-3 pb-3 pt-2">
         {scheduleOpen ? (
           <SchedulePanel compose={compose} onClose={() => setScheduleOpen(false)} />
         ) : null}
-        <div className="flex flex-wrap items-center gap-3">
+
+        <div
+          role="toolbar"
+          aria-label="Mise en forme"
+          className="flex flex-wrap items-center gap-0.5 rounded-full bg-[#f2f6fc] px-2 py-1"
+        >
+          {!compose.textMode ? (
+            <>
+              <ToolButton icon={<Icon.Bold size={16} />} label="Gras" onClick={() => format("bold")} />
+              <ToolButton
+                icon={<Icon.Italic size={16} />}
+                label="Italique"
+                onClick={() => format("italic")}
+              />
+              <ToolButton
+                icon={<Icon.Underline size={16} />}
+                label="Souligné"
+                onClick={() => format("underline")}
+              />
+              <span className="mx-1 h-5 w-px flex-none bg-[#c4c7c5]" aria-hidden="true" />
+              <ToolButton icon={<Icon.Link size={16} />} label="Insérer un lien" onClick={insertLink} />
+              <ToolButton
+                icon={<Icon.Bullets size={16} />}
+                label="Liste à puces"
+                onClick={() => format("insertUnorderedList")}
+              />
+              <ToolButton
+                icon={<Icon.Numbered size={16} />}
+                label="Liste numérotée"
+                onClick={() => format("insertOrderedList")}
+              />
+              <span className="mx-1 h-5 w-px flex-none bg-[#c4c7c5]" aria-hidden="true" />
+              <ToolButton icon={<Icon.Undo size={16} />} label="Annuler" onClick={() => format("undo")} />
+              <ToolButton icon={<Icon.Redo size={16} />} label="Rétablir" onClick={() => format("redo")} />
+            </>
+          ) : null}
+          <button
+            type="button"
+            onClick={toggleTextMode}
+            aria-pressed={compose.textMode}
+            title={compose.textMode ? "Revenir au format enrichi" : "Écrire en texte simple"}
+            className={`ml-auto flex-none rounded-full px-3 py-1 text-xs font-medium transition hover:bg-black/[.06] ${
+              compose.textMode ? "text-forest" : "text-[#444746]"
+            }`}
+          >
+            Texte simple
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           <Button onClick={onSend} disabled={sending}>
             <Icon.Send size={16} />
             {sending ? "Envoi…" : compose.sendAt ? "Programmer" : "Envoyer"}
@@ -875,39 +804,128 @@ export default function ComposeWindow({ compose }) {
             Enregistrer le brouillon
           </button>
 
-          <span
-            role="status"
-            aria-live="polite"
-            className="ml-auto flex items-center gap-2 text-[11px] text-muted"
-          >
-            {compose.status === "saving" ? <span>Enregistrement…</span> : null}
-            {compose.status === "saved" ? <span>Enregistré</span> : null}
-            {compose.status === "pending" ? (
-              <span>En attente réseau — sera enregistré à la reconnexion</span>
-            ) : null}
-            {compose.status === "conflict" ? <span>{compose.error}</span> : null}
-            {compose.status === "conflict" ? (
+          <span className="ml-auto flex items-center gap-0.5">
+            <input ref={fileRef} type="file" multiple hidden onChange={onPickFiles} />
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              title="Joindre un fichier"
+              aria-label="Joindre un fichier"
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.06]"
+            >
+              <Icon.Attach size={18} />
+            </button>
+            <input
+              ref={imageRef}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(event) => {
+                attachFiles(event.target.files, { inline: true });
+                event.target.value = "";
+              }}
+            />
+            {!compose.textMode ? (
               <button
                 type="button"
-                onClick={onSave}
-                className="font-bold text-forest hover:underline"
+                onClick={() => imageRef.current?.click()}
+                title="Insérer une image"
+                aria-label="Insérer une image"
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.06]"
               >
-                Reprendre
+                <Icon.Image size={18} />
               </button>
             ) : null}
-            {compose.status === "error" ? <span>{compose.error}</span> : null}
-            {compose.status === "uncertain" ? <span>{compose.error}</span> : null}
-            {compose.status === "uncertain" ? (
+            <div className="relative">
               <button
                 type="button"
-                onClick={onSend}
-                className="font-bold text-forest hover:underline"
+                onClick={() => setTemplateOpen((value) => !value)}
+                disabled={!templates.length}
+                aria-expanded={templateOpen}
+                title={
+                  templates.length
+                    ? "Insérer un modèle de réponse"
+                    : "Aucun modèle — ajoutes-en dans les Réglages"
+                }
+                aria-label="Insérer un modèle de réponse"
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[#444746] transition hover:bg-black/[.06] disabled:opacity-40"
               >
-                Revérifier l’envoi
+                <Icon.Draft size={18} />
               </button>
-            ) : null}
+              {templateOpen && templates.length ? (
+                <>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    onClick={() => setTemplateOpen(false)}
+                    className="fixed inset-0 z-10 cursor-default"
+                  />
+                  <ul
+                    ref={templateMenuRef}
+                    role="menu"
+                    aria-label="Insérer un modèle de réponse"
+                    className="absolute bottom-full right-0 z-20 mb-2 w-64 rounded-input border border-[#dadce0] bg-white py-1 shadow-card"
+                  >
+                    {templates.map((template) => (
+                      <li key={template.id}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => applyTemplate(template)}
+                          className="block w-full px-3 py-1.5 text-left transition hover:bg-[#f2f6fc]"
+                        >
+                          <span className="block truncate text-xs font-bold text-ink">
+                            {template.name || "Modèle sans nom"}
+                          </span>
+                          {template.subject ? (
+                            <span className="block truncate text-[10px] text-muted">
+                              {template.subject}
+                            </span>
+                          ) : null}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : null}
+            </div>
           </span>
         </div>
+
+        <span
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center gap-2 text-[11px] text-muted"
+        >
+          {compose.status === "saving" ? <span>Enregistrement…</span> : null}
+          {compose.status === "saved" ? <span>Enregistré</span> : null}
+          {compose.status === "pending" ? (
+            <span>En attente réseau — sera enregistré à la reconnexion</span>
+          ) : null}
+          {compose.status === "conflict" ? <span>{compose.error}</span> : null}
+          {compose.status === "conflict" ? (
+            <button
+              type="button"
+              onClick={onSave}
+              className="font-bold text-forest hover:underline"
+            >
+              Reprendre
+            </button>
+          ) : null}
+          {compose.status === "error" ? <span>{compose.error}</span> : null}
+          {compose.status === "uncertain" ? <span>{compose.error}</span> : null}
+          {compose.status === "uncertain" ? (
+            <button
+              type="button"
+              onClick={onSend}
+              className="font-bold text-forest hover:underline"
+            >
+              Revérifier l’envoi
+            </button>
+          ) : null}
+        </span>
       </footer>
 
       {preview ? (

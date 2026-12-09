@@ -47,6 +47,24 @@ body {
   outline: none;
 }
 
+/*
+ * Fenêtre de rédaction (style Gmail) : à l'intérieur, l'anneau de focus global
+ * (vert) est remplacé par des indicateurs plus discrets — soulignement du champ
+ * au focus, fond des boutons. On évite le « rectangle vert » au clic.
+ */
+.compose-window :where(a, button, input, select, textarea, [contenteditable], [tabindex]):focus-visible {
+  outline: none;
+}
+.compose-window [data-compose-field]:focus-within {
+  border-bottom-color: var(--forest);
+}
+.compose-window button:focus-visible,
+.compose-window a:focus-visible {
+  outline: 2px solid var(--forest);
+  outline-offset: -1px;
+  border-radius: 999px;
+}
+
 /* Les lignes de liste gardent une marge de défilement quand le focus saute. */
 [data-thread-row] {
   scroll-margin: 12px;
