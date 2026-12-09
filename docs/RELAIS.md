@@ -17,11 +17,11 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`abbb91f`** « feat(mail): T18 — synchronisation et reconnexion (tranche A) ».
+- Dernier commit : **`29f998f`** « feat(mail): T18 — mode hors connexion (tranche B) ».
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
-- **T18 (tranche A)** : synchronisation + reconnexion — **FAIT et committé** (`abbb91f`).
-- **Prochain lot : T18 tranche B (mode hors connexion)** — à cadrer avec le propriétaire avant de
-  coder.
+- **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
+  (B, mode hors connexion) — **FAIT et committé**.
+- **Prochain lot : T19 (raccourcis clavier / accessibilité)**.
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -112,11 +112,23 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   `focus`/`online`/visibilité + **sondage de secours 30 s**, verrou anti-empilement. **Aucune
   migration** (base gelée intacte). Docs : `API_CONTRACT.md` §5, `MAIL.md` §5.19/§6. Tests :
   **8 intégration** sync (transport SSE simulé) → suite API **204 passés, 1 ignoré** ; build 66
-  modules. **Reste la tranche B** (mode hors connexion).
-- **PROCHAIN LOT : T18 tranche B** (mode hors connexion : cache messages/PJ/brouillons, file
-  d'actions, rétention/purge, appareil partagé, indicateur « local / en attente réseau »), puis
-  **T19** (clavier/accessibilité), **T20** (fonctions étendues), **T21** (durcissement/perf) et
-  **T22** (recette + relais).
+  modules.
+- **T18 — tranche B — FAIT** (commit `29f998f`) : **mode hors connexion** — **front seul**, aucune
+  route ni migration (**base gelée** intacte). `services/web/src/lib/offline.js` : base **IndexedDB**
+  `pierre.workspace.offline` (stores `cache`/`queue`), cloisonnement **utilisateur → organisation →
+  adresse**, repli **mémoire** (« appareil partagé »), bornes **30 j / 200 Mo** avec purge **LRU**,
+  cache des **listes/fils/PJ**, file d'actions (`action`/`patch`/`draft`) et `purgeUser`.
+  `MailProvider` : `setSession` par utilisateur/réglage, lecture **hors connexion** (listes + fil
+  ouvert), **rejeu** de la file au retour du réseau (`online`/réveil/sondage ; 4xx abandonné, panne
+  réseau conservée), mise en file des actions de classement (`runAction`), des correctifs de message
+  (`patchMessage`) et des **brouillons** (`saveCompose`, envoi **exclu**), état `offline`
+  (local / en attente). `attachments.js` (repli PJ), `AuthProvider` (purge à la **déconnexion**),
+  `Icon.CloudOff`, `prefs.js` (`offline`/`sharedDevice`, **opt-in**). UI : section **Hors connexion**
+  des Réglages, bandeau de fraîcheur (`MailPage`), statut « en attente réseau » du brouillon
+  (`ComposeWindow`). Docs : `MAIL.md` §5.19/§5.20/§6/§8. Build **67 modules** ; `./scripts/verify.sh`
+  → **204 passés, 1 ignoré**. **T18 complet** (tranches A/B).
+- **PROCHAIN LOT : T19** (clavier/accessibilité : raccourcis, focus, labels ARIA), puis **T20**
+  (fonctions étendues), **T21** (durcissement/perf) et **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -176,23 +188,25 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.19 T18**), puis proposer un **plan détaillé pour la tranche B de T18**
-(mode hors connexion) avant d'écrire du code.
+(§5.11 T12 … **§5.20 T18**), puis proposer un **plan détaillé pour T19** (clavier/accessibilité)
+avant d'écrire du code.
 
-### Suite immédiate — T18 tranche B (mode hors connexion, à cadrer avec le propriétaire)
+### Suite immédiate — T19 (clavier / accessibilité)
 
-- **T18 tranche A** (synchronisation + reconnexion) : **FAIT et committé** (`abbb91f`). **Ne pas
+- **T18 complet** (tranches A/B) : **FAIT et committé** (`abbb91f` puis `29f998f`). **Ne pas
   casser** : rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push SSE lu
-  en `fetch`, repli sondage 30 s, isolation **par adresse**, états **locaux par utilisateur**.
-- **T18 tranche B** : à cadrer d'après le cahier (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`,
-  **§T18**) — cache **messages/PJ/brouillons**, **file d'actions** rejouée à la reconnexion,
-  **taille/durée/rétention/purge**, comportement sur **appareil partagé**, **indicateur « local /
-  en attente réseau »**. Trancher le périmètre (-**IndexedDB**, périmètre large) avec le
-  propriétaire avant de coder.
+  en `fetch`, repli sondage 30 s, isolation **par adresse**, états **locaux par utilisateur** ; cache
+  hors connexion **opt-in** cloisonné **utilisateur → organisation → adresse**, **file d'actions**
+  de classement + brouillons (envoi **exclu**), réglage « appareil partagé », purge à la
+  déconnexion, indicateur « local / en attente réseau ».
+- **T19** : reprendre les sections **« À faire »** et **« À vérifier »** du cahier
+  (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`, **§T19**) — raccourcis clavier, focus,
+  libellés ARIA, navigation au clavier des listes/lecture.
 - **Ne pas casser** (T17) : isolation par boîte, persistance dans le **script Sieve unique**
   (règles et blocages cohabitent), **répondeur borné mono-boîte** (fuseau/`from < to`, anti-boucle
   natif RFC 3834) ni les jalons envoi/brouillons (idempotence T13, verrous T11).
 - **Preuves acquises à conserver** : classement **navigateur fermé**, isolation **boîte A ≠ B**,
   prévisualisation **sans écriture**, répondeur borné + anti-boucle, blocage effectif, modèle
   inséré puis modifié, **rattrapage déclenché par un changement externe** (sans rechargement
-  inutile) et **reset complet** sur état trop ancien.
+  inutile), **reset complet** sur état trop ancien, **lecture hors connexion** (listes/fils/PJ) et
+  **rejeu de la file d'actions** à la reconnexion.
