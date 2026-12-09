@@ -17,9 +17,11 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`7fff70d`** « feat(mail): T17 — blocage d'expéditeur, modèles et suggestions (tranches C/D) ».
+- Dernier commit : **`abbb91f`** « feat(mail): T18 — synchronisation et reconnexion (tranche A) ».
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
-- **En cours** : aucun lot ouvert. **Prochain lot : T18**.
+- **T18 (tranche A)** : synchronisation + reconnexion — **FAIT et committé** (`abbb91f`).
+- **Prochain lot : T18 tranche B (mode hors connexion)** — à cadrer avec le propriétaire avant de
+  coder.
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -95,8 +97,26 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   l'organisation (`accounts`) + correspondants récents (`threads.items[].from`, `lib/recipients.js`),
   saisie libre toujours possible. Docs : `API_CONTRACT.md` §5, `MAIL.md` §5.18/§6/§8. Tests :
   **7 intégration** blocage (`pytest -k block`). **T17 complet** (tranches A/B/C/D).
-- **PROCHAIN LOT : T18** → T20 (sync/hors-ligne, clavier/accessibilité, fonctions étendues),
-  puis **T21** (durcissement/perf) et **T22** (recette + relais).
+- **T18 — tranche A — FAIT** (commit `abbb91f`) : **synchronisation et reconnexion**. Suivi de
+  **quatre états JMAP** (`Mailbox`/`Email`/`Thread`/`EmailSubmission`) lus **à vide**
+  (`Foo/get` `ids: []`) ; **rattrapage** `Foo/changes` depuis les états du client, un état **trop
+  ancien** (`cannotCalculateChanges`) déclenchant un **rechargement complet**. **Push natif**
+  `eventSourceUrl` (SSE, RFC 8620 §7.3) **relayé** par l'API. Backend `routers/mail.py` :
+  `GET /mail/sync/state`, `POST /mail/sync/changes`, `GET /mail/sync/events` (**503**
+  `pushUnavailable` si la boîte n'annonce pas de flux, **422** en vue unifiée) ; `jmap_client`
+  (`SYNC_TYPES`, `_state`/`states`/`changes`, `event_source_url`/`stream_events`). Front :
+  `services/web/src/lib/sync.js` (états `localStorage`, clé `pierre.workspace.sync`, **par
+  utilisateur puis par adresse**) ; `MailProvider` — `reconcileScope` (rattrapage **mono-boîte**,
+  un appel par adresse en vue unifiée, rechargement conditionnel des dossiers + fils), **push** lu
+  en **`fetch`** (jeton en en-tête `Authorization`, `getReader`), **réveils**
+  `focus`/`online`/visibilité + **sondage de secours 30 s**, verrou anti-empilement. **Aucune
+  migration** (base gelée intacte). Docs : `API_CONTRACT.md` §5, `MAIL.md` §5.19/§6. Tests :
+  **8 intégration** sync (transport SSE simulé) → suite API **204 passés, 1 ignoré** ; build 66
+  modules. **Reste la tranche B** (mode hors connexion).
+- **PROCHAIN LOT : T18 tranche B** (mode hors connexion : cache messages/PJ/brouillons, file
+  d'actions, rétention/purge, appareil partagé, indicateur « local / en attente réseau »), puis
+  **T19** (clavier/accessibilité), **T20** (fonctions étendues), **T21** (durcissement/perf) et
+  **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -156,19 +176,23 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.18 T17**), puis proposer un **plan détaillé pour le lot T18** avant d'écrire
-du code.
+(§5.11 T12 … **§5.19 T18**), puis proposer un **plan détaillé pour la tranche B de T18**
+(mode hors connexion) avant d'écrire du code.
 
-### Suite immédiate — T18 (pistes à trancher avec le propriétaire)
+### Suite immédiate — T18 tranche B (mode hors connexion, à cadrer avec le propriétaire)
 
-- **T17 complet** (tranches A/B/C/D) : règles/filtres Sieve (§5.16), répondeur d'absence (§5.17),
-  blocage d'expéditeur + modèles + suggestions (§5.18). **Ne pas casser** l'isolation par boîte,
-  la persistance dans le **script Sieve unique** (règles et blocages cohabitent), le
-  **répondeur borné mono-boîte** (validation fuseau/`from < to`, anti-boucle natif RFC 3834) ni les
-  jalons envoi/brouillons (idempotence T13, verrous T11).
-- **T18** : à cadrer d'après le cahier (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`) —
-  lire ses sections **« À faire »** / **« À vérifier »** et trancher le périmètre avec le
+- **T18 tranche A** (synchronisation + reconnexion) : **FAIT et committé** (`abbb91f`). **Ne pas
+  casser** : rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push SSE lu
+  en `fetch`, repli sondage 30 s, isolation **par adresse**, états **locaux par utilisateur**.
+- **T18 tranche B** : à cadrer d'après le cahier (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`,
+  **§T18**) — cache **messages/PJ/brouillons**, **file d'actions** rejouée à la reconnexion,
+  **taille/durée/rétention/purge**, comportement sur **appareil partagé**, **indicateur « local /
+  en attente réseau »**. Trancher le périmètre (-**IndexedDB**, périmètre large) avec le
   propriétaire avant de coder.
+- **Ne pas casser** (T17) : isolation par boîte, persistance dans le **script Sieve unique**
+  (règles et blocages cohabitent), **répondeur borné mono-boîte** (fuseau/`from < to`, anti-boucle
+  natif RFC 3834) ni les jalons envoi/brouillons (idempotence T13, verrous T11).
 - **Preuves acquises à conserver** : classement **navigateur fermé**, isolation **boîte A ≠ B**,
   prévisualisation **sans écriture**, répondeur borné + anti-boucle, blocage effectif, modèle
-  inséré puis modifié.
+  inséré puis modifié, **rattrapage déclenché par un changement externe** (sans rechargement
+  inutile) et **reset complet** sur état trop ancien.
