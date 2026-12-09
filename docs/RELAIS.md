@@ -17,7 +17,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`ff1f2f5`** « docs(mail): T20 — registre des fonctions étendues et intégrations externes ».
+- Dernier commit : **`1ddd206`** « feat(mail): T21 — droits, portée des blobs, purge de cache et diagnostic (tranche C) ».
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
 - **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
   (B, mode hors connexion).
@@ -30,8 +30,12 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   intégrations externes (§5.23) — alias, MDN, délégation, traduction en `dépendance ouverte`,
   catégories `à faire` (non engagées). Base gelée intacte. `./scripts/verify.sh` vert : **215
   passés, 1 ignoré**, build **70 modules**.
-- **Prochain lot : T21** (durcir, mesurer les performances, vérifier les droits) puis **T22**
-  (recette + passage de relais).
+- **T21 — durcir, mesurer, vérifier les droits** : **FAIT** (3 tranches) — `1fe234d` (A,
+  robustesse réseau + journalisation agrégée), `a941fd7` (B, harnais de performance + budget
+  reproductible), `1ddd206` (C, droits / portée des blobs / purge de cache / diagnostic).
+  **Base gelée intacte** ; `./scripts/verify.sh` vert (**219 passés, 1 ignoré**, build **70
+  modules**).
+- **Prochain lot : T22** (recette E2E sur pile réinitialisée + passage de relais).
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -151,9 +155,13 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   `prefers-reduced-motion`, `scroll-margin`, densité ; lignes de conversation décrites et régions
   `role="status"`. Docs : `MAIL.md` §5.21/§6/§8. Build **70 modules** ; `./scripts/verify.sh` →
   **204 passés, 1 ignoré**. **T19 complet**.
-- **PROCHAIN LOT : T20** (fonctions étendues — cartographier la matrice T01 et implémenter les
-  fonctions réalisables sur la pile ; les intégrations externes restent « dépendance ouverte »),
-  puis **T21** (durcissement/perf) et **T22** (recette + relais).
+- **T20 — fonctions étendues** : **FAIT** (tranche A `bdcdf3d` + clôture registre/spécifications
+  `ff1f2f5`) — recherche avancée restante, importance, téléchargement de l'original, transfert en
+  pièce jointe, notifications bureau, import/export de filtres (§5.22) ; registre individuel +
+  spécifications des intégrations externes (§5.23).
+- **T21 — durcissement, performances, droits** : **FAIT** — `1fe234d` (A), `a941fd7` (B),
+  `1ddd206` (C) ; voir §« Dépôt » ci-dessus.
+- **PROCHAIN LOT : T22** (recette E2E sur pile réinitialisée + livraison du passage de relais).
 
 ### Architecture et fichiers clés
 
@@ -213,10 +221,10 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.23 T20**), puis proposer un **plan détaillé pour T21** (durcir, mesurer les
-performances, vérifier les droits) avant d'écrire du code.
+(§5.11 T12 … **§5.26 T21**), puis proposer un **plan détaillé pour T22** (recette E2E + relais)
+avant d'écrire du code.
 
-### Suite immédiate — T21 puis T22
+### Suite immédiate — T22 (recette + relais)
 
 - **T19** : **FAIT et committé** (`4369f3f`). **Ne pas casser** : schéma de raccourcis
   « lettres seules » **actif par défaut et désactivable** (`prefs.shortcuts`), séparation
@@ -231,8 +239,11 @@ performances, vérifier les droits) avant d'écrire du code.
   catégories `à faire` (réalisables en mots-clés JMAP, non engagées). Intégrations externes
   (contacts, agenda, Drive, Chat/Meet, tâches, rédaction assistée, publipostage, confidentiel)
   spécifiées (service requis, autorisations, données échangées, révocation, limites) mais **non
-  branchées** ; produit livré **sans contrôle mort**. **Prochain : T21** (durcissement,
-  performances, droits) puis **T22** (recette + relais).
+  branchées** ; produit livré **sans contrôle mort**. **T20 complet** (clôture `ff1f2f5`).
+- **T21** : **FAIT** (`1fe234d` A, `a941fd7` B, `1ddd206` C) — robustesse réseau + journalisation
+  agrégée (§5.24) ; harnais de performance + budget reproductible sur 10 000 messages (§5.25) ;
+  droits, portée des blobs (HMAC), purge de cache et diagnostic (§5.26). **Base gelée intacte.**
+  **Prochain : T22** (recette E2E + passage de relais).
 - **Ne pas casser** (T17/T18) : isolation par boîte, persistance dans le **script Sieve unique**
   (règles et blocages cohabitent), **répondeur borné mono-boîte** (fuseau/`from < to`, anti-boucle
   natif RFC 3834) ; rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push
