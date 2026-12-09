@@ -1346,6 +1346,132 @@ intacte), **aucune dépendance** nouvelle, pas de duplication introduite (le reg
 Code mort retiré : les opérations du harnais (`op_*`) ne portent plus que les paramètres
 réellement utilisés.
 
+### 5.27 Recette de bout en bout et passage de relais (T22 — livré)
+
+T22 rejoue la **recette minimale de bout en bout** du cahier (15 parcours) sur un
+**environnement de test réinitialisé**, combine les niveaux de test réellement présents dans le
+dépôt, et livre le **passage de relais**.
+
+#### Décision — recette sans runner navigateur
+
+Le dépôt **n'embarque aucun runner de test navigateur** : `services/web` ne propose que
+`npm run build` (pas de Vitest, pas de Playwright). Conformément à l'arbitrage retenu, **aucune
+dépendance n'est ajoutée** : les parcours sont prouvés par les **tests existants** (unitaires,
+contrats, intégration JMAP simulé, tranche verticale **live** sur le Stalwart de test) et
+complétés par une **checklist manuelle** pour ce qui n'est observable qu'à l'écran (mise en page,
+focus clavier, tactilité). La matrice plus bas relie chaque parcours à sa preuve.
+
+#### Environnement et preuves horodatées
+
+Résultats produits le **2026-12-09** (UTC) sur la pile locale `docker compose` (Caddy 2,
+PostgreSQL 16, Stalwart 1.2.4 `healthy`, FastAPI, React/Vite). Plateforme : macOS, Python 3.15.2,
+Node 26.10.0, Docker 29.10.1.
+
+| Étape | Commande | Résultat observé | Horodatage (UTC) |
+|---|---|---|---|
+| Réinitialisation | `docker compose run --rm -e STALWART_ADMIN_URL=… -e STALWART_SESSION_URL=… api python -m fixtures reset` | 2 org. supprimées ; super-admin id=1 ; Hôtel A id=7 ; corpus **12 messages** | 02:13:18 → **02:13:22** |
+| Tranche verticale live | `MAIL_E2E=1 python3 -m pytest services/api/tests/test_e2e_mail.py` | **1 passed** (Réception → réponse → brouillon → refus → envoi → Envoyés → capture) | 02:13:25 → **02:13:31** |
+| Tests API (hors réseau) | `pytest services/api/tests` (via `./scripts/verify.sh`) | **219 passed, 1 skipped** | **02:12** |
+| Construction web | `npm run build` (via `./scripts/verify.sh`) | **70 modules**, `index-*.js` 349,42 kB (gzip 101,80 kB) | **02:12** |
+
+#### Matrice de couverture (recette minimale)
+
+Statuts : `auto` = prouvé par test automatisé ; `auto+manuel` = test automatisé **et** point
+manuel ; `manuel` = observable seulement à l'écran (pas de runner navigateur).
+
+| # | Parcours (cahier) | Niveau | Preuve automatisée | Statut |
+|---|---|---|---|---|
+| 1 | Trois adresses — vue unifiée, lire un fil de Réservation et répondre | E2E live + intégration | `test_vertical_slice_reception_to_sent_with_capture`, `test_folders_unified_aggregates_every_mailbox`, `test_unified_pagination_spans_accounts` | auto+manuel |
+| 2 | Tri global — dates croisées dans les 3 comptes puis pagination | intégration | `test_unified_order_is_stable_on_equal_dates`, `test_unified_pagination_spans_accounts` | auto |
+| 3 | Brouillon — accent, PJ, Cci, réduire, recharger, reprendre | intégration | `test_each_draft_save_replaces_the_previous_one`, `test_compose_keeps_multiple_recipients_and_copies`, `test_attachment_upload_then_download_returns_identical_bytes`, `test_attachment_upload_keeps_accented_name` | auto+manuel |
+| 4 | Action sur un fil — archiver multilabellisé, 2 libellés, annuler | intégration | `test_mass_archive_keeps_other_labels`, `test_undo_restores_heterogeneous_initial_state`, `test_label_and_unlabel_actions_update_mailbox_ids` | auto |
+| 5 | Corbeille et spam — déplacer, restaurer, isoler un autre mail | intégration | `test_folders_flag_retention_on_trash_and_junk`, `test_all_mail_view_excludes_trash_and_junk`, `test_delete_destroys_messages_permanently`, `test_search_works_inside_spam` | auto |
+| 6 | Recherche globale — PDF d'un expéditeur, expression citée, > 1 page | intégration | `test_search_covers_the_whole_mailbox_beyond_the_page`, `test_search_matches_accented_quoted_expression`, `test_keywords_and_attachment_map_to_jmap` | auto |
+| 7 | Envoi/annulation — double-clic Envoyer, annuler, envoyer une fois | intégration | `test_one_intent_is_delivered_once`, `test_undo_delay_holds_delivery_server_side`, `test_sending_a_draft_discards_the_saved_copy` | auto |
+| 8 | Programmation — planifier, fermer, redémarrer le service | intégration + natif | `test_scheduled_send_normalises_timezone_to_utc`, `test_scheduled_list_shows_held_sends`, `test_scheduled_reschedule_moves_the_deadline` | auto+manuel |
+| 9 | Échec partiel — adresse indisponible en action unifiée | intégration | `test_mass_action_reports_each_mailbox`, `test_unified_reports_unavailable_mailbox`, `test_single_mailbox_unavailable_fails_the_page` | auto |
+| 10 | Confidentialité — changer de session, ancien lien | intégration + revue | `test_mailbox_outside_organization_is_invisible`, `test_mailbox_selector_rejects_contradictory_scope`, `test_routes_bind_the_repository_to_the_token_organization`, `test_mail_routes_never_log_credentials` ; purge `purgeUser` (§5.26) | auto |
+| 11 | Accessibilité — répondre, joindre, envoyer, revenir au clavier | manuel + build | `npm run build` (§5.21) | manuel |
+| 12 | Contrat de lecture — `is_unread:false`, fil reste non lu, compteur | intégration | `test_read_action_updates_folder_counters`, `test_patch_message_sends_email_set` | auto |
+| 13 | Impersonation — admin → Hôtel A, `/auth/me` + comptes | intégration | `test_impersonate_scopes_token`, `test_me_returns_user_not_impersonating` | auto |
+| 14 | Format de transport — PDF/CSV/PJ en flux, `detail` en français | intégration | `test_original_message_downloads_as_eml`, `test_attachment_upload_then_download_returns_identical_bytes`, `test_export_csv_is_admin_only`, `test_oversized_attachment_is_rejected_before_upload` | auto |
+| 15 | Régression générale — tests messagerie + `./scripts/verify.sh` | suite | `./scripts/verify.sh` | auto |
+
+#### Checklist manuelle (parcours sans runner navigateur)
+
+À rejouer sur un navigateur (Chromium, Firefox, Safari), pile démarrée et fixtures chargées
+(`fixtures reset`) ; aucune donnée client.
+
+- [ ] **Trois adresses** — sélecteur → « Toutes les adresses », lire un fil de Réservation,
+      répondre : le repère de compte est lisible et le fil reste rattaché à son adresse.
+- [ ] **Brouillon** — écrire un accent, joindre un PDF, ajouter une Cci, réduire, recharger
+      l'onglet, reprendre : corps, compte, destinataires et octets identiques au brouillon.
+- [ ] **Clavier (WCAG 2.2)** — `c` composer → « À », Tab jusqu'aux destinataires, joindre,
+      envoyer, Échap → retour à la liste : focus visible à chaque étape, annonce de résultat.
+- [ ] **Tactile / petit écran** — rail replié, tiroir, rédaction plein écran, dépôt d'une pièce
+      jointe au doigt.
+- [ ] **Programmation** — programmer à +2 min, fermer l'onglet, rouvrir : le message reste dans
+      « Programmés » ; à l'échéance, copie dans Envoyés et réception chez le destinataire de capture.
+
+Ces points sont **à rejouer manuellement** (pas de test automatisé dans le dépôt) ; ils ne
+constituent pas une preuve de passage ce lot.
+
+#### Bilan exact des tests
+
+| Catégorie | Passés | Échoués | Ignorés | Non exécutés |
+|---|---|---|---|---|
+| Suite API hors réseau | **219** | 0 | **1** | 0 |
+| Tranche verticale live (`MAIL_E2E=1`) | **1** | 0 | 0 | 0 |
+| Build front (`npm run build`) | **1** (70 modules) | 0 | 0 | 0 |
+| Parcours navigateur (Chromium/Firefox/WebKit, tactile, Safari) | 0 | 0 | 0 | **5 groupes** (checklist manuelle) |
+
+Le **1 ignoré** est la tranche verticale live elle-même, désactivée hors `MAIL_E2E=1` pour que
+`./scripts/verify.sh` reste entièrement hors réseau. **Aucun échec.**
+
+#### Limites et décisions ouvertes
+
+- **Pas de runner navigateur** : les parcours visuels (Chromium/Firefox/WebKit, texte, tactile,
+  Safari) restent couverts par la **checklist manuelle** ; décision assumée de **ne pas ajouter
+  Playwright** (aucune dépendance nouvelle).
+- **Pas de capture d'écran de référence** produite ce lot (aucun outillage de capture) : les
+  preuves sont les **résultats horodatés** et le contenu des tests.
+- Compatibilité inter-lots (PDF, analytics) couverte par `./scripts/verify.sh`.
+
+#### Reprise de l'acceptation sur un clone propre
+
+```bash
+git clone <dépôt> && cd mon-hebergeur-ia
+cp .env.example .env                       # MAIL_CREDENTIALS_KEY, STALWART_RECOVERY_ADMIN…
+docker compose up -d                       # Caddy, PostgreSQL, Stalwart, Collector, API, Web
+docker compose ps                          # stalwart doit être « healthy »
+docker compose run --rm \
+  -e STALWART_ADMIN_URL=http://stalwart:8080/jmap/session \
+  -e STALWART_SESSION_URL=http://stalwart:8080/jmap/session \
+  api python -m fixtures reset             # corpus 12 messages rejouable
+MAIL_E2E=1 python3 -m pytest services/api/tests/test_e2e_mail.py -q   # 1 passed
+./scripts/verify.sh                        # 219 passed, 1 skipped
+```
+
+#### Reprendre un worker en panne
+
+- **Aucun worker de remise** : annulation et programmation sont **natives** Stalwart
+  (FUTURERELEASE, §5.13) — un redémarrage du service **ne perd pas l'échéance**.
+- Seul traitement de fond : la **boucle de réveil des mises en attente** (`snooze_wakeup_loop`,
+  `lifespan`, §5.14), protégée par un **verrou consultatif** `pg_try_advisory_lock` (plusieurs
+  instances ne se doublent pas) et **reprise après redémarrage** (l'échéance vit dans les
+  mots-clés JMAP, pas en mémoire). Redémarrer l'API suffit.
+
+#### Diagnostiquer une soumission
+
+1. **201 `accepted`** = accepté par le serveur de messagerie, **pas** livré.
+2. **202 `uncertain`** : réponse perdue, timeout ou 5xx. Ne **jamais** renvoyer à l'aveugle ;
+   rejouer la **même `client_key`** réconcilie la trace `Message-ID` avant toute resoumission
+   (§5.12).
+3. **201 `scheduled`** : retenu côté serveur jusqu'à `send_at` ; `GET /mail/scheduled`,
+   `POST /mail/scheduled/{id}` (`cancel`/`reschedule` ; **409** `cannotUnsend` si déjà parti).
+4. Un rejet **ultérieur** du relais revient en **rebond (DSN)** dans la boîte, hors réponse HTTP.
+5. Journaux : `docker compose logs api --no-color | grep ' outcome='` (§5.24, §5.26).
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -1688,4 +1814,15 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   incertain (`202 uncertain`, réconciliation par `client_key`, pas de remise aveugle). **Relecture
   finale du diff** : paramètres morts retirés des `op_*` de `perf.py`, aucune dépendance nouvelle.
   `./scripts/verify.sh` → **219 passés, 1 ignoré**.
+- **2026-12-09 (T22)** : recette de bout en bout et passage de relais (§5.27). **Aucune route ni
+  migration** (**base gelée** intacte), **aucune dépendance** nouvelle. Environnement
+  **réinitialisé** (`fixtures reset`, 02:13:18 → **02:13:22** UTC, corpus **12 messages**)
+  puis **tranche verticale live** (`MAIL_E2E=1`, **1 passed**, 02:13:25 → **02:13:31**). Les
+  **15 parcours** de la recette minimale sont reliés chacun à sa preuve (matrice §5.27) :
+  automatisés par les tests existants, complétés d'une **checklist manuelle** pour l'écran
+  (pas de runner navigateur — décision de ne pas ajouter Playwright). **Bilan exact** : suite API
+  **219 passés, 0 échoué, 1 ignoré** ; live **1 passé** ; build **70 modules** ; parcours
+  navigateur **non exécutés** (manuel). Procédure de **reprise sur clone propre**, de **reprise
+  d'un worker** (aucun worker de remise — natif Stalwart ; réveil `snooze` avec verrou advisory)
+  et de **diagnostic de soumission** (`accepted`/`uncertain`/`scheduled`) documentées.
 

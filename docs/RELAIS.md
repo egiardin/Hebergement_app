@@ -17,7 +17,9 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`1ddd206`** « feat(mail): T21 — droits, portée des blobs, purge de cache et diagnostic (tranche C) ».
+- Dernier commit de code : **`1ddd206`** « feat(mail): T21 — droits, portée des blobs, purge de cache
+  et diagnostic (tranche C) » ; prompt de relais précédent : **`b9dbfe3`**.
+- **T22 — recette de bout en bout + passage de relais : FAIT.** **Chantier T01 → T22 complet.**
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
 - **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
   (B, mode hors connexion).
@@ -35,7 +37,11 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   reproductible), `1ddd206` (C, droits / portée des blobs / purge de cache / diagnostic).
   **Base gelée intacte** ; `./scripts/verify.sh` vert (**219 passés, 1 ignoré**, build **70
   modules**).
-- **Prochain lot : T22** (recette E2E sur pile réinitialisée + passage de relais).
+- **T22 — recette E2E + passage de relais : FAIT** — matrice des **15 parcours** (`MAIL.md`
+  §5.27), checklist manuelle, environnement réinitialisé + live E2E horodatés, bilan exact
+  (suite **219 passés / 0 échoué / 1 ignoré**, live **1 passed**, build **70 modules**),
+  procédures de clone propre / reprise worker / diagnostic de soumission. **Aucun code modifié**,
+  **aucune dépendance** ajoutée (pas de Playwright). **Chantier complet.**
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -161,7 +167,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   spécifications des intégrations externes (§5.23).
 - **T21 — durcissement, performances, droits** : **FAIT** — `1fe234d` (A), `a941fd7` (B),
   `1ddd206` (C) ; voir §« Dépôt » ci-dessus.
-- **PROCHAIN LOT : T22** (recette E2E sur pile réinitialisée + livraison du passage de relais).
+- **CHANTIER COMPLET : T01 → T22 livrés.**
 
 ### Architecture et fichiers clés
 
@@ -221,11 +227,18 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.26 T21**), puis proposer un **plan détaillé pour T22** (recette E2E + relais)
-avant d'écrire du code.
+(§5.11 T12 … **§5.27 T22**). Le chantier **T01 → T22 est complet** ; toute reprise consiste à
+**rejouer la recette** (§5.27 « Reprise de l'acceptation sur un clone propre ») ou à **poursuivre
+une dépendance ouverte** (§5.23), pas à rouvrir un lot livré.
 
-### Suite immédiate — T22 (recette + relais)
+### Suite immédiate — chantier clos (T01 → T22)
 
+- **T22** : **FAIT** — recette de bout en bout + passage de relais (`MAIL.md` §5.27). Matrice des
+  **15 parcours**, checklist manuelle (pas de runner navigateur), environnement **réinitialisé**
+  (`fixtures reset`, 12 messages, **02:13:22Z**) + **live E2E** `MAIL_E2E=1` (**1 passed**,
+  **02:13:31Z**). **Bilan exact** : suite API **219 passés / 0 échoué / 1 ignoré**, build
+  **70 modules**, parcours navigateur **non exécutés**. **Aucun code modifié**, **aucune
+  dépendance** ajoutée.
 - **T19** : **FAIT et committé** (`4369f3f`). **Ne pas casser** : schéma de raccourcis
   « lettres seules » **actif par défaut et désactivable** (`prefs.shortcuts`), séparation
   édition de texte / commandes globales (`isTypingTarget`, `modalOpen`), hook de focus unique
@@ -243,7 +256,7 @@ avant d'écrire du code.
 - **T21** : **FAIT** (`1fe234d` A, `a941fd7` B, `1ddd206` C) — robustesse réseau + journalisation
   agrégée (§5.24) ; harnais de performance + budget reproductible sur 10 000 messages (§5.25) ;
   droits, portée des blobs (HMAC), purge de cache et diagnostic (§5.26). **Base gelée intacte.**
-  **Prochain : T22** (recette E2E + passage de relais).
+  **T22 livré** (recette E2E + passage de relais, §5.27).
 - **Ne pas casser** (T17/T18) : isolation par boîte, persistance dans le **script Sieve unique**
   (règles et blocages cohabitent), **répondeur borné mono-boîte** (fuseau/`from < to`, anti-boucle
   natif RFC 3834) ; rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push
