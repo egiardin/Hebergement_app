@@ -4,6 +4,7 @@ import Icon from "../components/Icon.jsx";
 import { api } from "../lib/api.js";
 import { isoFromLocalInput, localDateTimeValue } from "../lib/format.js";
 import { SORT_OPTIONS } from "../lib/prefs.js";
+import { newTemplate } from "../lib/templates.js";
 import { useMail } from "./MailProvider.jsx";
 
 /**
@@ -297,6 +298,98 @@ function VacationForm({ account }) {
 }
 
 /**
+ * Modèles de réponse personnels (T17). Ils vivent dans le stockage local, par
+ * utilisateur (comme les préférences d'affichage) : rien n'est envoyé au serveur.
+ * Un modèle est un point de départ — une fois inséré dans une rédaction, il reste
+ * éditable librement.
+ */
+function TemplateCard({ template, onPatch, onRemove }) {
+  const fieldClass =
+    "mt-1 w-full rounded-input border border-border-input bg-surface-warm px-3 py-2 text-sm font-normal normal-case tracking-normal text-ink outline-none focus:border-forest";
+  return (
+    <div className="rounded-card border border-line bg-white p-3">
+      <div className="flex items-center gap-2">
+        <input
+          value={template.name}
+          onChange={(event) => onPatch({ name: event.target.value })}
+          placeholder="Nom du modèle"
+          aria-label="Nom du modèle"
+          className="min-w-0 flex-1 rounded-input border border-border-input bg-surface-warm px-2 py-1.5 text-xs text-ink outline-none focus:border-forest"
+        />
+        <button
+          type="button"
+          onClick={onRemove}
+          aria-label={`Supprimer le modèle ${template.name || ""}`.trim()}
+          className="flex h-7 w-7 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-status-err"
+        >
+          <Icon.Trash size={15} />
+        </button>
+      </div>
+      <label className="mt-2 block text-[11px] font-bold uppercase tracking-wide text-muted">
+        Objet (optionnel)
+        <input
+          value={template.subject}
+          onChange={(event) => onPatch({ subject: event.target.value })}
+          placeholder="Confirmation de réservation"
+          className={fieldClass}
+        />
+      </label>
+      <label className="mt-2 block text-[11px] font-bold uppercase tracking-wide text-muted">
+        Corps
+        <textarea
+          value={template.body}
+          onChange={(event) => onPatch({ body: event.target.value })}
+          rows={4}
+          placeholder="Bonjour,&#10;&#10;Nous confirmons votre réservation."
+          className={fieldClass}
+        />
+      </label>
+    </div>
+  );
+}
+
+function TemplatesSection() {
+  const { templates, setTemplates } = useMail();
+  const patch = (id, values) =>
+    setTemplates((current) =>
+      current.map((template) => (template.id === id ? { ...template, ...values } : template))
+    );
+  const remove = (id) =>
+    setTemplates((current) => current.filter((template) => template.id !== id));
+
+  return (
+    <section className="mt-6">
+      <h3 className="pierre-eyebrow">Modèles de réponse</h3>
+      <p className="mt-1 text-xs text-muted">
+        Des textes prêts à insérer dans une rédaction. Ils sont personnels&nbsp;: ils suivent ton
+        compte sur ce poste. Une fois inséré, un modèle reste modifiable.
+      </p>
+      <div className="mt-3 flex flex-col gap-3">
+        {templates.length ? (
+          templates.map((template) => (
+            <TemplateCard
+              key={template.id}
+              template={template}
+              onPatch={(values) => patch(template.id, values)}
+              onRemove={() => remove(template.id)}
+            />
+          ))
+        ) : (
+          <p className="text-xs text-muted">Aucun modèle pour l’instant.</p>
+        )}
+        <button
+          type="button"
+          onClick={() => setTemplates((current) => [...current, newTemplate()])}
+          className="flex items-center justify-center gap-1.5 rounded-card border border-dashed border-line bg-white px-3 py-2 text-xs font-bold text-forest transition hover:border-forest"
+        >
+          <Icon.Plus size={14} /> Ajouter un modèle
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/**
  * Fenêtre de réglages (T16) : préférences **personnelles** d'affichage (tri de
  * la liste, stockées localement par utilisateur), **identités** par adresse
  * (nom, couleur, signature — persistées côté serveur) et **répondeur d'absence**
@@ -388,6 +481,8 @@ export default function PreferencesDialog({ onClose }) {
               )}
             </div>
           </section>
+
+          <TemplatesSection />
         </div>
       </div>
     </div>

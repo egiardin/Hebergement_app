@@ -116,6 +116,43 @@ export function rulesPayload(rules) {
   return { rules: rules.map(rulePayload) };
 }
 
+/** Portée d'un blocage d'expéditeur : adresse exacte ou domaine entier. */
+export const BLOCK_SCOPES = [
+  { value: "address", label: "Adresse exacte" },
+  { value: "domain", label: "Domaine entier" },
+];
+
+/** Nouvelle entrée de blocage (l'identifiant est attribué par le serveur). */
+export function newBlock() {
+  return {
+    key: `block-${Math.random().toString(36).slice(2, 10)}`,
+    id: null,
+    scope: "address",
+    value: "",
+  };
+}
+
+/** Entrée de blocage reçue du serveur, dotée d'une clé locale stable pour React. */
+export function blockFromServer(block, index) {
+  return {
+    key: `block-${block.id || index}-${index}`,
+    id: block.id || null,
+    scope: block.scope === "domain" ? "domain" : "address",
+    value: String(block.value ?? ""),
+  };
+}
+
+/** Payload strict d'un blocage : uniquement `id`, `scope`, `value`. */
+export function blocksPayload(blocks) {
+  return {
+    blocks: blocks.map((block) => ({
+      id: block.id || null,
+      scope: block.scope === "domain" ? "domain" : "address",
+      value: String(block.value ?? "").trim(),
+    })),
+  };
+}
+
 /** Taille lisible pour un critère exprimé en octets. */
 export function formatSize(value) {
   const bytes = Number.parseInt(value, 10);

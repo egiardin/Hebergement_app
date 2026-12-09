@@ -4,13 +4,17 @@ import Icon from "../components/Icon.jsx";
 import { api } from "../lib/api.js";
 import {
   ACTION_TYPES,
+  BLOCK_SCOPES,
   CONDITION_FIELDS,
   CONDITION_OPS,
   actionMeta,
   actionText,
+  blockFromServer,
+  blocksPayload,
   emptyAction,
   emptyCondition,
   fromServer,
+  newBlock,
   newRule,
   rulesPayload,
   usesOperator,
@@ -124,6 +128,42 @@ function ActionRow({ action, folders, onPatch, onRemove, canRemove }) {
         disabled={!canRemove}
         aria-label="Retirer cette action"
         className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-status-err disabled:opacity-30"
+      >
+        <Icon.Close size={13} />
+      </button>
+    </div>
+  );
+}
+
+function BlockRow({ block, onPatch, onRemove }) {
+  const placeholder =
+    block.scope === "domain" ? "exemple.fr" : "spam@exemple.fr";
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <select
+        value={block.scope}
+        onChange={(event) => onPatch({ scope: event.target.value })}
+        className={FIELD_CLASS}
+        aria-label="Portée du blocage"
+      >
+        {BLOCK_SCOPES.map((scope) => (
+          <option key={scope.value} value={scope.value}>
+            {scope.label}
+          </option>
+        ))}
+      </select>
+      <input
+        value={block.value}
+        onChange={(event) => onPatch({ value: event.target.value })}
+        placeholder={placeholder}
+        className={`${FIELD_CLASS} min-w-0 flex-1`}
+        aria-label="Expéditeur bloqué"
+      />
+      <button
+        type="button"
+        onClick={onRemove}
+        aria-label="Retirer ce blocage"
+        className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-status-err"
       >
         <Icon.Close size={13} />
       </button>
@@ -266,6 +306,7 @@ function RuleCard({ rule, folders, index, count, onPatch, onMove, onRemove }) {
 export default function RulesDialog({ mailboxId, onClose }) {
   const { folders } = useMail();
   const [rules, setRules] = useState([]);
+  const [blocks, setBlocks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState("idle");
   const [error, setError] = useState("");
@@ -288,10 +329,14 @@ export default function RulesDialog({ mailboxId, onClose }) {
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    api
-      .get(`/mail/filters?mailbox_id=${mailboxId}`)
-      .then((data) => {
-        if (alive) setRules((data.rules || []).map(fromServer));
+    Promise.all([
+      api.get(`/mail/filters?mailbox_id=${mailboxId}`),
+      api.get(`/mail/filters/blocks?mailbox_id=${mailboxId}`),
+    ])
+      .then(([ruleData, blockData]) => {
+        if (!alive) return;
+        setRules((ruleData.rules || []).map(fromServer));
+        setBlocks((blockData.blocks || []).map(blockFromServer));
       })
       .catch((failure) => {
         if (alive) setError(failure?.detail || "Les règles n’ont pas pu être chargées.");
@@ -304,12 +349,39 @@ export default function RulesDialog({ mailboxId, onClose }) {
     };
   }, [mailboxId]);
 
-  const busy = status === "saving" || status === "previewing" || status === "applying";
+  const busy =
+    status === "saving" ||
+    status === "previewing" ||
+    status === "applying" ||
+    status === "blocksaving";
 
   const patchRule = (key, patch) =>
     setRules((current) =>
       current.map((rule) => (rule.key === key ? { ...rule, ...patch } : rule))
     );
+
+  const patchBlock = (key, patch) =>
+    setBlocks((current) =>
+      current.map((block) => (block.key === key ? { ...block, ...patch } : block))
+    );
+
+  const saveBlocks = async () => {
+    setStatus("blocksaving");
+    setError("");
+    setNotice("");
+    try {
+      const data = await api.put(
+        `/mail/filters/blocks?mailbox_id=${mailboxId}`,
+        blocksPayload(blocks)
+      );
+      setBlocks((data.blocks || []).map(blockFromServer));
+      setNotice("Expéditeurs bloqués enregistrés. Les messages reçus de ces adresses seront rejetés.");
+    } catch (failure) {
+      setError(failure?.detail || "L’enregistrement des blocages a échoué.");
+    } finally {
+      setStatus("idle");
+    }
+  };
 
   const moveRule = (index, delta) =>
     setRules((current) => {
@@ -431,6 +503,48 @@ export default function RulesDialog({ mailboxId, onClose }) {
                 <Icon.Plus size={14} /> Ajouter une règle
               </button>
             </div>
+          )}
+
+          {loading ? null : (
+            <section className="mt-6 border-t border-line pt-4">
+              <div className="flex items-center gap-2">
+                <Icon.BellOff size={15} className="text-muted" />
+                <h3 className="min-w-0 flex-1 text-sm font-extrabold tracking-[-0.02em] text-ink">
+                  Expéditeurs bloqués
+                </h3>
+              </div>
+              <p className="mt-1 text-xs text-muted">
+                Les messages reçus de ces adresses sont <span className="font-bold">rejetés</span> à
+                l’arrivée, avant tout classement. Le blocage est propre à cette adresse.
+              </p>
+              <div className="mt-3 flex flex-col gap-2">
+                {blocks.map((block) => (
+                  <BlockRow
+                    key={block.key}
+                    block={block}
+                    onPatch={(patch) => patchBlock(block.key, patch)}
+                    onRemove={() =>
+                      setBlocks((current) => current.filter((item) => item.key !== block.key))
+                    }
+                  />
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setBlocks((current) => [...current, newBlock()])}
+                  className="flex items-center justify-center gap-1.5 rounded-card border border-dashed border-line bg-white px-3 py-2 text-xs font-bold text-forest transition hover:border-forest"
+                >
+                  <Icon.Plus size={14} /> Bloquer un expéditeur
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={saveBlocks}
+                disabled={busy}
+                className="mt-3 rounded-full border border-border-nav bg-forest px-4 py-1.5 text-xs font-bold text-white transition hover:bg-forest-dark disabled:opacity-40"
+              >
+                {status === "blocksaving" ? "Enregistrement…" : "Enregistrer les blocages"}
+              </button>
+            </section>
           )}
 
           {error ? (

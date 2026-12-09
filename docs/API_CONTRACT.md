@@ -141,6 +141,13 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `POST /api/mail/filters/apply?mailbox_id=1` — applique les règles **enregistrées** aux messages **déjà reçus** (rétroactif).
   - Body : `{ "limit": 200 }` (entre 1 et 1000 messages examinés, sinon **422**).
   - Réponse 200 : `{ "scanned": 42, "matched": 5, "applied": 4 }` (`scanned` examinés, `matched` correspondants, `applied` effectivement modifiés). Sans règle enregistrée : `{ "scanned": 0, "matched": 0, "applied": 0 }`. `forward` s'applique à l'arrivée uniquement (pas d'équivalent rétroactif).
+- `GET /api/mail/filters/blocks?mailbox_id=1` — expéditeurs bloqués de la boîte (T17, tranche C).
+  - Réponse 200 : `{ "blocks": [ { "id": "b1", "scope": "address", "value": "spam@example.com" }, { "id": "b2", "scope": "domain", "value": "promo.example.net" } ] }`
+  - `scope` ∈ `address` (adresse exacte) · `domain` (domaine entier, valeur **sans `@`**). **Mono-boîte obligatoire** (`mailbox_id` précis, `"all"` refusé en **422**) : un blocage est propre à une adresse.
+- `PUT /api/mail/filters/blocks?mailbox_id=1` — enregistre **l'ensemble** des expéditeurs bloqués (tableau vide ⇒ plus aucun blocage).
+  - Body : `{ "blocks": [ ... ] }` (mêmes objets ; `id` optionnel, attribué si absent).
+  - Réponse 200 : `{ "blocks": [...] }` — liste **normalisée** (adresses abaissées en minuscules, domaines sans `@`). **422** si une valeur est vide, une adresse invalide ou un domaine invalide.
+  - Effet **serveur** : un message entrant d'un expéditeur bloqué est **rejeté à l'arrivée** (`discard` Sieve, avant tout classement). Le blocage vit dans le **même script Sieve actif** que les règles : **503** (`sieveUnavailable`) si la boîte n'offre pas `urn:ietf:params:jmap:sieve`. Enregistrer les blocages **préserve** les règles, et inversement.
 - `GET /api/mail/vacation?mailbox_id=1` — répondeur d'absence de la boîte (T17, tranche B).
   - Réponse 200 : `{ "vacation": { "is_enabled": false, "from_date": null, "to_date": null, "subject": "", "text_body": "", "html_body": "" } }`
   - **Mono-boîte obligatoire** (`mailbox_id` précis, `"all"` refusé en **422**) : le répondeur est un **singleton propre à une adresse**. **503** (`vacationUnavailable`) si la boîte n'offre pas la capacité `urn:ietf:params:jmap:vacationresponse`.

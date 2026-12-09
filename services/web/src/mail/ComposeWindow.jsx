@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
 import { previewKind } from "../lib/attachments.js";
 import { formatSize, fullDate } from "../lib/format.js";
 import { htmlToText } from "../lib/sanitize.js";
-import { textToHtml } from "../lib/compose.js";
+import { parseRecipients, textToHtml } from "../lib/compose.js";
+import { enteredRecipients, recipientSuggestions } from "../lib/recipients.js";
+import { templateBodyHtml } from "../lib/templates.js";
 import AttachmentPreview from "./AttachmentPreview.jsx";
 import { useMail } from "./MailProvider.jsx";
 
@@ -150,6 +152,76 @@ function Field({ label, value, onChange, placeholder, type = "text" }) {
   );
 }
 
+/**
+ * Champ de destinataires avec suggestions **bornées** : adresses de
+ * l'organisation et correspondants récents. Choisir une suggestion remplace le
+ * fragment en cours de frappe et laisse une virgule pour enchaîner — la saisie
+ * libre reste toujours possible.
+ */
+function RecipientField({ label, value, onChange, placeholder, suggestions }) {
+  const [open, setOpen] = useState(false);
+  const tokens = String(value || "").split(/[,;]/);
+  const typing = (tokens[tokens.length - 1] || "").trim().toLowerCase();
+  const entered = new Set(enteredRecipients(value).map((email) => email.toLowerCase()));
+  const available = suggestions.filter((item) => !entered.has(item.email.toLowerCase()));
+  const visible = typing
+    ? available.filter(
+        (item) =>
+          item.email.toLowerCase().includes(typing) || item.name.toLowerCase().includes(typing)
+      )
+    : available;
+
+  const commit = (email) => {
+    const kept = tokens.slice(0, -1).map((token) => token.trim()).filter(Boolean);
+    onChange(`${[...kept, email].join(", ")}, `);
+    setOpen(true);
+  };
+
+  return (
+    <div className="relative border-b border-line">
+      <label className="flex items-center gap-2 px-4 py-2">
+        <span className="w-8 flex-none text-xs font-bold text-muted">{label}</span>
+        <input
+          value={value}
+          onChange={(event) => {
+            onChange(event.target.value);
+            setOpen(true);
+          }}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setOpen(false);
+          }}
+          placeholder={placeholder}
+          className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted"
+        />
+      </label>
+      {open && visible.length ? (
+        <ul className="absolute left-8 right-2 top-full z-20 max-h-56 overflow-y-auto rounded-input border border-line bg-white py-1 shadow-card">
+          {visible.map((item) => (
+            <li key={item.email}>
+              <button
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => commit(item.email)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition hover:bg-cream"
+              >
+                <span className="min-w-0 flex-1 truncate text-xs">
+                  <span className="font-bold text-ink">{item.name || item.email}</span>
+                  {item.name ? <span className="ml-1 text-muted">{item.email}</span> : null}
+                </span>
+                <span className="flex-none text-[10px] uppercase tracking-wide text-muted">
+                  {item.kind === "org" ? "organisation" : "récent"}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 /** Bouton de la barre de mise en forme : n'arrache pas la sélection de l'éditeur. */
 function ToolButton({ icon, label, onClick }) {
   return (
@@ -170,6 +242,8 @@ function ToolButton({ icon, label, onClick }) {
 export default function ComposeWindow({ compose }) {
   const {
     accounts,
+    threads,
+    templates,
     updateCompose,
     closeCompose,
     saveCompose,
@@ -189,6 +263,20 @@ export default function ComposeWindow({ compose }) {
   const [dragging, setDragging] = useState(false);
   const [preview, setPreview] = useState(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [templateOpen, setTemplateOpen] = useState(false);
+
+  // Suggestions de destinataires (T17) **bornées au périmètre autorisé** :
+  // adresses de l'organisation et correspondants récents. On écarte seulement
+  // l'adresse d'expédition courante.
+  const suggestions = useMemo(
+    () =>
+      recipientSuggestions({
+        accounts,
+        threads,
+        own: accounts.filter((box) => box.id === compose.mailboxId).map((box) => box.address),
+      }),
+    [accounts, threads, compose.mailboxId]
+  );
 
   // Éditeur non contrôlé : on n'écrit dans le DOM qu'au montage (ou au changement
   // de mode) pour préserver le curseur.
@@ -313,6 +401,36 @@ export default function ComposeWindow({ compose }) {
     updateCompose(compose.id, { htmlBody: readBody(), textMode: !compose.textMode });
   };
 
+  /**
+   * Insère un **modèle de réponse** dans la composition : l'objet est repris
+   * s'il est renseigné, le corps est posé au curseur. Le contenu inséré reste un
+   * simple texte, éditable comme n'importe quelle saisie.
+   */
+  const applyTemplate = (template) => {
+    setTemplateOpen(false);
+    if (template.subject) updateCompose(compose.id, { subject: template.subject });
+    if (compose.textMode) {
+      const area = textRef.current;
+      const current = area?.value ?? htmlToText(compose.htmlBody);
+      const start = area?.selectionStart ?? current.length;
+      const end = area?.selectionEnd ?? current.length;
+      const inserted = template.body || "";
+      const next = `${current.slice(0, start)}${inserted}${current.slice(end)}`;
+      if (area) {
+        area.value = next;
+        area.selectionStart = area.selectionEnd = start + inserted.length;
+      }
+      updateCompose(compose.id, { htmlBody: textToHtml(next) });
+      return;
+    }
+    const editor = editorRef.current;
+    if (editor) {
+      editor.focus();
+      document.execCommand("insertHTML", false, templateBodyHtml(template));
+    }
+    updateCompose(compose.id, { htmlBody: readBody() });
+  };
+
   if (compose.minimized) {
     return (
       <div className="pointer-events-auto w-[320px] overflow-hidden rounded-t-card border border-line bg-ink shadow-chat">
@@ -407,23 +525,28 @@ export default function ComposeWindow({ compose }) {
             ))}
           </select>
         </label>
-        <Field
+        <RecipientField
           label="À"
           value={compose.to}
           onChange={(value) => updateCompose(compose.id, { to: value })}
           placeholder="destinataire@exemple.fr, autre@exemple.fr"
+          suggestions={suggestions}
         />
         {compose.showCc ? (
           <>
-            <Field
+            <RecipientField
               label="Cc"
               value={compose.cc}
               onChange={(value) => updateCompose(compose.id, { cc: value })}
+              placeholder="copie@exemple.fr"
+              suggestions={suggestions}
             />
-            <Field
+            <RecipientField
               label="Cci"
               value={compose.bcc}
               onChange={(value) => updateCompose(compose.id, { bcc: value })}
+              placeholder="copie cachée@exemple.fr"
+              suggestions={suggestions}
             />
           </>
         ) : null}
@@ -460,6 +583,53 @@ export default function ComposeWindow({ compose }) {
               <Icon.Image size={15} /> Insérer une image
             </button>
           ) : null}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setTemplateOpen((value) => !value)}
+              disabled={!templates.length}
+              aria-expanded={templateOpen}
+              title={
+                templates.length
+                  ? "Insérer un modèle de réponse"
+                  : "Aucun modèle — ajoutes-en dans les Réglages"
+              }
+              className="flex items-center gap-1.5 text-xs font-bold text-muted hover:text-forest disabled:opacity-40"
+            >
+              <Icon.Draft size={15} /> Modèle
+            </button>
+            {templateOpen && templates.length ? (
+              <>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  onClick={() => setTemplateOpen(false)}
+                  className="fixed inset-0 z-10 cursor-default"
+                />
+                <ul className="absolute left-0 top-full z-20 mt-1 w-64 rounded-input border border-line bg-white py-1 shadow-card">
+                  {templates.map((template) => (
+                    <li key={template.id}>
+                      <button
+                        type="button"
+                        onClick={() => applyTemplate(template)}
+                        className="block w-full px-3 py-1.5 text-left transition hover:bg-cream"
+                      >
+                        <span className="block truncate text-xs font-bold text-ink">
+                          {template.name || "Modèle sans nom"}
+                        </span>
+                        {template.subject ? (
+                          <span className="block truncate text-[10px] text-muted">
+                            {template.subject}
+                          </span>
+                        ) : null}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+          </div>
           <input ref={fileRef} type="file" multiple hidden onChange={onPickFiles} />
           <input
             ref={imageRef}

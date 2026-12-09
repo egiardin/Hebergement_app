@@ -13,6 +13,7 @@ import { api, uploadFile } from "../lib/api.js";
 import { parseRecipients } from "../lib/compose.js";
 import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
 import { loadPrefs, savePrefs } from "../lib/prefs.js";
+import { loadTemplates, saveTemplates } from "../lib/templates.js";
 import { useAuth } from "../auth/AuthProvider.jsx";
 
 const MailContext = createContext(null);
@@ -181,6 +182,10 @@ export function MailProvider({ children }) {
   const { user } = useAuth();
   const userId = user?.id ?? null;
   const [prefs, setPrefs] = useState(() => loadPrefs(userId));
+  // Modèles de réponse personnels (T17) : stockage local **par utilisateur**,
+  // comme les préférences — deux membres d'un même poste gardent des modèles
+  // distincts.
+  const [templates, setTemplates] = useState(() => loadTemplates(userId));
 
   const [accounts, setAccounts] = useState([]);
   const [folders, setFolders] = useState([]);
@@ -268,6 +273,16 @@ export function MailProvider({ children }) {
   useEffect(() => {
     savePrefs(userId, prefs);
   }, [userId, prefs]);
+
+  // Modèles de réponse (T17) : même cycle que les préférences — rechargés au
+  // changement d'utilisateur, enregistrés à chaque modification.
+  useEffect(() => {
+    setTemplates(loadTemplates(userId));
+  }, [userId]);
+
+  useEffect(() => {
+    saveTemplates(userId, templates);
+  }, [userId, templates]);
 
   // Sans boîte dans l'URL : on bascule sur la boîte par défaut.
   useEffect(() => {
@@ -1194,6 +1209,7 @@ export function MailProvider({ children }) {
       scheduledView,
       undoToast,
       prefs,
+      templates,
       selectMailbox,
       selectFolder,
       openThread,
@@ -1225,6 +1241,7 @@ export function MailProvider({ children }) {
       rescheduleScheduled,
       dismissUndoToast,
       setPref,
+      setTemplates,
       updateAccount,
     }),
     [
@@ -1251,6 +1268,7 @@ export function MailProvider({ children }) {
       scheduledView,
       undoToast,
       prefs,
+      templates,
       selectMailbox,
       selectFolder,
       openThread,

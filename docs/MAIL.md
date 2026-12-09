@@ -883,9 +883,10 @@ place et testé).
   (pas de table `mail_rules`). Conséquence : le **script actif est unique par boîte** et un script
   tiers portant un autre nom n'est **pas** touché.
 - Reportés : le **répondeur d'absence** (`vacationresponse`, RFC 9073) est désormais **livré**
-  (**tranche B**, voir §5.17). Restent **tranches C/D** (à cadrer) : **blocage d'expéditeur**,
-  **modèles** de réponse et **suggestions de destinataires** bornées au périmètre. Le `body` de la
-  prévisualisation s'appuie sur l'**aperçu** du message (pas de téléchargement du corps complet).
+  (**tranche B**, voir §5.17) ; le **blocage d'expéditeur**, les **modèles** de réponse et les
+  **suggestions de destinataires** bornées au périmètre sont désormais **livrés** (**tranches C/D**,
+  voir §5.18). Le `body` de la prévisualisation s'appuie sur l'**aperçu** du message (pas de
+  téléchargement du corps complet).
 
 Vérification : `pytest services/api/tests/test_mail.py -k "filters or preview or apply"`
 (17 tests) ; `python3 -m py_compile` des trois fichiers backend ; `npm run build`.
@@ -924,6 +925,38 @@ Vérification : `pytest services/api/tests/test_mail.py -k "filters or preview o
 Vérification : `pytest services/api/tests/test_mail.py -k vacation` (**8 tests**) ;
 `python3 -m py_compile` des fichiers backend ; `npm run build`.
 
+### 5.18 Blocage d'expéditeur, modèles et suggestions (T17 — tranches C/D)
+
+#### Blocage d'expéditeur (tranche C)
+
+- **Écran** : section « Expéditeurs bloqués » de `RulesDialog.jsx` — liste de blocages, portée
+  **adresse exacte** ou **domaine entier**, ajout/retrait, bouton « Enregistrer les blocages ».
+- **Effet** : un message entrant d'un expéditeur bloqué est **rejeté à l'arrivée** (`discard` Sieve,
+  **avant** tout classement). **Persistance serveur** dans le **même script Sieve actif** que les
+  règles (commentaire dédié `# pierre-blocks-v1:`) : **aucune migration** (**base gelée** intacte),
+  un seul script actif par boîte. Enregistrer les blocages **préserve** les règles, et inversement.
+- **Normalisation** : adresses abaissées en minuscules, domaine sans `@` ; doublon `(portée, valeur)`
+  refusé (**422**). **Mono-boîte obligatoire** ; **isolation par adresse** (comme les règles).
+
+#### Modèles de réponse (tranche D)
+
+- **Réglages** : section « Modèles de réponse » (`PreferencesDialog.jsx`) — nom, objet (optionnel),
+  corps ; ajout/édition/suppression. **Persistance client** (`localStorage`, clé par `user.id`),
+  comme les préférences (T16) : rien n'est envoyé au serveur (**base gelée**).
+- **Insertion** : bouton « Modèle » de la fenêtre de rédaction — l'objet du modèle est repris
+  (s'il est renseigné) et le corps est posé **au curseur** (éditeur enrichi ou texte simple). Le
+  contenu inséré reste **éditable** : c'est un point de départ, jamais un verrou.
+
+#### Suggestions de destinataires (tranche D)
+
+- **Bornées au périmètre autorisé** : uniquement les **adresses de l'organisation** et les
+  **correspondants récents** (expéditeurs des conversations chargées). Aucune adresse extérieure
+  arbitraire n'est proposée. Choisir une suggestion remplace le fragment en cours de frappe et
+  laisse une virgule pour enchaîner ; la **saisie libre** reste toujours possible (jamais de blocage).
+
+Vérification : `pytest services/api/tests/test_mail.py -k "block or build_script or filters"` ;
+`npm run build`.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -954,7 +987,10 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Mise en attente | [7] | Retour en réception à l'échéance | `POST /mail/messages/actions` (`snooze`/`unsnooze`/`mute`/`unmute`) | T15 | livré | pas de snooze natif Stalwart : mots-clés `$snoozed`/`$snoozed-until:<iso>` + dossier réel `role: "snoozed"` + tâche de fond (verrou advisory, reprise après redémarrage) ; réponses ramenées par le jeu normal des mots-clés (pas de « réveil à une réponse » Gmail dédié) ; rétention affichée **indicative** |
 | Identités et signature | [8] | Signature par adresse, indépendante entre adresses | `PATCH /mail/accounts/{id}/settings` | T16 | livré | fenêtre **Réglages** livrée : nom affiché, couleur et signature **par adresse** (indépendantes, persistées en base) |
 | Préférences personnelles | [8] | Réglages d'affichage isolés par utilisateur, persistants | client (`localStorage`, par `user.id`) | T16 | livré | **tri** de liste (plus récent / non lus d'abord / suivis d'abord) ; stockage **local** (base gelée) → ne suit pas d'un poste à l'autre ; autres préférences (densité, volet, mode conversation, langue/fuseau) et vues importants/catégories **hors périmètre de ce lot** |
-| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` (`SieveScript/get\|set`) | T17 | partiel | **tranche A livrée** : écran de règles + prévisualisation sans écriture + application rétroactive + isolation par boîte, persistées dans un **script Sieve actif unique** (base gelée). **tranche B livrée** : répondeur d'absence (`vacationresponse`, RFC 9073, §5.17), dates bornées + anti-boucle natif Stalwart (RFC 3834). Reportés : blocage d'expéditeur, modèles, suggestions de destinataires |
+| Règles / filtres | [11] | Classement à l'arrivée, navigateur fermé | `sieve` (`SieveScript/get\|set`) | T17 | livré | **tranche A livrée** : écran de règles + prévisualisation sans écriture + application rétroactive + isolation par boîte, persistées dans un **script Sieve actif unique** (base gelée). **tranche B livrée** : répondeur d'absence (§5.17). **tranche C livrée** : blocage d'expéditeur dans le **même script** (§5.18). **tranche D livrée** : modèles (client) et suggestions bornées (§5.18) |
+| Blocage d'expéditeur | [11] | Blocage effectif à l'arrivée, par adresse ou domaine, désactivable | `sieve` `discard` (`SieveScript/get\|set`) | T17 | livré | **même script Sieve actif** que les règles (commentaire `# pierre-blocks-v1:`, **aucune migration**), portée **adresse exacte + domaine**, **mono-boîte** ; réglages et règles **se préservent mutuellement** ; retirer une entrée rétablit la réception |
+| Modèles de réponse | [11] | Modèle inséré dans une rédaction puis modifiable | client (`localStorage`, par `user.id`) | T17 | livré | gestion dans **Réglages** (nom/objet/corps), insertion **au curseur** depuis la rédaction (objet repris, corps éditable) ; **client** comme les préférences (base gelée) → ne suit pas d'un poste à l'autre |
+| Suggestions de destinataires | [11] | Suggestions limitées au périmètre autorisé | client (données `accounts` + `threads` déjà chargées) | T17 | livré | **adresses de l'organisation + correspondants récents** uniquement, jamais d'adresse extérieure arbitraire ; la saisie libre reste toujours possible |
 | Répondeur d'absence | [11] | Activation serveur, dates bornées, anti-boucle, désactivation | `VacationResponse/get\|set` | T17 | livré | singleton **natif** Stalwart (RFC 9073), **mono-boîte**, bornes optionnelles en UTC (fuseau explicite exigé), désactivation effaçant bornes + message ; **anti-boucle natif** (RFC 3834, aucune réponse à `Auto-Submitted: auto-replied`) ; base gelée intacte |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
@@ -1126,4 +1162,19 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   Front : `lib/filters.js`, `RulesDialog.jsx`, bouton du rail, `api.put`. Reportés (tranches B/C/D) :
   répondeur d'absence, blocage d'expéditeur, modèles, suggestions de destinataires. Tests : transport
   Sieve simulé + 17 intégration.
+- **2026-12-09 (T17 — tranches B/C/D)** : suite de T17.
+  **B — répondeur d'absence** (§5.17) : singleton **natif** Stalwart `VacationResponse/get|set`
+  (RFC 9073, capacité `urn:ietf:params:jmap:vacationresponse`), **mono-boîte**, bornes optionnelles
+  (fuseau explicite exigé, normalisées UTC), désactivation effaçant bornes + message ; anti-boucle
+  **natif** (RFC 3834). Routes `GET/PUT /mail/vacation` (**503** `vacationUnavailable`) ; section
+  « Répondeur d'absence » de `PreferencesDialog.jsx`. **Aucune migration** (base gelée).
+  **C — blocage d'expéditeur** (§5.18) : `discard` Sieve dans le **même script actif** que les règles
+  (commentaire dédié `# pierre-blocks-v1:`), portée **adresse exacte + domaine**, **mono-boîte** ;
+  routes `GET/PUT /mail/filters/blocks` ; section « Expéditeurs bloqués » de `RulesDialog.jsx` ;
+  `mail_rules.py` étendu (`normalize_blocks`, `parse_blocks`, `save_blocks`, `build_script` à deux
+  jeux d'entrées). **D — modèles et suggestions** (§5.18) : modèles de réponse gérés dans **Réglages**
+  et insérés **au curseur** depuis la rédaction (`lib/templates.js`, `localStorage` par `user.id`) ;
+  suggestions de destinataires **bornées** (adresses de l'organisation + correspondants récents,
+  `lib/recipients.js`). Tests : 7 intégration blocage (`test_mail.py`), transport Sieve simulé ;
+  `npm run build` vert.
 

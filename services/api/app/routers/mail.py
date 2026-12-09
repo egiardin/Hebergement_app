@@ -550,6 +550,16 @@ class FiltersApply(StrictBody):
     limit: StrictInt = 200
 
 
+class FilterBlock(StrictBody):
+    id: StrictStr | None = None
+    scope: StrictStr = "address"
+    value: StrictStr
+
+
+class FiltersBlocksPayload(StrictBody):
+    blocks: list[FilterBlock] = Field(default_factory=list)
+
+
 class VacationPatch(StrictBody):
     """Réglage du répondeur d'absence : activation, bornes et message.
 
@@ -2804,6 +2814,10 @@ def rules_of(body_rules: list[FilterRule]) -> list[dict[str, Any]]:
     return [rule.dict() for rule in body_rules]
 
 
+def blocks_of(body_blocks: list[FilterBlock]) -> list[dict[str, Any]]:
+    return [block.dict() for block in body_blocks]
+
+
 @router.get("/filters")
 async def list_filters(request: Request, mail: MailContext = Depends(get_mail)):
     """Règles enregistrées de la boîte (« [] » si l'interface n'en a créé aucune).
@@ -2882,6 +2896,37 @@ async def apply_filters(
         client, rules, inbox["id"], body.limit,
         targets["folder_ids"], targets["role_ids"],
     )
+
+
+@router.get("/filters/blocks")
+async def list_blocked_senders(request: Request, mail: MailContext = Depends(get_mail)):
+    """Expéditeurs bloqués de la boîte (« [] » si aucun).
+
+    Comme les règles, la liste est **propre à une adresse** : elle vit dans le
+    même script Sieve actif et s'applique à l'arrivée, navigateur fermé.
+    """
+    targets = await filter_targets(request, mail)
+    client = await mail.client(targets["selector"])
+    return {"blocks": await mail_rules.load_blocks(client)}
+
+
+@router.put("/filters/blocks")
+async def save_blocked_senders(
+    body: FiltersBlocksPayload, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Enregistre la liste des expéditeurs bloqués (adresse exacte ou domaine).
+
+    Un expéditeur bloqué est rejeté à l'arrivée (`discard`). La réponse renvoie la
+    liste **normalisée** (adresses abaissées, domaines sans `@`). Les règles de
+    classement enregistrées sont préservées.
+    """
+    targets = await filter_targets(request, mail)
+    blocks = mail_rules.normalize_blocks(blocks_of(body.blocks))
+    client = await mail.client(targets["selector"])
+    await mail_rules.save_blocks(
+        client, blocks, targets["folder_names"], targets["role_names"]
+    )
+    return {"blocks": blocks}
 
 
 # --------------------------------------------------------------------------- #

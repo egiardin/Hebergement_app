@@ -1,15 +1,15 @@
-"""Règles de classement (T17) : modèle, génération Sieve, évaluation.
+"""Règles de classement et blocage d'expéditeur (T17) : modèle, Sieve, évaluation.
 
-Les règles sont **persistées côté serveur** dans un script Sieve (Stalwart,
-RFC 9661) : le classement s'exécute **à l'arrivée, navigateur fermé**. La liste
-structurée est embarquée dans un commentaire du script (JSON encodé en base64) :
-le script est donc auto-descriptif et **aucune migration** n'est nécessaire
-(ni table ni colonne — base gelée).
+Les règles et la liste des **expéditeurs bloqués** sont **persistées côté serveur**
+dans un script Sieve unique (Stalwart, RFC 9661) : le classement et le blocage
+s'exécutent **à l'arrivée, navigateur fermé**. Les deux jeux d'entrées sont
+embarqués dans des commentaires du script (JSON encodé en base64) : le script est
+donc auto-descriptif et **aucune migration** n'est nécessaire (base gelée).
 
 Ce module est **pur** pour tout ce qui ne touche pas le réseau : normalisation,
-génération du script, lecture du commentaire et évaluation d'un message. Les
-trois fonctions qui parlent à Stalwart (`load`, `save`, `preview`, `apply`)
-prennent un `JMAPClient` en argument et restent sans dépendance FastAPI.
+génération du script, lecture des commentaires et évaluation d'un message. Les
+fonctions qui parlent à Stalwart (`load`, `save`, …) prennent un `JMAPClient` en
+argument et restent sans dépendance FastAPI.
 """
 
 from __future__ import annotations
@@ -34,10 +34,17 @@ MATCH_MODES = frozenset({"all", "any"})
 # laissé intact (on ne touche pas à un script Sieve écrit à la main).
 RULES_NAME = "Pierre — règles"
 COMMENT_PREFIX = "# pierre-rules-v1:"
+# Blocage d'expéditeur (T17, tranche C) : la liste vit dans le **même** script
+# actif que les règles, sous un commentaire dédié — les deux jeux d'entrées sont
+# donc indépendants sans exiger un second script.
+BLOCK_PREFIX = "# pierre-blocks-v1:"
+
+BLOCK_SCOPES = frozenset({"address", "domain"})
 
 MAX_RULES = 50
 MAX_CONDITIONS = 20
 MAX_ACTIONS = 20
+MAX_BLOCKS = 200
 
 # Propriétés lues sur un message pour évaluer les règles.
 MESSAGE_PROPERTIES = [
@@ -46,6 +53,9 @@ MESSAGE_PROPERTIES = [
 ]
 
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+_DOMAIN = re.compile(
+    r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+)
 
 
 class RulesError(ValueError):
@@ -166,6 +176,46 @@ def _normalize_actions(
     return actions
 
 
+def normalize_blocks(raw_blocks: list[Any]) -> list[dict[str, Any]]:
+    """Valide une liste d'expéditeurs bloqués (adresse exacte ou domaine).
+
+    Chaque entrée produit un `discard; stop;` évalué **avant** les règles de
+    classement : un expéditeur bloqué n'est ni conservé ni classé. Le blocage est
+    **mono-boîte**, comme les règles (une adresse bloquée sur `contact@` ne l'est
+    pas sur `reservations@`).
+    """
+    if not isinstance(raw_blocks, list):
+        raise RulesError("La liste des expéditeurs bloqués est invalide.")
+    if len(raw_blocks) > MAX_BLOCKS:
+        raise RulesError(f"Trop d’expéditeurs bloqués (maximum {MAX_BLOCKS}).")
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for index, raw in enumerate(raw_blocks):
+        if not isinstance(raw, dict):
+            raise RulesError("Un expéditeur bloqué est illisible.")
+        block_id = str(raw.get("id") or f"b{index + 1}")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", block_id):
+            raise RulesError("Identifiant d’expéditeur bloqué invalide.")
+        scope = str(raw.get("scope") or "address")
+        if scope not in BLOCK_SCOPES:
+            raise RulesError("Type de blocage inconnu : adresse ou domaine attendu.")
+        value = str(
+            raw.get("value") if raw.get("value") is not None else ""
+        ).strip().casefold()
+        if scope == "address":
+            if not _EMAIL.fullmatch(value):
+                raise RulesError("L’adresse à bloquer est invalide.")
+        else:
+            value = value.lstrip("@")
+            if not _DOMAIN.fullmatch(value):
+                raise RulesError("Le domaine à bloquer est invalide.")
+        if (scope, value) in seen:
+            raise RulesError("Le même expéditeur est bloqué deux fois.")
+        seen.add((scope, value))
+        result.append({"id": block_id, "scope": scope, "value": value})
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # Génération du script Sieve
 # --------------------------------------------------------------------------- #
@@ -213,15 +263,25 @@ def _action_statements(
     raise RulesError(f"Action inconnue : {kind}.")  # pragma: no cover
 
 
+def _block_test(block: dict[str, str]) -> str:
+    """Test Sieve d'un blocage : adresse exacte (`:is`) ou domaine (`:domain`)."""
+    if block["scope"] == "domain":
+        return f'address :domain :is "from" {_sieve_string(block["value"])}'
+    return f'address :is "from" {_sieve_string(block["value"])}'
+
+
 def build_script(
     rules: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
     folder_names: dict[str, str],
     role_names: dict[str, str],
 ) -> str:
-    """Script Sieve complet : commentaire des règles + blocs `if` ordonnés.
+    """Script Sieve complet : commentaires (règles + blocages) puis blocs `if`.
 
-    Un seul script actif par boîte ; les règles désactivées ne produisent aucun
-    bloc. Les `require` ne listent que les extensions réellement employées.
+    Les **expéditeurs bloqués** sont traités en premier (`discard; stop;`) : un
+    message bloqué n'est ni conservé ni classé. Un seul script actif par boîte ;
+    les règles désactivées ne produisent aucun bloc. Les `require` ne listent que
+    les extensions réellement employées (le blocage n'en exige aucune).
     """
     requires: list[str] = []
 
@@ -229,7 +289,14 @@ def build_script(
         if extension not in requires:
             requires.append(extension)
 
-    blocks: list[str] = []
+    block_sections: list[str] = []
+    for block in blocks:
+        test = _block_test(block)
+        block_sections.append(
+            f"# {block['value']}\nif {test} {{\n  discard;\n  stop;\n}}"
+        )
+
+    rule_sections: list[str] = []
     for rule in rules:
         if not rule["enabled"]:
             continue
@@ -255,22 +322,38 @@ def build_script(
             for statement in _action_statements(action, folder_names, role_names)
         ]
         body = "\n".join(f"  {statement}" for statement in statements)
-        blocks.append(f"# {rule['name']}\nif {condition} {{\n{body}\n}}")
+        rule_sections.append(f"# {rule['name']}\nif {condition} {{\n{body}\n}}")
 
     header = (
         "# Pierre Workspace — règles de classement (T17), éditées depuis l’interface.\n"
         f"{_encode_rules(rules)}\n"
+        f"{_encode_blocks(blocks)}\n"
     )
-    if not blocks:
+    sections: list[str] = []
+    if block_sections:
+        sections.append("# --- Expéditeurs bloqués\n" + "\n".join(block_sections))
+    if rule_sections:
+        sections.append("# --- Règles de classement\n" + "\n".join(rule_sections))
+    if not sections:
         return header
-    require_line = f"require [{', '.join(_sieve_string(ext) for ext in sorted(requires))}];\n"
-    return header + require_line + "\n" + "\n".join(blocks) + "\n"
+    prefix = ""
+    if requires:
+        prefix = (
+            f"require [{', '.join(_sieve_string(ext) for ext in sorted(requires))}];\n\n"
+        )
+    return header + prefix + "\n\n".join(sections) + "\n"
 
 
 def _encode_rules(rules: list[dict[str, Any]]) -> str:
     payload = json.dumps({"rules": rules}, separators=(",", ":"), ensure_ascii=False)
     encoded = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
     return COMMENT_PREFIX + encoded
+
+
+def _encode_blocks(blocks: list[dict[str, Any]]) -> str:
+    payload = json.dumps({"blocks": blocks}, separators=(",", ":"), ensure_ascii=False)
+    encoded = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+    return BLOCK_PREFIX + encoded
 
 
 def parse_script(text: str | None) -> list[dict[str, Any]] | None:
@@ -292,6 +375,24 @@ def parse_script(text: str | None) -> list[dict[str, Any]] | None:
                 return None
             rules = payload.get("rules") if isinstance(payload, dict) else None
             return rules if isinstance(rules, list) else None
+    return None
+
+
+def parse_blocks(text: str | None) -> list[dict[str, Any]] | None:
+    """Relit les expéditeurs bloqués depuis leur commentaire ; `None` si absent."""
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith(BLOCK_PREFIX):
+            encoded = line[len(BLOCK_PREFIX):].strip()
+            try:
+                payload = json.loads(
+                    base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+                )
+            except (ValueError, UnicodeError):
+                return None
+            blocks = payload.get("blocks") if isinstance(payload, dict) else None
+            return blocks if isinstance(blocks, list) else None
     return None
 
 
@@ -455,14 +556,52 @@ async def managed_script(client) -> dict[str, Any] | None:
     return None
 
 
-async def load(client) -> list[dict[str, Any]]:
-    """Règles enregistrées pour cette boîte (`[]` si aucune)."""
+async def load_script_state(client) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Couple `(règles, blocages)` du script géré (`([], [])` si aucun script)."""
     script = await managed_script(client)
     if script is None:
-        return []
+        return [], []
     text = await client.sieve_script_content(script["blobId"])
-    rules = parse_script(text)
-    return rules or []
+    return (parse_script(text) or [], parse_blocks(text) or [])
+
+
+async def load(client) -> list[dict[str, Any]]:
+    """Règles enregistrées pour cette boîte (`[]` si aucune)."""
+    rules, _ = await load_script_state(client)
+    return rules
+
+
+async def load_blocks(client) -> list[dict[str, Any]]:
+    """Expéditeurs bloqués enregistrés pour cette boîte (`[]` si aucun)."""
+    _, blocks = await load_script_state(client)
+    return blocks
+
+
+async def _write_script(
+    client,
+    rules: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    folder_names: dict[str, str],
+    role_names: dict[str, str],
+) -> None:
+    """Écrit (ou retire) le script Sieve géré, en le laissant **actif**.
+
+    Le script est retiré seulement quand règles **et** blocages sont vides.
+    """
+    scripts = await client.sieve_scripts()
+    managed = next(
+        (s for s in scripts if s.get("name") == RULES_NAME and s.get("isActive")),
+        None,
+    )
+    if not rules and not blocks:
+        if managed is not None:
+            await client.delete_sieve_script(managed["id"])
+        return
+    script_text = build_script(rules, blocks, folder_names, role_names)
+    if managed is not None:
+        await client.update_sieve_script(managed["id"], script_text, name=RULES_NAME)
+    else:
+        await client.create_sieve_script(RULES_NAME, script_text)
 
 
 async def save(
@@ -471,21 +610,20 @@ async def save(
     folder_names: dict[str, str],
     role_names: dict[str, str],
 ) -> None:
-    """Écrit (ou retire) le script Sieve géré, en le laissant **actif**."""
-    scripts = await client.sieve_scripts()
-    managed = next(
-        (s for s in scripts if s.get("name") == RULES_NAME and s.get("isActive")),
-        None,
-    )
-    if not rules:
-        if managed is not None:
-            await client.delete_sieve_script(managed["id"])
-        return
-    script_text = build_script(rules, folder_names, role_names)
-    if managed is not None:
-        await client.update_sieve_script(managed["id"], script_text, name=RULES_NAME)
-    else:
-        await client.create_sieve_script(RULES_NAME, script_text)
+    """Enregistre les règles en **préservant** les blocages existants."""
+    _, blocks = await load_script_state(client)
+    await _write_script(client, rules, blocks, folder_names, role_names)
+
+
+async def save_blocks(
+    client,
+    blocks: list[dict[str, Any]],
+    folder_names: dict[str, str],
+    role_names: dict[str, str],
+) -> None:
+    """Enregistre les expéditeurs bloqués en **préservant** les règles."""
+    rules, _ = await load_script_state(client)
+    await _write_script(client, rules, blocks, folder_names, role_names)
 
 
 async def preview(

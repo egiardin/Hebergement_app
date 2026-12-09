@@ -3059,6 +3059,144 @@ def test_apply_rejects_out_of_range_limit(mail_app):
         ).status_code == 422
 
 
+# --- T17 : blocage d'expéditeur (Sieve `discard`) ----------------------------
+
+
+def filter_block(scope: str = "address", value: str = "spam@example.com",
+                 block_id: str | None = None) -> dict:
+    """Entrée de blocage bien formée, ajustable par test."""
+    block = {"scope": scope, "value": value}
+    if block_id is not None:
+        block["id"] = block_id
+    return block
+
+
+def test_blocked_senders_start_empty(mail_app):
+    """Une boîte neuve n'a aucun expéditeur bloqué."""
+    client = mail_app.install(mail_transport({}, sieve_state={}))
+    response = client.get("/api/mail/filters/blocks", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    assert response.json() == {"blocks": []}
+
+
+def test_blocked_senders_require_a_single_mailbox(mail_app):
+    """Le blocage appartient à une adresse : la vue unifiée est refusée."""
+    client = mail_app.install(mail_transport({}, sieve_state={}))
+    assert client.get("/api/mail/filters/blocks").status_code == 422
+    assert client.get(
+        "/api/mail/filters/blocks", params={"mailbox_id": "all"}
+    ).status_code == 422
+
+
+def test_blocking_a_sender_activates_the_script(mail_app):
+    """Bloquer un expéditeur active le script Sieve et normalise la liste."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    response = client.put(
+        "/api/mail/filters/blocks", params={"mailbox_id": 1},
+        json={"blocks": [
+            filter_block("address", "Spam@Example.com"),
+            filter_block("domain", "@promo.example.net"),
+        ]},
+    )
+    assert response.status_code == 200
+    blocks = response.json()["blocks"]
+    assert blocks[0] == {"id": "b1", "scope": "address", "value": "spam@example.com"}
+    assert blocks[1] == {"id": "b2", "scope": "domain", "value": "promo.example.net"}
+
+    scripts = sieve_state[CONTACT]
+    assert len(scripts) == 1
+    assert scripts[0]["name"] == mail_router.mail_rules.RULES_NAME
+    assert scripts[0]["isActive"] is True
+
+    reread = client.get(
+        "/api/mail/filters/blocks", params={"mailbox_id": 1}
+    ).json()["blocks"]
+    assert reread == blocks
+
+
+def test_blocked_senders_are_isolated_per_mailbox(mail_app):
+    """Un expéditeur bloqué sur `contact@` ne l'est pas sur `reservations@`."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    client.put("/api/mail/filters/blocks", params={"mailbox_id": 1},
+               json={"blocks": [filter_block()]})
+    assert client.get(
+        "/api/mail/filters/blocks", params={"mailbox_id": 1}
+    ).json()["blocks"]
+    assert client.get(
+        "/api/mail/filters/blocks", params={"mailbox_id": 2}
+    ).json()["blocks"] == []
+    assert CONTACT in sieve_state
+    assert RESERVATIONS not in sieve_state
+
+
+def test_blocks_and_rules_share_one_script(mail_app):
+    """Règles et blocages vivent dans le même script sans se détruire."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    client.put("/api/mail/filters", params={"mailbox_id": 1},
+               json={"rules": [filter_rule()]})
+    client.put("/api/mail/filters/blocks", params={"mailbox_id": 1},
+               json={"blocks": [filter_block()]})
+    assert len(sieve_state[CONTACT]) == 1  # un seul script actif
+
+    assert client.get(
+        "/api/mail/filters", params={"mailbox_id": 1}
+    ).json()["rules"][0]["id"] == "r1"
+    assert client.get(
+        "/api/mail/filters/blocks", params={"mailbox_id": 1}
+    ).json()["blocks"][0]["value"] == "spam@example.com"
+
+    # Retirer les règles laisse les blocages en place.
+    client.put("/api/mail/filters", params={"mailbox_id": 1}, json={"rules": []})
+    assert client.get(
+        "/api/mail/filters/blocks", params={"mailbox_id": 1}
+    ).json()["blocks"]
+    # Retirer aussi les blocages retire le script.
+    client.put("/api/mail/filters/blocks", params={"mailbox_id": 1},
+               json={"blocks": []})
+    assert sieve_state[CONTACT] == []
+
+
+def test_invalid_block_is_refused(mail_app):
+    """Adresse, domaine, type ou doublon invalides : 422 sans écriture."""
+    sieve_state: dict = {}
+    client = mail_app.install(mail_transport({}, sieve_state=sieve_state))
+    for payload in (
+        [filter_block("address", "pas-une-adresse")],
+        [filter_block("domain", "pas de domaine")],
+        [filter_block("scope-inconnu", "x@y.fr")],
+        [filter_block("address", "a@b.fr"), filter_block("address", "A@B.fr")],
+    ):
+        assert client.put(
+            "/api/mail/filters/blocks", params={"mailbox_id": 1},
+            json={"blocks": payload},
+        ).status_code == 422
+    assert sieve_state.get(CONTACT) is None  # rien n'a été enregistré
+
+
+def test_build_script_discards_before_classifying():
+    """Le script généré rejette l'expéditeur bloqué **avant** le classement."""
+    engine = mail_router.mail_rules
+    folder_names = {"f-archive": "Archive"}
+    rules = engine.normalize([filter_rule()], folder_names, {})
+    blocks = engine.normalize_blocks([
+        filter_block("address", "spam@example.com"),
+        filter_block("domain", "promo.example.net"),
+    ])
+    script = engine.build_script(rules, blocks, folder_names, {})
+    assert 'address :is "from" "spam@example.com"' in script
+    assert 'address :domain :is "from" "promo.example.net"' in script
+    assert "discard;" in script and "stop;" in script
+    assert script.index("# --- Expéditeurs bloqués") < script.index(
+        "# --- Règles de classement"
+    )
+    # Script auto-descriptif : les deux commentaires sont relus à l'identique.
+    assert engine.parse_blocks(script) == blocks
+    assert engine.parse_script(script) == rules
+
+
 # --- T17 : répondeur d'absence (VacationResponse, RFC 9073) -------------------
 
 
