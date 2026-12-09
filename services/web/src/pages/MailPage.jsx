@@ -115,6 +115,25 @@ function ErrorBanner() {
 }
 
 /**
+ * Indicateur de fraîcheur (T18) : signale ce qui est lu depuis la copie locale et
+ * ce qui attend le réseau. N'apparaît que lorsqu'il y a effectivement quelque
+ * chose à dire (copie locale affichée, ou actions en file).
+ */
+function OfflineBanner() {
+  const { offline } = useMail();
+  if (!offline.local && !offline.pending) return null;
+  const parts = [];
+  if (offline.local) parts.push("Messages affichés depuis la copie locale");
+  if (offline.pending) parts.push(`${pluralize(offline.pending, "action")} en attente réseau`);
+  return (
+    <div className="flex items-center gap-2 border-b border-line bg-soft px-4 py-2 text-xs font-bold text-muted">
+      <Icon.CloudOff size={15} className="flex-none" />
+      <span className="min-w-0 flex-1">{parts.join(" · ")}</span>
+    </div>
+  );
+}
+
+/**
  * Bilan de la dernière commande : nombre de messages traités, adresses en échec
  * et annulation disponible. Le bilan par adresse vient du serveur, qui traite
  * chaque boîte séparément.
@@ -133,7 +152,12 @@ function ActionBanner() {
       role="status"
       className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-soft px-4 py-2 text-xs text-ink"
     >
-      {report ? (
+      {report?.queued ? (
+        <span className="min-w-0 flex-1">
+          Action «&nbsp;{ACTION_LABELS[report.action] || report.action}&nbsp;» mise en
+          attente&nbsp;: elle partira au retour du réseau.
+        </span>
+      ) : report ? (
         <span className="min-w-0 flex-1">
           {report.action === "undo" ? (
             <>
@@ -325,6 +349,7 @@ function MailWorkspace() {
         </button>
       </header>
       <ErrorBanner />
+      <OfflineBanner />
       <ActionBanner />
       <div className="relative flex min-h-0 flex-1">
         {railOpen ? (

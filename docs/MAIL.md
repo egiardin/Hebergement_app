@@ -985,10 +985,48 @@ Vérification : `pytest services/api/tests/test_mail.py -k "block or build_scrip
 - **Vue unifiée** : chaque adresse est interrogée séparément (la synchronisation est **mono-boîte**).
 
 Écart avec Gmail (assumé) : SSE natif Stalwart uniquement (pas de canal de push binaire
-sélectionnable) ; le **mode hors connexion** (cache local, file d'actions, indicateur « local /
-en attente réseau ») est la **tranche B**, non livrée dans ce lot.
+sélectionnable). Le **mode hors connexion** — cache local, file d'actions, indicateur « local /
+en attente réseau » — est livré dans la **tranche B** (§5.20).
 
 Vérification : `pytest services/api/tests/test_mail.py -k sync` ; `npm run build`.
+
+### 5.20 Mode hors connexion (T18 — tranche B)
+
+#### Périmètre et activation
+
+- **Opt-in** : rien n'est conservé localement tant que l'interrupteur **Réglages → Hors connexion**
+  n'est pas activé (préférence locale, **par utilisateur**).
+- **Cloisonnement** : le cache est isolé **utilisateur → organisation → adresse** (base IndexedDB
+  `pierre.workspace.offline`). Deux comptes d'un même poste ne partagent jamais rien ; un changement
+  de compte ou la déconnexion **purge** ce qui appartenait au précédent.
+- **Appareil partagé** : quand ce réglage est actif, la copie locale vit **en mémoire seulement** —
+  elle est vidée à la fermeture de l'onglet, rien n'est écrit sur le disque.
+
+#### Ce qui est conservé
+
+- **Listes de conversations** (dossier, page, recherche) et **fils ouverts** : la lecture se poursuit
+  hors connexion, signalée par l'**indicateur « local »**.
+- **Pièces jointes déjà ouvertes** : contenu binaire conservé (aperçu et téléchargement hors réseau).
+- **File d'actions** : marquer lu/non lu, étoile, libellés, archive, déplacement, mise en attente et
+  **sauvegarde de brouillon**. Les **envois** ne sont **jamais** mis en file : la remise reste
+  explicite et idempotente (T13).
+- **Bornes** : 30 jours et 200 Mo, avec purge des usages les plus anciens (**LRU**). Un bouton
+  **Vider le cache** efface immédiatement cache et file.
+
+#### Fraîcheur et rejeu
+
+- **Indicateur** : un bandeau signale « Messages affichés depuis la copie locale » et « N actions en
+  attente réseau » ; une action de classement mise en file l'annonce dans le bilan, un brouillon
+  « en attente réseau » dans sa fenêtre de rédaction.
+- **Rejeu** : au retour du réseau (`online`, réveil, sondage), la file part **dans l'ordre**. Un refus
+  définitif (4xx) est abandonné ; une panne réseau laisse l'action en file pour un nouvel essai.
+- **Architecture** : tout est **front** (IndexedDB) — **aucune route ni migration** nouvelle ; le
+  contrat d'API reste inchangé.
+
+Écart avec Gmail (assumé) : le contenu conservé se limite à ce qui a **déjà été ouvert** (pas de
+préchargement d'une fenêtre glissante) ; l'**envoi** hors connexion n'est pas proposé.
+
+Vérification : `npm run build` (seule vérification front).
 
 ## 6. Matrice de suivi
 
@@ -1025,7 +1063,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Modèles de réponse | [11] | Modèle inséré dans une rédaction puis modifiable | client (`localStorage`, par `user.id`) | T17 | livré | gestion dans **Réglages** (nom/objet/corps), insertion **au curseur** depuis la rédaction (objet repris, corps éditable) ; **client** comme les préférences (base gelée) → ne suit pas d'un poste à l'autre |
 | Suggestions de destinataires | [11] | Suggestions limitées au périmètre autorisé | client (données `accounts` + `threads` déjà chargées) | T17 | livré | **adresses de l'organisation + correspondants récents** uniquement, jamais d'adresse extérieure arbitraire ; la saisie libre reste toujours possible |
 | Répondeur d'absence | [11] | Activation serveur, dates bornées, anti-boucle, désactivation | `VacationResponse/get\|set` | T17 | livré | singleton **natif** Stalwart (RFC 9073), **mono-boîte**, bornes optionnelles en UTC (fuseau explicite exigé), désactivation effaçant bornes + message ; **anti-boucle natif** (RFC 3834, aucune réponse à `Auto-Submitted: auto-replied`) ; base gelée intacte |
-| Synchronisation / reconnexion | cahier §T18 | Vue rafraîchie après un changement venu d'ailleurs, sans rechargement inutile ; resynchronisation complète si l'état est trop ancien | états JMAP + `GET /mail/sync/state` · `POST /mail/sync/changes` · `GET /mail/sync/events` | T18 | livré | **tranche A livrée** : rattrapage par états (`Mailbox`/`Email`/`Thread`/`EmailSubmission`), push **SSE natif** relayé (jeton en en-tête → `fetch`, jamais `EventSource`), **repli sondage 30 s** + réveils `focus`/`online`/visibilité, **reset complet** sur `cannotCalculateChanges`, isolation **par adresse**, états **locaux par utilisateur** ; **mode hors connexion** (cache, file d'actions) = **tranche B**, à venir |
+| Synchronisation / reconnexion | cahier §T18 | Vue rafraîchie après un changement venu d'ailleurs, sans rechargement inutile ; resynchronisation complète si l'état est trop ancien | états JMAP + `GET /mail/sync/state` · `POST /mail/sync/changes` · `GET /mail/sync/events` | T18 | livré | **tranche A** (§5.19) : rattrapage par états (`Mailbox`/`Email`/`Thread`/`EmailSubmission`), push **SSE natif** relayé (jeton en en-tête → `fetch`, jamais `EventSource`), **repli sondage 30 s** + réveils `focus`/`online`/visibilité, **reset complet** sur `cannotCalculateChanges`, isolation **par adresse**, états **locaux par utilisateur**. **tranche B** (§5.20) : cache **opt-in** IndexedDB isolé **utilisateur → organisation → adresse**, listes/fils/**PJ** conservés, **file d'actions** de classement + brouillon rejouée à la reconnexion (envoi **exclu**), bornes **30 j / 200 Mo** (purge LRU), réglage **appareil partagé** (cache en mémoire), indicateur « local / en attente réseau », **purge** à la déconnexion |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
 
@@ -1223,6 +1261,19 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   en en-tête (`getReader`, découpe des trames `\n\n`), **réveils** `focus`/`online`/visibilité +
   **sondage 30 s**, verrou anti-empilement. **Aucune migration** (**base gelée** intacte). Docs :
   `API_CONTRACT.md` §5, `MAIL.md` §5.19/§6. Tests : 8 intégration (`test_mail.py`, transport SSE
-  simulé) → suite API 204 passés, 1 ignoré ; `npm run build` vert (66 modules). Mode hors connexion
-  (**tranche B**) à venir.
+  simulé) → suite API 204 passés, 1 ignoré ; `npm run build` vert (66 modules).
+- **2026-12-09 (T18 — tranche B)** : mode hors connexion (§5.20). **Front seul** — aucune route ni
+  migration (**base gelée** intacte). `lib/offline.js` : base **IndexedDB** `pierre.workspace.offline`
+  (stores `cache`/`queue`), cloisonnement **utilisateur → organisation → adresse**, répli **mémoire**
+  (appareil partagé), bornes **30 j / 200 Mo** avec purge **LRU**, cache des **listes/fils/PJ**, file
+  d'actions (`action`/`patch`/`draft`) et `purgeUser`. `MailProvider` : `setSession` à chaque
+  changement d'utilisateur/réglage, **rejeu** de la file au retour du réseau (4xx abandonné, panne
+  réseau conservée et retentée), lecture **hors connexion** des listes et du fil (repli cache), mise
+  en file des actions de classement, des correctifs de message et des **brouillons** (envoi **exclu**),
+  état `offline` (local / en attente). `attachments.js` : cache + repli des pièces jointes.
+  `AuthProvider` : purge à la **déconnexion**. `Icon.CloudOff` ; `prefs.js` : `offline`/`sharedDevice`
+  (**opt-in**). UI : section **Hors connexion** des Réglages (interrupteur, appareil partagé,
+  occupation, **Vider le cache**), bandeau de fraîcheur, statut « en attente réseau » du brouillon.
+  Docs : `MAIL.md` §5.19/§5.20/§6. `npm run build` vert (**67 modules**), `./scripts/verify.sh` →
+  204 passés, 1 ignoré.
 

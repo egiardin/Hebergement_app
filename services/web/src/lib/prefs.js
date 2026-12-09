@@ -17,7 +17,13 @@ export const SORT_OPTIONS = [
   { value: "starred", label: "Suivis d’abord" },
 ];
 
-export const DEFAULT_PREFS = { sort: "standard" };
+export const DEFAULT_PREFS = {
+  sort: "standard",
+  // Mode hors connexion (T18) : désactivé par défaut (le cahier le veut
+  // « activable »). `sharedDevice` empêche toute conservation après fermeture.
+  offline: false,
+  sharedDevice: false,
+};
 
 function readStore() {
   try {

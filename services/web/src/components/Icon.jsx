@@ -149,6 +149,13 @@ export const Icon = {
       <path d="M12 16h.01" />
     </Svg>
   ),
+  CloudOff: (props) => (
+    <Svg {...props}>
+      <path d="M6.2 9.6A4.5 4.5 0 0 0 7 18h11" />
+      <path d="M19.6 17.5a4.5 4.5 0 0 0-2.4-8.3 6 6 0 0 0-9.4-3" />
+      <path d="m3 3 18 18" />
+    </Svg>
+  ),
   Menu: (props) => (
     <Svg {...props}>
       <path d="M3 6h18" />

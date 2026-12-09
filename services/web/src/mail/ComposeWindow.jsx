@@ -852,6 +852,9 @@ export default function ComposeWindow({ compose }) {
           <span className="ml-auto flex items-center gap-2 text-[11px] text-muted">
             {compose.status === "saving" ? <span>Enregistrement…</span> : null}
             {compose.status === "saved" ? <span>Enregistré</span> : null}
+            {compose.status === "pending" ? (
+              <span>En attente réseau — sera enregistré à la reconnexion</span>
+            ) : null}
             {compose.status === "conflict" ? <span>{compose.error}</span> : null}
             {compose.status === "conflict" ? (
               <button

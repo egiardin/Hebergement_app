@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 
 import { ApiError, api, readToken, writeToken } from "../lib/api.js";
+import { purgeUser } from "../lib/offline.js";
+import { forgetSyncStates } from "../lib/sync.js";
 
 const AuthContext = createContext(null);
 
@@ -45,9 +47,13 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(() => {
+    // Rien ne doit survivre à la session : le cache hors connexion (T18) et les
+    // états de synchronisation de l'utilisateur sont effacés du poste.
+    void purgeUser(user?.id ?? null);
+    forgetSyncStates(user?.id ?? null);
     writeToken(null);
     setUser(null);
-  }, []);
+  }, [user]);
 
   const value = useMemo(
     () => ({ user, ready, login, logout, isAdmin: user?.role === "admin" }),

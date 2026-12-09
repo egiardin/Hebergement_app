@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
 import { api } from "../lib/api.js";
-import { isoFromLocalInput, localDateTimeValue } from "../lib/format.js";
+import { formatSize, isoFromLocalInput, localDateTimeValue } from "../lib/format.js";
 import { SORT_OPTIONS } from "../lib/prefs.js";
 import { newTemplate } from "../lib/templates.js";
 import { useMail } from "./MailProvider.jsx";
@@ -390,6 +390,89 @@ function TemplatesSection() {
 }
 
 /**
+ * Mode hors connexion (T18, tranche B). **Opt-in** : tant que l'interrupteur
+ * n'est pas activé, rien n'est conservé localement. Le réglage « appareil
+ * partagé » bascule la copie locale **en mémoire** — elle est vidée à la
+ * fermeture de l'onglet.
+ */
+function OfflineSection() {
+  const { prefs, setPref, offline, purgeOffline } = useMail();
+  const [purging, setPurging] = useState(false);
+  const enabled = Boolean(prefs.offline);
+  const shared = Boolean(prefs.sharedDevice);
+
+  const empty = async () => {
+    setPurging(true);
+    try {
+      await purgeOffline();
+    } finally {
+      setPurging(false);
+    }
+  };
+
+  return (
+    <section className="mt-6">
+      <h3 className="pierre-eyebrow">Hors connexion</h3>
+      <p className="mt-1 text-xs text-muted">
+        Conserve sur cet appareil les conversations et pièces jointes déjà ouvertes, pour les
+        consulter sans réseau. Les actions de classement et les brouillons écrits hors connexion
+        partent automatiquement à la reconnexion&nbsp;: aucun envoi n'est mis en attente.
+      </p>
+
+      <label className="mt-3 flex cursor-pointer items-center gap-2.5 rounded-input px-2 py-2 text-sm text-ink transition hover:bg-white">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(event) => setPref("offline", event.target.checked)}
+          className="h-4 w-4 accent-[#568B47]"
+        />
+        <span className="min-w-0 flex-1">Conserver les messages hors connexion</span>
+      </label>
+
+      {enabled ? (
+        <div className="mt-1 rounded-card border border-line bg-white p-3">
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm text-ink">
+            <input
+              type="checkbox"
+              checked={shared}
+              onChange={(event) => setPref("sharedDevice", event.target.checked)}
+              className="h-4 w-4 accent-[#568B47]"
+            />
+            <span className="min-w-0 flex-1">Appareil partagé</span>
+          </label>
+          <p className="mt-1 pl-6 text-[11px] text-muted">
+            Sur un poste partagé, rien n'est écrit durablement&nbsp;: la copie locale est vidée à la
+            fermeture de l'onglet.
+          </p>
+
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-xs text-muted">
+            <span className="min-w-0 flex-1">
+              Copie locale&nbsp;: <span className="font-bold text-ink">{offline.count}</span> élément
+              {offline.count > 1 ? "s" : ""} · {formatSize(offline.bytes)}
+              {offline.pending ? (
+                <>
+                  {" "}
+                  · <span className="font-bold text-ink">{offline.pending}</span> action
+                  {offline.pending > 1 ? "s" : ""} en attente
+                </>
+              ) : null}
+            </span>
+            <button
+              type="button"
+              onClick={empty}
+              disabled={purging || (!offline.count && !offline.pending)}
+              className="flex-none rounded-full border border-border-nav px-3 py-1.5 font-bold text-ink transition hover:border-forest hover:text-forest disabled:opacity-40"
+            >
+              {purging ? "Suppression…" : "Vider le cache"}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/**
  * Fenêtre de réglages (T16) : préférences **personnelles** d'affichage (tri de
  * la liste, stockées localement par utilisateur), **identités** par adresse
  * (nom, couleur, signature — persistées côté serveur) et **répondeur d'absence**
@@ -483,6 +566,8 @@ export default function PreferencesDialog({ onClose }) {
           </section>
 
           <TemplatesSection />
+
+          <OfflineSection />
         </div>
       </div>
     </div>

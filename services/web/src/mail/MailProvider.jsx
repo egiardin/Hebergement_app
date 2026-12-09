@@ -12,6 +12,19 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { api, readToken, uploadFile } from "../lib/api.js";
 import { parseRecipients } from "../lib/compose.js";
 import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
+import {
+  cacheStats,
+  cacheThread,
+  cacheThreadsList,
+  clearQueued,
+  countQueued,
+  enqueueAction,
+  getCachedThread,
+  getCachedThreadsList,
+  listQueued,
+  purgeUser,
+  setSession,
+} from "../lib/offline.js";
 import { loadPrefs, savePrefs } from "../lib/prefs.js";
 import { loadSyncStates, saveSyncStates } from "../lib/sync.js";
 import { loadTemplates, saveTemplates } from "../lib/templates.js";
@@ -45,6 +58,16 @@ const CONFLICT_MESSAGE =
 const UNCERTAIN_MESSAGE =
   "L’envoi n’a pas pu être confirmé : il a peut-être été accepté. " +
   "Vérifie les messages envoyés avant de réessayer.";
+
+/**
+ * Une panne **réseau** (ou un serveur momentanément indisponible) justifie de
+ * mettre l'action en attente ; un refus métier (4xx) est définitif et ne doit
+ * jamais être rejoué. `fetch` rejette sans `status` quand le réseau est coupé.
+ */
+function isOfflineFailure(failure) {
+  const status = failure?.status;
+  return typeof status !== "number" || status === 0 || status >= 500;
+}
 
 /**
  * Commandes métier uniques de la sélection, du menu de ligne, du menu clavier et
@@ -187,6 +210,9 @@ export function MailProvider({ children }) {
   // comme les préférences — deux membres d'un même poste gardent des modèles
   // distincts.
   const [templates, setTemplates] = useState(() => loadTemplates(userId));
+  // Mode hors connexion (T18) : préférences personnelles, par utilisateur.
+  const offlineEnabled = Boolean(prefs.offline);
+  const sharedDevice = Boolean(prefs.sharedDevice);
 
   const [accounts, setAccounts] = useState([]);
   const [folders, setFolders] = useState([]);
@@ -220,6 +246,16 @@ export function MailProvider({ children }) {
   // empiler deux rattrapages concurrents (sondage + push + réveil).
   const syncStatesRef = useRef(loadSyncStates(userId));
   const syncBusyRef = useRef(false);
+  // Mode hors connexion (T18) : état réseau, occupation du cache, file d'attente.
+  const [offline, setOffline] = useState(() => ({
+    online: typeof navigator === "undefined" ? true : navigator.onLine,
+    pending: 0,
+    local: false,
+    count: 0,
+    bytes: 0,
+  }));
+  const replayBusyRef = useRef(false);
+  const prevOfflineRef = useRef({ enabled: false, shared: false });
 
   // --- Navigation dérivée de l'URL -----------------------------------------
   const mailboxParam = params.mailboxId || null;
@@ -362,8 +398,26 @@ export function MailProvider({ children }) {
         if (query.trim()) search.set("q", query.trim());
         const result = await api.get(`/mail/threads?${search.toString()}`);
         if (active) setThreads(result);
+        // Copie locale (T18) : la liste reste consultable hors connexion.
+        void cacheThreadsList(
+          activeMailboxId,
+          { folderId: activeFolderId, page, query },
+          result
+        );
+        if (active) setOffline((current) => ({ ...current, local: false }));
       } catch (failure) {
-        if (active) setError(failure?.detail || "Impossible de charger les conversations.");
+        if (!active) return;
+        const cached = await getCachedThreadsList(activeMailboxId, {
+          folderId: activeFolderId,
+          page,
+          query,
+        });
+        if (cached && cached.items) {
+          setThreads(cached);
+          setOffline((current) => ({ ...current, local: true }));
+        } else {
+          setError(failure?.detail || "Impossible de charger les conversations.");
+        }
       } finally {
         if (active) setLoadingThreads(false);
       }
@@ -395,6 +449,8 @@ export function MailProvider({ children }) {
         );
         if (!active) return;
         setActiveThread(detail);
+        // Copie locale (T18) : le fil ouvert reste lisible hors connexion.
+        void cacheThread(activeMailboxId, threadParam, detail);
         const unread = detail.messages.find((message) => message.is_unread);
         if (unread) {
           await api
@@ -417,7 +473,15 @@ export function MailProvider({ children }) {
           setReloadToken((token) => token + 1);
         }
       } catch (failure) {
-        if (active) setError(failure?.detail || "Impossible d'ouvrir cette conversation.");
+        if (!active) return;
+        // Copie locale (T18) : le fil déjà ouvert reste lisible hors connexion.
+        const cached = await getCachedThread(activeMailboxId, threadParam);
+        if (cached) {
+          setActiveThread(cached);
+          setOffline((current) => ({ ...current, local: true }));
+        } else {
+          setError(failure?.detail || "Impossible d'ouvrir cette conversation.");
+        }
       } finally {
         if (active) setLoadingThread(false);
       }
@@ -537,28 +601,6 @@ export function MailProvider({ children }) {
     return undefined;
   }, [scheduledView, loadScheduled, reloadToken]);
 
-  const patchMessage = useCallback(
-    async (messageId, patch) => {
-      if (activeMailboxId === null) return;
-      await api.patch(`/mail/messages/${encodeURIComponent(messageId)}`, {
-        mailbox_id: activeMailboxId,
-        ...patch,
-      });
-      setReloadToken((token) => token + 1);
-      setActiveThread((current) =>
-        current
-          ? {
-              ...current,
-              messages: current.messages.map((message) =>
-                message.id === messageId ? { ...message, ...patch } : message
-              ),
-            }
-          : current
-      );
-    },
-    [activeMailboxId]
-  );
-
   // --- Libellés -------------------------------------------------------------
 
   /**
@@ -578,6 +620,137 @@ export function MailProvider({ children }) {
       setError(failure?.detail || "Impossible de charger les dossiers.");
     }
   }, [activeMailboxId]);
+
+  // --- Mode hors connexion (T18 — tranche B) --------------------------------
+  // Le cache local n'existe que si l'utilisateur l'a activé : on déclare la
+  // session (utilisateur, organisation, réglages) à chaque changement. Désactiver
+  // le mode — ou basculer sur un appareil partagé — efface ce qui est conservé.
+  const refreshOfflineMeta = useCallback(async () => {
+    if (!offlineEnabled) {
+      setOffline((current) => ({ ...current, pending: 0, count: 0, bytes: 0 }));
+      return;
+    }
+    const pending = await countQueued();
+    const info = await cacheStats();
+    setOffline((current) => ({ ...current, pending, count: info.count, bytes: info.bytes }));
+  }, [offlineEnabled]);
+
+  useEffect(() => {
+    setSession({ user, enabled: offlineEnabled, shared: sharedDevice });
+    const previous = prevOfflineRef.current;
+    if ((previous.enabled && !offlineEnabled) || (!previous.shared && sharedDevice)) {
+      void purgeUser(userId).then(refreshOfflineMeta);
+    }
+    prevOfflineRef.current = { enabled: offlineEnabled, shared: sharedDevice };
+    void refreshOfflineMeta();
+  }, [user, userId, offlineEnabled, sharedDevice, refreshOfflineMeta]);
+
+  // Rejeu de la file d'attente : les actions de classement et les brouillons
+  // partent dès que le réseau revient, dans l'ordre. Un refus définitif (4xx) est
+  // abandonné ; une panne réseau laisse l'action en file pour un nouvel essai.
+  const replayQueue = useCallback(async () => {
+    if (!offlineEnabled || replayBusyRef.current) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    replayBusyRef.current = true;
+    try {
+      const queued = await listQueued();
+      if (!queued.length) return;
+      const settled = [];
+      let applied = false;
+      for (const entry of queued) {
+        try {
+          if (entry.kind === "action") await api.post("/mail/messages/actions", entry.body);
+          else if (entry.kind === "patch") {
+            await api.patch(
+              `/mail/messages/${encodeURIComponent(entry.body.messageId)}`,
+              entry.body.patch
+            );
+          } else if (entry.kind === "draft") await api.post("/mail/drafts", entry.body);
+          settled.push(entry.key);
+          applied = true;
+        } catch (failure) {
+          const status = failure?.status;
+          if (typeof status === "number" && status >= 400 && status < 500) settled.push(entry.key);
+        }
+      }
+      if (settled.length) await clearQueued(settled);
+      await refreshOfflineMeta();
+      if (applied) setReloadToken((token) => token + 1);
+    } finally {
+      replayBusyRef.current = false;
+    }
+  }, [offlineEnabled, refreshOfflineMeta]);
+
+  // Retour du réseau : on rejoue la file sans attendre le prochain réveil.
+  useEffect(() => {
+    const onOnline = () => {
+      setOffline((current) => ({ ...current, online: true }));
+      replayQueue();
+    };
+    const onOffline = () => setOffline((current) => ({ ...current, online: false }));
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [replayQueue]);
+
+  /** Vide le cache et la file de l'utilisateur courant (bouton des Réglages). */
+  const purgeOffline = useCallback(async () => {
+    await purgeUser(userId);
+    setOffline((current) => ({ ...current, local: false }));
+    await refreshOfflineMeta();
+  }, [userId, refreshOfflineMeta]);
+
+  /**
+   * Met une action de classement (ou une sauvegarde de brouillon) en attente :
+   * elle sera rejouée à la reconnexion. Renvoie `false` si le mode est inactif.
+   */
+  const queueOfflineAction = useCallback(
+    async (mailboxId, entry) => {
+      if (!offlineEnabled) return false;
+      await enqueueAction(mailboxId, entry);
+      await refreshOfflineMeta();
+      return true;
+    },
+    [offlineEnabled, refreshOfflineMeta]
+  );
+
+  const patchMessage = useCallback(
+    async (messageId, patch) => {
+      if (activeMailboxId === null) return;
+      try {
+        await api.patch(`/mail/messages/${encodeURIComponent(messageId)}`, {
+          mailbox_id: activeMailboxId,
+          ...patch,
+        });
+      } catch (failure) {
+        // Classement hors connexion (T18) : un raté réseau met la modification
+        // en file ; un refus métier remonte tel quel.
+        const queued =
+          isOfflineFailure(failure) && activeMailboxId !== "all"
+            ? await queueOfflineAction(activeMailboxId, {
+                kind: "patch",
+                body: { messageId, patch: { mailbox_id: activeMailboxId, ...patch } },
+              })
+            : false;
+        if (!queued) throw failure;
+      }
+      setReloadToken((token) => token + 1);
+      setActiveThread((current) =>
+        current
+          ? {
+              ...current,
+              messages: current.messages.map((message) =>
+                message.id === messageId ? { ...message, ...patch } : message
+              ),
+            }
+          : current
+      );
+    },
+    [activeMailboxId, queueOfflineAction]
+  );
 
   // --- Synchronisation (T18) : fraîcheur des vues ---------------------------
   // On suit les états JMAP de la portée affichée. Un événement de push, un retour
@@ -674,6 +847,7 @@ export function MailProvider({ children }) {
     const wake = () => {
       if (document.visibilityState === "hidden") return;
       reconcileScope();
+      replayQueue();
     };
     window.addEventListener("focus", wake);
     window.addEventListener("online", wake);
@@ -686,7 +860,7 @@ export function MailProvider({ children }) {
       document.removeEventListener("visibilitychange", wake);
       window.clearInterval(timer);
     };
-  }, [activeMailboxId, activeFolderId, reconcileScope]);
+  }, [activeMailboxId, activeFolderId, reconcileScope, replayQueue]);
 
   // Créer, renommer, imbriquer et supprimer un libellé n'ont de sens que sur une
   // adresse précise : en vue unifiée, l'édition est désactivée côté interface.
@@ -837,11 +1011,35 @@ export function MailProvider({ children }) {
         setReloadToken((token) => token + 1);
         return result;
       } catch (failure) {
+        // Hors connexion (T18) : une commande de classement est mise en file et
+        // rejouée à la reconnexion. En vue unifiée la cible n'est pas unique :
+        // on ne devine pas les boîtes, l'échec remonte tel quel.
+        if (isOfflineFailure(failure) && activeMailboxId !== "all") {
+          const queued = await queueOfflineAction(activeMailboxId, {
+            kind: "action",
+            body,
+            label: ACTION_LABELS[action] || action,
+          });
+          if (queued) {
+            setSelection([]);
+            setReport({ action, queued: true, results: [] });
+            return null;
+          }
+        }
         setError(failure?.detail || "L’action n’a pas pu être appliquée.");
         return null;
       }
     },
-    [activeMailboxId, activeFolderId, query, selection, mailboxTarget, activeThread, updateSearch]
+    [
+      activeMailboxId,
+      activeFolderId,
+      query,
+      selection,
+      mailboxTarget,
+      activeThread,
+      updateSearch,
+      queueOfflineAction,
+    ]
   );
 
   /** Rétablit l'état antérieur des messages touchés par la dernière action. */
@@ -985,6 +1183,19 @@ export function MailProvider({ children }) {
           // Un 409 signale qu'une autre sauvegarde a remplacé ce brouillon :
           // la copie locale est conservée et reste « à reprendre ».
           const conflict = failure?.status === 409;
+          // Hors connexion (T18) : la sauvegarde du brouillon est mise en file
+          // et rejouée à la reconnexion. L'envoi, lui, reste bloqué.
+          if (!conflict && isOfflineFailure(failure)) {
+            const queued = await queueOfflineAction(compose.mailboxId, {
+              kind: "draft",
+              body: composePayload(compose),
+              label: "brouillon",
+            });
+            if (queued) {
+              updateCompose(id, { status: "pending", error: "" });
+              return null;
+            }
+          }
           updateCompose(id, {
             status: conflict ? "conflict" : "error",
             error: conflict
@@ -1000,7 +1211,7 @@ export function MailProvider({ children }) {
       });
       return tracker.inflight;
     },
-    [updateCompose]
+    [updateCompose, queueOfflineAction]
   );
 
   /** Ferme la fenêtre après une tentative immédiate d'enregistrement. */
@@ -1330,6 +1541,8 @@ export function MailProvider({ children }) {
       undoToast,
       prefs,
       templates,
+      offline,
+      purgeOffline,
       selectMailbox,
       selectFolder,
       openThread,
@@ -1389,6 +1602,8 @@ export function MailProvider({ children }) {
       undoToast,
       prefs,
       templates,
+      offline,
+      purgeOffline,
       selectMailbox,
       selectFolder,
       openThread,

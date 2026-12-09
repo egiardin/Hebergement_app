@@ -6,6 +6,7 @@
  * interprète jamais, il les transmet telles quelles.
  */
 import { downloadBlob } from "./api.js";
+import { cacheAttachment, getCachedAttachment } from "./offline.js";
 
 /**
  * Format rendu en aperçu dans le navigateur, ou `null`.
@@ -43,9 +44,27 @@ export function attachmentPath(reference, mailboxId, { inline = false } = {}) {
   return `/mail/attachments/${encodeURIComponent(reference)}?${params.toString()}`;
 }
 
-/** Récupère le contenu d'une pièce jointe (flux authentifié) sous forme de `Blob`. */
-export function fetchAttachment(reference, mailboxId, { inline = false, signal } = {}) {
-  return downloadBlob(attachmentPath(reference, mailboxId, { inline }), { signal });
+/**
+ * Récupère le contenu d'une pièce jointe (flux authentifié) sous forme de `Blob`.
+ *
+ * Chaque contenu obtenu est **conservé localement** (T18) quand le mode hors
+ * connexion est actif ; si le réseau fait défaut, la copie locale est servie à la
+ * place — la pièce jointe déjà ouverte reste donc consultable sans connexion.
+ */
+export async function fetchAttachment(reference, mailboxId, { inline = false, signal } = {}) {
+  try {
+    const result = await downloadBlob(attachmentPath(reference, mailboxId, { inline }), { signal });
+    void cacheAttachment(mailboxId, reference, result.blob, {
+      name: result.filename,
+      type: result.blob.type,
+    });
+    return result;
+  } catch (failure) {
+    if (failure?.name === "AbortError") throw failure;
+    const cached = await getCachedAttachment(mailboxId, reference);
+    if (cached) return { blob: cached.blob, filename: cached.name || "" };
+    throw failure;
+  }
 }
 
 /** Télécharge la pièce jointe et l'enregistre sous son nom d'origine. */
