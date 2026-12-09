@@ -17,19 +17,21 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`bdcdf3d`** « feat(mail): T20 — fonctions étendues (tranche A) ».
+- Dernier commit : **`ff1f2f5`** « docs(mail): T20 — registre des fonctions étendues et intégrations externes ».
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
 - **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
   (B, mode hors connexion).
 - **T19 (raccourcis clavier / accessibilité / confort de lecture)** : **FAIT et committé**
   (`4369f3f` ; `./scripts/verify.sh` vert : 204 passés, 1 ignoré, build **70 modules**).
-- **T20 — tranche A (fonctions étendues « message & confort »)** : **FAIT et committé**
-  (`bdcdf3d`) — recherche avancée restante (`older_than`/`newer_than`), importance (`$important`),
-  téléchargement de l'original (`.eml`), transfert en pièce jointe, notifications bureau
-  (opt-in, onglet requis), import/export de filtres. Base gelée intacte. `./scripts/verify.sh`
-  vert : **215 passés, 1 ignoré**, build **70 modules**. Voir `MAIL.md` §5.22.
-- **Prochain lot : T20 (suite — tranche B)** alias/identités, accusés de lecture (MDN),
-  catégories, traduction ; intégrations externes en « dépendance ouverte ».
+- **T20 — fonctions étendues** : **FAIT** — **tranche A livrée** (`bdcdf3d`) : recherche avancée
+  restante (`older_than`/`newer_than`), importance (`$important`), téléchargement de l'original
+  (`.eml`), transfert en pièce jointe, notifications bureau (opt-in, onglet requis), import/export
+  de filtres (§5.22). **Clôture** : registre individuel par fonction + spécifications des
+  intégrations externes (§5.23) — alias, MDN, délégation, traduction en `dépendance ouverte`,
+  catégories `à faire` (non engagées). Base gelée intacte. `./scripts/verify.sh` vert : **215
+  passés, 1 ignoré**, build **70 modules**.
+- **Prochain lot : T21** (durcir, mesurer les performances, vérifier les droits) puis **T22**
+  (recette + passage de relais).
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -211,25 +213,26 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.21 T19**), puis proposer un **plan détaillé pour T20** (fonctions étendues)
-avant d'écrire du code.
+(§5.11 T12 … **§5.23 T20**), puis proposer un **plan détaillé pour T21** (durcir, mesurer les
+performances, vérifier les droits) avant d'écrire du code.
 
-### Suite immédiate — T20 (fonctions étendues)
+### Suite immédiate — T21 puis T22
 
 - **T19** : **FAIT et committé** (`4369f3f`). **Ne pas casser** : schéma de raccourcis
   « lettres seules » **actif par défaut et désactivable** (`prefs.shortcuts`), séparation
   édition de texte / commandes globales (`isTypingTarget`, `modalOpen`), hook de focus unique
   `useFocusScope` (entrée + retour du focus, piège Tab, flèches des menus, Échap), anneau
   `:focus-visible`, `prefers-reduced-motion`, densité.
-- **T20** : reprendre les sections **« À faire »** et **« À vérifier »** du cahier
-  (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`, **§T20**) — **cartographier** la matrice
-  T01 (fonctions Gmail encore découvertes) puis **implémenter** celles réalisables sur la pile :
-  délégation/boîtes partagées, alias, transfert d'un message en pièce jointe, téléchargement de
-  l'original, import/export de filtres, notifications bureau, importance, catégories, accusés de
-  lecture, traduction, modèles, recherche avancée restante. Chaque fonction locale reçoit
-  propriétaire + tâche + test ; les intégrations externes (contacts, agenda, Drive, Chat/Meet,
-  tâches, publipostage, confidentiel) restent **« dépendance ouverte »**, spécifiées (service,
-  autorisations, données, révocation) mais non branchées. **Registre individuel par fonction**.
+- **T20** : **FAIT** — **tranche A livrée** (`bdcdf3d`) : recherche avancée restante, importance
+  (`$important`), téléchargement de l'original (`.eml`), transfert en pièce jointe, notifications
+  bureau (opt-in, onglet requis), import/export de filtres (§5.22). **Clôture** : **registre
+  individuel par fonction** + **spécifications des intégrations externes** (§5.23) — alias /
+  identités multiples, accusés de lecture (MDN), délégation, traduction en `dépendance ouverte` ;
+  catégories `à faire` (réalisables en mots-clés JMAP, non engagées). Intégrations externes
+  (contacts, agenda, Drive, Chat/Meet, tâches, rédaction assistée, publipostage, confidentiel)
+  spécifiées (service requis, autorisations, données échangées, révocation, limites) mais **non
+  branchées** ; produit livré **sans contrôle mort**. **Prochain : T21** (durcissement,
+  performances, droits) puis **T22** (recette + relais).
 - **Ne pas casser** (T17/T18) : isolation par boîte, persistance dans le **script Sieve unique**
   (règles et blocages cohabitent), **répondeur borné mono-boîte** (fuseau/`from < to`, anti-boucle
   natif RFC 3834) ; rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push
