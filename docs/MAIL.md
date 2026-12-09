@@ -1184,6 +1184,41 @@ le **mode de révocation** et les **limites observables**, pour décision produi
 sur compte autorisé) ou **retirer** de la cible. Tant qu'aucune n'est branchée, **aucun contrôle**
 ne les expose.
 
+### 5.24 Robustesse réseau et journalisation (T21, tranche A)
+
+Le cahier T21 (« À faire ») exige des **erreurs et délais réseau explicites**, des **logs**
+portant identifiants/durées/résultats, et l'**annulation des requêtes obsolètes**. La tranche A
+traite ces trois points sans toucher au contrat ni à la base (gelée).
+
+**Délai réseau explicite (front).** `lib/api.js` (`request`, `downloadBlob`) combine le `signal`
+de l'appelant avec une **minuterie** (`withTimeout`, `REQUEST_TIMEOUT_MS` = 30 s, surchargeable par
+appel) :
+- expiration → `ApiError(408, "Le serveur n'a pas répondu dans le délai imparti (30 s).")` ;
+- annulation volontaire → `AbortError` **transmis tel quel** (les appelants l'ignorent ou la gèrent) ;
+- échec de transport générique → `ApiError(0, "Le serveur est injoignable (réseau).")`.
+
+Ainsi l'interface ne reste plus indéfiniment en attente : toute panne réseau devient une erreur
+lisible, distincte d'une annulation.
+
+**Annulation des requêtes obsolètes (front).** Les deux chargements de `MailProvider` —
+liste de la portée courante et fil ouvert — portent un `AbortController` **interrompu à la
+sortie d'effet**. Changer de dossier, de recherche, de page ou de fil annule la requête en vol :
+sa réponse ne peut plus écraser la vue courante (le garde-fou `active` reste en place pour les
+réponses déjà reçues).
+
+**Journal JMAP agrégé (backend).** `jmap_client._request` consigne chaque appel via `_log_call` :
+méthode, **chemin** de l'URL (jamais la requête ni les en-têtes), **résultat** (`ok`, `timeout`,
+`unavailable`, `authentication`, `forbidden`, `notFound`, `tooLarge`, `rateLimit`, `httpError`) et
+**durée** mesurée (`perf_counter`). Format d'une ligne :
+`jmap POST /jmap/ outcome=ok status=200 duration_ms=12.4`. Couvert par les tests
+`test_request_calls_are_logged_with_outcome_and_duration` et
+`test_failed_request_is_logged_with_error_outcome`.
+
+> Pagination serveur et « aucun appel par ligne » (§T21) sont **déjà** en place : `PAGE_SIZE = 30`,
+> un seul `GET /mail/threads?...page=N&limit=30` par page, sans requête par ligne. Le harnais de
+> performance (tranche B, §5.25) et les vérifications de droits/cache (tranche C, §5.26) restent à
+> livrer.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -1490,4 +1525,14 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   assistée, publipostage, mode confidentiel) avec service requis, autorisations, données échangées,
   mode de révocation et limites observables. Produit livré : **aucun contrôle mort** (seuls les
   boutons réellement opérants sont présentés). `./scripts/verify.sh` → **215 passés, 1 ignoré**.
+- **2026-12-09 (T21 — tranche A)** : robustesse réseau et journalisation (§5.24). **Aucune route ni
+  migration** (**base gelée** intacte). **Front** : `lib/api.js` gagne un **délai réseau explicite**
+  (`REQUEST_TIMEOUT_MS` = 30 s, `withTimeout` combinant le `signal` appelant et une minuterie) sur
+  `request`/`downloadBlob` → expiration `ApiError(408)`, annulation `AbortError` transmise telle
+  quelle, panne réseau `ApiError(0)`. Les deux chargements de `MailProvider` (liste, fil) portent un
+  `AbortController` **interrompu à la sortie d'effet** : une requête obsolète est **annulée**.
+  **Backend** : `jmap_client._request` consigne chaque appel (`_log_call`) — méthode, chemin, résultat
+  (`ok`/`timeout`/`unavailable`/statut) et durée (`perf_counter`) — sans journaliser requête ni
+  en-têtes. Tests : 2 nouveaux (`test_jmap_client.py`) sur le journal ok/échec. `npm run build` vert
+  (**70 modules**), `./scripts/verify.sh` → **217 passés, 1 ignoré**.
 

@@ -5,6 +5,7 @@ n'est pas joignable depuis le conteneur api. Le client doit réécrire cette
 origine vers celle, joignable, de `session_url` (sauf surcharge explicite).
 """
 import asyncio
+import logging
 
 import httpx
 import pytest
@@ -127,3 +128,57 @@ def test_http_status_is_mapped_to_error_kind():
     error = asyncio.run(scenario())
     assert error.kind == "authentication"
     assert error.uncertain is False
+
+
+def test_request_calls_are_logged_with_outcome_and_duration(caplog):
+    """Chaque appel JMAP laisse une trace agrégée : chemin, résultat, durée."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=SESSION)
+        return httpx.Response(
+            200,
+            json={"methodResponses": [["Mailbox/get", {"accountId": "c", "list": []}, "0"]]},
+        )
+
+    async def scenario():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as http:
+            client = JMAPClient(http, "u", "p", INTERNAL_SESSION_URL)
+            await client.folders()
+
+    with caplog.at_level(logging.INFO, logger="app.services.jmap_client"):
+        asyncio.run(scenario())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        message.startswith("jmap GET /jmap/session outcome=ok status=200 duration_ms=")
+        for message in messages
+    )
+    assert any(
+        message.startswith("jmap POST /jmap/ outcome=ok status=200 duration_ms=")
+        for message in messages
+    )
+
+
+def test_failed_request_is_logged_with_error_outcome(caplog):
+    """Un échec de transport est consigné avec son résultat, pas masqué."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("réseau indisponible", request=request)
+
+    async def scenario():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as http:
+            client = JMAPClient(http, "u", "p", INTERNAL_SESSION_URL)
+            with pytest.raises(JMAPError):
+                await client.folders()
+
+    with caplog.at_level(logging.INFO, logger="app.services.jmap_client"):
+        asyncio.run(scenario())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        message.startswith("jmap GET /jmap/session outcome=unavailable status=- duration_ms=")
+        for message in messages
+    )

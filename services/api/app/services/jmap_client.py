@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections.abc import AsyncIterable, Mapping
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -146,6 +147,29 @@ class JMAPClient:
             )
         return url
 
+    @staticmethod
+    def _log_call(
+        method: str,
+        url: str,
+        started: float,
+        outcome: str,
+        status: int | None = None,
+    ) -> None:
+        """Trace agrégée d'un appel JMAP : méthode, cible, résultat, durée.
+
+        On n'enregistre que le **chemin** de l'URL (jamais la requête ni les
+        en-têtes) : de quoi corréler durée et résultat sans exposer de secrets.
+        """
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        logger.info(
+            "jmap %s %s outcome=%s status=%s duration_ms=%s",
+            method,
+            urlsplit(url).path or "/",
+            outcome,
+            status if status is not None else "-",
+            duration_ms,
+        )
+
     async def _request(
         self,
         method: str,
@@ -154,6 +178,7 @@ class JMAPClient:
         stream: bool = False,
         **kwargs: Any,
     ) -> httpx.Response:
+        started = time.perf_counter()
         try:
             request = self.http.build_request(method, url, **kwargs)
             response = await self.http.send(
@@ -163,11 +188,14 @@ class JMAPClient:
                 follow_redirects=False,
             )
         except httpx.TimeoutException as exc:
+            self._log_call(method, url, started, "timeout")
             raise JMAPError("timeout", uncertain=True) from exc
         except httpx.RequestError as exc:
+            self._log_call(method, url, started, "unavailable")
             raise JMAPError("unavailable", uncertain=True) from exc
 
         if response.is_success:
+            self._log_call(method, url, started, "ok", response.status_code)
             return response
 
         await response.aclose()
@@ -178,6 +206,7 @@ class JMAPClient:
             413: "tooLarge",
             429: "rateLimit",
         }.get(response.status_code, "httpError")
+        self._log_call(method, url, started, kind, response.status_code)
         raise JMAPError(kind, uncertain=response.status_code >= 500)
 
     @staticmethod

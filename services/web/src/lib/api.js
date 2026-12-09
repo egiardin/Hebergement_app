@@ -33,6 +33,58 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Délai réseau par défaut d'un appel API : au-delà, la requête est interrompue
+ * et transformée en `ApiError` « délai dépassé », plutôt que de laisser
+ * l'interface attendre indéfiniment une réponse qui ne viendra pas.
+ */
+export const REQUEST_TIMEOUT_MS = 30000;
+
+/**
+ * Combine le `signal` de l'appelant avec un délai explicite.
+ *
+ * Le délai est matérialisé par un `AbortController` déclenché par minuterie :
+ * l'annulation volontaire de l'appelant (AbortError) reste distinguable d'une
+ * expiration (drapeau `timedOut`), pour produire deux messages différents.
+ */
+function withTimeout(signal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+  const forward = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", forward, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    isTimeout: () => timedOut,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", forward);
+    },
+  };
+}
+
+/** Traduit un échec `fetch` en erreur explicite (délai, annulation, réseau). */
+function networkError(error, timedOut, timeoutMs) {
+  if (timedOut) {
+    return new ApiError(
+      408,
+      `Le serveur n'a pas répondu dans le délai imparti (${Math.round(timeoutMs / 1000)} s).`
+    );
+  }
+  // Annulation volontaire : laissée telle quelle, l'appelant l'ignore ou la gère.
+  if (error && error.name === "AbortError") return error;
+  return new ApiError(0, "Le serveur est injoignable (réseau).");
+}
+
 async function parse(response) {
   if (response.status === 204) return null;
   const type = response.headers.get("content-type") || "";
@@ -44,7 +96,10 @@ async function parse(response) {
   }
 }
 
-export async function request(path, { method = "GET", body, form, headers = {}, signal } = {}) {
+export async function request(
+  path,
+  { method = "GET", body, form, headers = {}, signal, timeout = REQUEST_TIMEOUT_MS } = {}
+) {
   const finalHeaders = { ...headers };
   const token = readToken();
   if (token) finalHeaders.Authorization = `Bearer ${token}`;
@@ -57,12 +112,20 @@ export async function request(path, { method = "GET", body, form, headers = {}, 
     payload = JSON.stringify(body);
   }
 
-  const response = await fetch(`/api${path}`, {
-    method,
-    headers: finalHeaders,
-    body: payload,
-    signal,
-  });
+  const watch = withTimeout(signal, timeout);
+  let response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      headers: finalHeaders,
+      body: payload,
+      signal: watch.signal,
+    });
+  } catch (error) {
+    throw networkError(error, watch.isTimeout(), timeout);
+  } finally {
+    watch.cleanup();
+  }
   const data = await parse(response);
   if (!response.ok) {
     const detail = data && typeof data === "object" ? data.detail : null;
@@ -161,11 +224,19 @@ function filenameFromHeader(header) {
  * Le corps n'est jamais chargé dans le DOM : l'appelant décide d'enregistrer
  * le fichier ou d'en faire un aperçu (`URL.createObjectURL`).
  */
-export async function downloadBlob(path, { signal } = {}) {
+export async function downloadBlob(path, { signal, timeout = REQUEST_TIMEOUT_MS } = {}) {
   const headers = {};
   const token = readToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`/api${path}`, { headers, signal });
+  const watch = withTimeout(signal, timeout);
+  let response;
+  try {
+    response = await fetch(`/api${path}`, { headers, signal: watch.signal });
+  } catch (error) {
+    throw networkError(error, watch.isTimeout(), timeout);
+  } finally {
+    watch.cleanup();
+  }
   if (!response.ok) {
     let detail = null;
     try {

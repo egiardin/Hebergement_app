@@ -394,6 +394,9 @@ export function MailProvider({ children }) {
   useEffect(() => {
     if (activeMailboxId === null || !activeFolderId || scheduledView) return undefined;
     let active = true;
+    // Annulation (T21) : une nouvelle portée rend la requête en vol obsolète ;
+    // on l'interrompt au lieu de laisser sa réponse écraser la vue courante.
+    const controller = new AbortController();
     (async () => {
       setLoadingThreads(true);
       setError("");
@@ -405,7 +408,9 @@ export function MailProvider({ children }) {
           limit: String(PAGE_SIZE),
         });
         if (query.trim()) search.set("q", query.trim());
-        const result = await api.get(`/mail/threads?${search.toString()}`);
+        const result = await api.get(`/mail/threads?${search.toString()}`, {
+          signal: controller.signal,
+        });
         if (active) setThreads(result);
         // Copie locale (T18) : la liste reste consultable hors connexion.
         void cacheThreadsList(
@@ -433,6 +438,7 @@ export function MailProvider({ children }) {
     })();
     return () => {
       active = false;
+      controller.abort();
     };
   }, [activeMailboxId, activeFolderId, scheduledView, query, page, reloadToken]);
 
@@ -449,12 +455,15 @@ export function MailProvider({ children }) {
       return undefined;
     }
     let active = true;
+    // Annulation (T21) : ouvrir un autre fil interrompt la requête précédente.
+    const controller = new AbortController();
     (async () => {
       setLoadingThread(true);
       setError("");
       try {
         const detail = await api.get(
-          `/mail/threads/${encodeURIComponent(threadParam)}?mailbox_id=${activeMailboxId}`
+          `/mail/threads/${encodeURIComponent(threadParam)}?mailbox_id=${activeMailboxId}`,
+          { signal: controller.signal }
         );
         if (!active) return;
         setActiveThread(detail);
@@ -497,6 +506,7 @@ export function MailProvider({ children }) {
     })();
     return () => {
       active = false;
+      controller.abort();
     };
   }, [threadParam, activeMailboxId]);
 
