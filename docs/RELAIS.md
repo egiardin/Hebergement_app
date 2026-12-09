@@ -17,9 +17,9 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`aeafd0a`** « feat(mail): T17 — règles de classement (filtres Sieve), tranche A ».
-- **En cours** : T17 — tranche **B** (répondeur d'absence) **codée et documentée**, **non committée**
-  (en attente d'accord explicite du propriétaire).
+- Dernier commit : **`7fff70d`** « feat(mail): T17 — blocage d'expéditeur, modèles et suggestions (tranches C/D) ».
+- **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
+- **En cours** : aucun lot ouvert. **Prochain lot : T18**.
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -72,7 +72,7 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   `POST /mail/filters/preview`, `POST /mail/filters/apply` (`routers/mail.py`) ; moteur pur +
   accès Stalwart `services/api/app/services/mail_rules.py` ; capacité `sieve` dans `jmap_client`.
   Front : `services/web/src/lib/filters.js`, `RulesDialog.jsx`, bouton « Règles et filtres » du rail.
-- **T17 — tranche B — FAIT (non committé)** : **répondeur d'absence** (singleton natif Stalwart
+- **T17 — tranche B — FAIT** (commit `e2d9378`) : **répondeur d'absence** (singleton natif Stalwart
   `urn:ietf:params:jmap:vacationresponse`, RFC 9073 `VacationResponse/get|set`) — **dates bornées**
   (`from_date`/`to_date` **optionnelles**, fuseau explicite exigé, normalisées UTC, `from < to`),
   **désactivation** effaçant bornes et message, **mono-boîte** (isolation par adresse).
@@ -84,12 +84,19 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   Front : section « Répondeur d'absence » de `PreferencesDialog.jsx` (un formulaire par adresse).
   Docs : `API_CONTRACT.md` §5, `MAIL.md` §5.17/§6, `PROGRESS.md`. Tests : transport simulé
   `VacationResponse` + **8 intégration** (`pytest -k vacation`).
-- **PROCHAIN LOT : T17 (tranches C/D restantes)** — **blocage d'expéditeur** (règle de rejet
-  `discard` Sieve, cohérent avec la tranche A), **modèles** de réponse et **suggestions de
-  destinataires** bornées au périmètre autorisé. Trancher client vs serveur avec le propriétaire
-  (modèles = `localStorage` ?) avant de coder.
-- **Puis** T18 → T20 (sync/hors-ligne, clavier/accessibilité, fonctions étendues), puis **T21**
-  (durcissement/perf) et **T22** (recette + relais).
+- **T17 — tranches C/D — FAIT** (commit `7fff70d`) : **C — blocage d'expéditeur** : `discard` Sieve
+  dans le **même script actif** que les règles (commentaire dédié `# pierre-blocks-v1:`), portée
+  **adresse exacte + domaine**, **mono-boîte**, appliqué **à l'arrivée, avant tout classement** ;
+  routes `GET/PUT /mail/filters/blocks`, `mail_rules.py` étendu (`normalize_blocks`/`parse_blocks`/
+  `save_blocks`), section « Expéditeurs bloqués » de `RulesDialog.jsx` ; règles et blocages **se
+  préservent mutuellement** ; **aucune migration**. **D — modèles + suggestions** : modèles de
+  réponse gérés dans **Réglages** (`lib/templates.js`, `localStorage` par `user.id`) et insérés
+  **au curseur** depuis la rédaction ; suggestions de destinataires **bornées** aux adresses de
+  l'organisation (`accounts`) + correspondants récents (`threads.items[].from`, `lib/recipients.js`),
+  saisie libre toujours possible. Docs : `API_CONTRACT.md` §5, `MAIL.md` §5.18/§6/§8. Tests :
+  **7 intégration** blocage (`pytest -k block`). **T17 complet** (tranches A/B/C/D).
+- **PROCHAIN LOT : T18** → T20 (sync/hors-ligne, clavier/accessibilité, fonctions étendues),
+  puis **T21** (durcissement/perf) et **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -149,24 +156,19 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.16 T17**), puis proposer un **plan détaillé pour la suite de T17**
-(tranches B/C/D) avant d'écrire du code.
+(§5.11 T12 … **§5.18 T17**), puis proposer un **plan détaillé pour le lot T18** avant d'écrire
+du code.
 
-### Suite immédiate — T17 tranches B/C/D (pistes à trancher avec le propriétaire)
+### Suite immédiate — T18 (pistes à trancher avec le propriétaire)
 
-- **Tranche A faite** : règles/filtres Sieve (§5.16), `GET/PUT /mail/filters` +
-  `POST /mail/filters/preview|apply`, moteur `mail_rules.py`, écran `RulesDialog.jsx`. **Ne pas
-  casser l'isolation par boîte ni la persistance dans le script Sieve unique.**
-- **Tranche B faite (non committée)** : **répondeur d'absence** (§5.17) — singleton natif Stalwart
-  `VacationResponse/get|set` (RFC 9073), `GET/PUT /mail/vacation`, section « Répondeur d'absence »
-  de `PreferencesDialog.jsx`. **Anti-boucle natif** (RFC 3834) : ne rien ajouter côté application ;
-  **ne pas oublier** que le répondeur est **mono-boîte** et que la désactivation efface bornes +
-  message. **Ne pas casser** la validation (fuseau explicite, `from < to`, objet/message non vide).
-- **Blocage d'expéditeur (tranche C)** : trancher **filtre Sieve `discard`** (cohérent avec la
-  tranche A) **vs** autre mécanisme ; interface + confirmation.
-- **Modèles / suggestions (tranche D)** : trancher **client** (`localStorage`, comme `lib/prefs.js`)
-  **vs** serveur ; suggestions de destinataires **bornées au périmètre autorisé** (comptes visibles
-  par l'utilisateur, jamais l'annuaire entier).
-- **Preuves** : répondeur borné + anti-boucle, blocage effectif, modèle inséré puis modifié ;
-  conserver la preuve A déjà acquise (classement **navigateur fermé**, isolation **boîte A ≠ B**,
-  prévisualisation **sans écriture**).
+- **T17 complet** (tranches A/B/C/D) : règles/filtres Sieve (§5.16), répondeur d'absence (§5.17),
+  blocage d'expéditeur + modèles + suggestions (§5.18). **Ne pas casser** l'isolation par boîte,
+  la persistance dans le **script Sieve unique** (règles et blocages cohabitent), le
+  **répondeur borné mono-boîte** (validation fuseau/`from < to`, anti-boucle natif RFC 3834) ni les
+  jalons envoi/brouillons (idempotence T13, verrous T11).
+- **T18** : à cadrer d'après le cahier (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`) —
+  lire ses sections **« À faire »** / **« À vérifier »** et trancher le périmètre avec le
+  propriétaire avant de coder.
+- **Preuves acquises à conserver** : classement **navigateur fermé**, isolation **boîte A ≠ B**,
+  prévisualisation **sans écriture**, répondeur borné + anti-boucle, blocage effectif, modèle
+  inséré puis modifié.
