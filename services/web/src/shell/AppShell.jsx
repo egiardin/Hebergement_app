@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthProvider.jsx";
 import Icon from "../components/Icon.jsx";
 import Logo from "../components/Logo.jsx";
 import Avatar from "../components/Avatar.jsx";
+import { useFocusScope } from "../lib/focus.js";
 
 const NAV = [{ to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox }];
 
@@ -74,6 +75,9 @@ function SidebarContent({ onNavigate }) {
 /** Cadre applicatif : navigation Workspace (colonne ou tiroir), contenu à droite. */
 export default function AppShell() {
   const [navOpen, setNavOpen] = useState(false);
+  const drawerRef = useRef(null);
+  // Tiroir mobile : focus maintenu dedans, « Échap » referme, retour au déclencheur (T19).
+  useFocusScope(navOpen, drawerRef, () => setNavOpen(false), { trap: true });
 
   return (
     <div className="flex h-full flex-col bg-white lg:flex-row">
@@ -98,6 +102,7 @@ export default function AppShell() {
       ) : null}
 
       <aside
+        ref={drawerRef}
         aria-label="Navigation du Workspace"
         className={`fixed inset-y-0 left-0 z-50 flex w-[248px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
           navOpen ? "translate-x-0" : "-translate-x-full"

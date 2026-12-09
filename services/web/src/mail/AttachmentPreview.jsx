@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
 import { fetchAttachment, previewKind, downloadAttachment } from "../lib/attachments.js";
+import { useFocusScope } from "../lib/focus.js";
 import { formatSize } from "../lib/format.js";
 
 /**
@@ -13,7 +14,9 @@ import { formatSize } from "../lib/format.js";
  */
 export default function AttachmentPreview({ file, mailboxId, onClose }) {
   const kind = previewKind(file.type);
+  const ref = useRef(null);
   const [state, setState] = useState({ status: "loading", url: "", text: "", error: "" });
+  useFocusScope(true, ref, onClose, { trap: true, initial: '[data-preview-close]' });
 
   useEffect(() => {
     let active = true;
@@ -51,20 +54,13 @@ export default function AttachmentPreview({ file, mailboxId, onClose }) {
     };
   }, [file.blob_id, kind, mailboxId]);
 
-  useEffect(() => {
-    const onKey = (event) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const onDownload = () => {
     downloadAttachment(file.blob_id, mailboxId, file.name).catch(() => {});
   };
 
   return (
     <div
+      ref={ref}
       className="fixed inset-0 z-[60] flex items-center justify-center bg-ink/60 p-4"
       role="dialog"
       aria-modal="true"
@@ -90,6 +86,7 @@ export default function AttachmentPreview({ file, mailboxId, onClose }) {
           </button>
           <button
             type="button"
+            data-preview-close
             onClick={onClose}
             title="Fermer"
             aria-label="Fermer l’aperçu"

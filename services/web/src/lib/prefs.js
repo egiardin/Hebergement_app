@@ -17,12 +17,24 @@ export const SORT_OPTIONS = [
   { value: "starred", label: "Suivis d’abord" },
 ];
 
+/** Choix de densité d'affichage des listes (confort de lecture, T19). */
+export const DENSITY_OPTIONS = [
+  { value: "comfort", label: "Confortable" },
+  { value: "compact", label: "Compacte" },
+];
+
 export const DEFAULT_PREFS = {
   sort: "standard",
   // Mode hors connexion (T18) : désactivé par défaut (le cahier le veut
   // « activable »). `sharedDevice` empêche toute conservation après fermeture.
   offline: false,
   sharedDevice: false,
+  // Raccourcis clavier (T19) : **activés par défaut** (schéma type Gmail),
+  // désactivables depuis Réglages pour respecter WCAG 2.2 SC 2.1.4 (les
+  // raccourcis sur lettre seule doivent pouvoir être coupés).
+  shortcuts: true,
+  // Densité des listes : « comfort » (défaut) ou « compact ».
+  density: "comfort",
 };
 
 function readStore() {

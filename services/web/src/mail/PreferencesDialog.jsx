@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
+import ShortcutsHelp from "../components/ShortcutsHelp.jsx";
 import { api } from "../lib/api.js";
+import { useFocusScope } from "../lib/focus.js";
 import { formatSize, isoFromLocalInput, localDateTimeValue } from "../lib/format.js";
-import { SORT_OPTIONS } from "../lib/prefs.js";
+import { DENSITY_OPTIONS, SORT_OPTIONS } from "../lib/prefs.js";
 import { newTemplate } from "../lib/templates.js";
 import { useMail } from "./MailProvider.jsx";
 
@@ -473,6 +475,72 @@ function OfflineSection() {
 }
 
 /**
+ * Raccourcis clavier et confort de lecture (T19). Les raccourcis sur lettre
+ * seule sont **actifs par défaut** mais peuvent être coupés (WCAG 2.2 SC 2.1.4) ;
+ * la densité règle l'espacement des listes. Le respect du mouvement réduit est
+ * automatique (préférence système), l'aide est consultable ici comme via « ? ».
+ */
+function AccessibilitySection() {
+  const { prefs, setPref } = useMail();
+  const [helpOpen, setHelpOpen] = useState(false);
+  const enabled = prefs.shortcuts !== false;
+
+  return (
+    <section className="mt-6">
+      <h3 className="pierre-eyebrow">Raccourcis et accessibilité</h3>
+      <p className="mt-1 text-xs text-muted">
+        Des raccourcis clavier façon Gmail pour agir sans la souris. Ils s’effacent pendant la
+        saisie dans un champ et se coupent ici si tu préfères.
+      </p>
+
+      <label className="mt-3 flex cursor-pointer items-center gap-2.5 rounded-input px-2 py-2 text-sm text-ink transition hover:bg-white">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(event) => setPref("shortcuts", event.target.checked)}
+          className="h-4 w-4 accent-[#568B47]"
+        />
+        <span className="min-w-0 flex-1">Activer les raccourcis clavier</span>
+      </label>
+
+      <fieldset className="mt-3 flex flex-col gap-1">
+        <legend className="px-2 text-[11px] font-bold text-muted">Densité des listes</legend>
+        {DENSITY_OPTIONS.map((option) => (
+          <label
+            key={option.value}
+            className="flex cursor-pointer items-center gap-2.5 rounded-input px-2 py-2 text-sm text-ink transition hover:bg-white"
+          >
+            <input
+              type="radio"
+              name="density"
+              value={option.value}
+              checked={(prefs.density || "comfort") === option.value}
+              onChange={() => setPref("density", option.value)}
+              className="h-4 w-4 accent-[#568B47]"
+            />
+            {option.label}
+          </label>
+        ))}
+      </fieldset>
+
+      <button
+        type="button"
+        onClick={() => setHelpOpen(true)}
+        className="mt-3 flex items-center gap-1.5 rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
+      >
+        <Icon.Text size={15} /> Afficher l’aide des raccourcis
+      </button>
+      <p className="mt-2 text-[11px] text-muted">
+        Le mouvement réduit suit le réglage de ton système&nbsp;: les animations se coupent
+        automatiquement.
+      </p>
+
+      {helpOpen ? <ShortcutsHelp onClose={() => setHelpOpen(false)} /> : null}
+    </section>
+  );
+}
+
+/**
  * Fenêtre de réglages (T16) : préférences **personnelles** d'affichage (tri de
  * la liste, stockées localement par utilisateur), **identités** par adresse
  * (nom, couleur, signature — persistées côté serveur) et **répondeur d'absence**
@@ -480,10 +548,13 @@ function OfflineSection() {
  */
 export default function PreferencesDialog({ onClose }) {
   const { accounts, prefs, setPref, updateAccount } = useMail();
+  const ref = useRef(null);
+  useFocusScope(true, ref, onClose, { trap: true, initial: '[data-prefs-close]' });
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink/40 p-4">
       <div
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label="Réglages"
@@ -496,6 +567,7 @@ export default function PreferencesDialog({ onClose }) {
           </h2>
           <button
             type="button"
+            data-prefs-close
             onClick={onClose}
             aria-label="Fermer les réglages"
             className="flex h-8 w-8 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
@@ -568,6 +640,8 @@ export default function PreferencesDialog({ onClose }) {
           <TemplatesSection />
 
           <OfflineSection />
+
+          <AccessibilitySection />
         </div>
       </div>
     </div>

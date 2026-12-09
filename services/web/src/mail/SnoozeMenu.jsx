@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
+import { useFocusScope } from "../lib/focus.js";
 import { defaultSnoozeInput, isoFromLocalInput, snoozePresets } from "../lib/format.js";
 
 /**
@@ -9,11 +10,14 @@ import { defaultSnoozeInput, isoFromLocalInput, snoozePresets } from "../lib/for
  * ouvre une saisie `datetime-local`, convertie en instant **à fuseau explicite**.
  *
  * Le composant ne fait que livrer l'échéance (`onPick`) ; c'est l'appelant qui
- * applique l'action et referme.
+ * applique l'action et referme. Le focus entre dans le menu, les flèches le
+ * parcourent, « Échap » le referme et le focus revient au bouton déclencheur (T19).
  */
 export default function SnoozeMenu({ onPick, onClose, className = "" }) {
   const [value, setValue] = useState(null);
+  const ref = useRef(null);
   const presets = snoozePresets();
+  useFocusScope(true, ref, onClose, { arrows: true });
 
   const pickCustom = () => {
     const until = isoFromLocalInput(value);
@@ -24,7 +28,9 @@ export default function SnoozeMenu({ onPick, onClose, className = "" }) {
     <>
       <div className="fixed inset-0 z-20" onClick={onClose} aria-hidden="true" />
       <div
+        ref={ref}
         role="menu"
+        aria-label="Mettre en attente jusqu’à"
         className={`absolute z-30 w-64 overflow-hidden rounded-card border border-line bg-white py-1 shadow-card ${className}`}
       >
         <p className="px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wide text-muted">

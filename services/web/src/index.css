@@ -33,6 +33,25 @@ body {
   color: #1e4831;
 }
 
+/*
+ * Anneau de focus **global** et visible (WCAG 2.2 SC 2.4.7 et 2.4.11). Les
+ * composants gardent en général `outline-none` + bordure verte ; ce filet
+ * s'applique en repli (:focus-visible) pour tout élément interactif restant, et
+ * au clavier seulement, donc sans gêne à la souris.
+ */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--forest);
+  outline-offset: 2px;
+}
+:where(a, button, input, select, textarea, summary, [tabindex]):focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Les lignes de liste gardent une marge de défilement quand le focus saute. */
+[data-thread-row] {
+  scroll-margin: 12px;
+}
+
 /* Wordmark et mascotte Pierre (repris de docs/DESIGN_TOKENS.css). */
 .pierre-logo {
   display: inline-flex;
@@ -158,5 +177,33 @@ body {
     left: 0;
     top: 0;
     width: 100%;
+  }
+}
+
+/*
+ * Densité des listes (T19). Le mode compact resserre la hauteur des lignes de
+ * conversation sans toucher aux zones tactiles minimales de 24 × 24 px
+ * (WCAG 2.2 SC 2.5.8 reste respecté : les cibles gardent leur taille).
+ */
+.density-compact [data-thread-row] {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/*
+ * Mouvement réduit (WCAG 2.2 SC 2.3.3) : respecte le réglage système. Les
+ * animations décoratives (mascotte) et les transitions sont neutralisées.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .pierre-mascot i {
+    animation: none;
   }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
+import { useFocusScope } from "../lib/focus.js";
 import { displayName } from "../lib/format.js";
 import { useMail } from "./MailProvider.jsx";
 
@@ -9,6 +10,10 @@ export default function AccountSwitcher() {
   const { accounts, activeMailboxId, activeMailbox, selectMailbox } = useMail();
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
+  const menuRef = useRef(null);
+  // Le focus entre dans la liste, les flèches la parcourent, « Échap » la
+  // referme et rend le focus au bouton (T19).
+  useFocusScope(open, menuRef, () => setOpen(false), { arrows: true });
 
   useEffect(() => {
     if (!open) return undefined;
@@ -33,6 +38,9 @@ export default function AccountSwitcher() {
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Boîte d’envoi : ${label}`}
         className="flex w-full items-center gap-2.5 rounded-input border border-border-nav bg-white px-3 py-2 text-left transition hover:border-forest"
       >
         <span
@@ -51,11 +59,17 @@ export default function AccountSwitcher() {
       </button>
 
       {open ? (
-        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-20 overflow-hidden rounded-nav border border-line bg-white py-1 shadow-nav">
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="Choisir une boîte"
+          className="absolute left-0 right-0 top-[calc(100%+6px)] z-20 overflow-hidden rounded-nav border border-line bg-white py-1 shadow-nav"
+        >
           {accounts.map((box) => (
             <button
               key={box.id}
               type="button"
+              role="menuitem"
               onClick={() => {
                 selectMailbox(box.id);
                 setOpen(false);
@@ -85,6 +99,7 @@ export default function AccountSwitcher() {
           <div className="my-1 h-px bg-line" />
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               selectMailbox("all");
               setOpen(false);

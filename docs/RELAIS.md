@@ -21,7 +21,10 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
 - **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
   (B, mode hors connexion) — **FAIT et committé**.
-- **Prochain lot : T19 (raccourcis clavier / accessibilité)**.
+- **T19 (raccourcis clavier / accessibilité / confort de lecture)** : **code prêt et vérifié**
+  (`./scripts/verify.sh` vert : 204 passés, 1 ignoré, build **70 modules**), **commit en attente
+  d'autorisation** du propriétaire.
+- **Prochain lot : T20 (fonctions étendues — cartographie + implémentation)**.
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
@@ -127,8 +130,23 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
   des Réglages, bandeau de fraîcheur (`MailPage`), statut « en attente réseau » du brouillon
   (`ComposeWindow`). Docs : `MAIL.md` §5.19/§5.20/§6/§8. Build **67 modules** ; `./scripts/verify.sh`
   → **204 passés, 1 ignoré**. **T18 complet** (tranches A/B).
-- **PROCHAIN LOT : T19** (clavier/accessibilité : raccourcis, focus, labels ARIA), puis **T20**
-  (fonctions étendues), **T21** (durcissement/perf) et **T22** (recette + relais).
+- **T19 — FAIT** (code prêt, **commit à autoriser**) : **clavier, accessibilité et confort de
+  lecture** (cible WCAG 2.2 AA), **front seul**, aucune route ni migration (**base gelée** intacte).
+  `lib/shortcuts.js` (schéma « lettres seules » type Gmail, `isTypingTarget`, `modalOpen`,
+  `moveThreadFocus`) et `lib/focus.js` (`useFocusScope` : entrée + **retour** du focus, piège Tab,
+  flèches des `menuitem`, Échap) ; `prefs.js` (`shortcuts` **actif par défaut** et désactivable,
+  `density`) ; `MailProvider` expose `openReply`/`openForward` (commandes partagées boutons ↔
+  raccourcis). Raccourcis globaux dans `MailPage` (j/k, c, /, e, r, a, f, z, ?, u, Échap)
+  **neutralisés** pendant une saisie ou un dialogue modal, laissant à la ligne focalisée ses lettres
+  (`x/e/s/u/#`) ; panneau d'aide « ? » (`ShortcutsHelp`) **et** section « Raccourcis et
+  accessibilité » des Réglages ; focus câblé sur menus, tiroirs (messagerie + Workspace), dialogues,
+  confirmation, aperçu et **rédaction** (non modale) ; `index.css` : anneau `:focus-visible` global,
+  `prefers-reduced-motion`, `scroll-margin`, densité ; lignes de conversation décrites et régions
+  `role="status"`. Docs : `MAIL.md` §5.21/§6/§8. Build **70 modules** ; `./scripts/verify.sh` →
+  **204 passés, 1 ignoré**. **T19 complet**.
+- **PROCHAIN LOT : T20** (fonctions étendues — cartographier la matrice T01 et implémenter les
+  fonctions réalisables sur la pile ; les intégrations externes restent « dépendance ouverte »),
+  puis **T21** (durcissement/perf) et **T22** (recette + relais).
 
 ### Architecture et fichiers clés
 
@@ -188,25 +206,36 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Démarrage
 
 Commencer par lire `AGENTS.md` + `docs/PROGRESS.md` + `docs/API_CONTRACT.md` + `docs/MAIL.md`
-(§5.11 T12 … **§5.20 T18**), puis proposer un **plan détaillé pour T19** (clavier/accessibilité)
+(§5.11 T12 … **§5.21 T19**), puis proposer un **plan détaillé pour T20** (fonctions étendues)
 avant d'écrire du code.
 
-### Suite immédiate — T19 (clavier / accessibilité)
+### Suite immédiate — T20 (fonctions étendues)
 
-- **T18 complet** (tranches A/B) : **FAIT et committé** (`abbb91f` puis `29f998f`). **Ne pas
-  casser** : rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push SSE lu
-  en `fetch`, repli sondage 30 s, isolation **par adresse**, états **locaux par utilisateur** ; cache
-  hors connexion **opt-in** cloisonné **utilisateur → organisation → adresse**, **file d'actions**
-  de classement + brouillons (envoi **exclu**), réglage « appareil partagé », purge à la
-  déconnexion, indicateur « local / en attente réseau ».
-- **T19** : reprendre les sections **« À faire »** et **« À vérifier »** du cahier
-  (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`, **§T19**) — raccourcis clavier, focus,
-  libellés ARIA, navigation au clavier des listes/lecture.
-- **Ne pas casser** (T17) : isolation par boîte, persistance dans le **script Sieve unique**
+- **T19** : **FAIT** (code prêt, **commit à autoriser**). **Ne pas casser** : schéma de raccourcis
+  « lettres seules » **actif par défaut et désactivable** (`prefs.shortcuts`), séparation
+  édition de texte / commandes globales (`isTypingTarget`, `modalOpen`), hook de focus unique
+  `useFocusScope` (entrée + retour du focus, piège Tab, flèches des menus, Échap), anneau
+  `:focus-visible`, `prefers-reduced-motion`, densité.
+- **T20** : reprendre les sections **« À faire »** et **« À vérifier »** du cahier
+  (`/Users/enzo/Downloads/TRAE-Cahier-Webmail-Pierre.md`, **§T20**) — **cartographier** la matrice
+  T01 (fonctions Gmail encore découvertes) puis **implémenter** celles réalisables sur la pile :
+  délégation/boîtes partagées, alias, transfert d'un message en pièce jointe, téléchargement de
+  l'original, import/export de filtres, notifications bureau, importance, catégories, accusés de
+  lecture, traduction, modèles, recherche avancée restante. Chaque fonction locale reçoit
+  propriétaire + tâche + test ; les intégrations externes (contacts, agenda, Drive, Chat/Meet,
+  tâches, publipostage, confidentiel) restent **« dépendance ouverte »**, spécifiées (service,
+  autorisations, données, révocation) mais non branchées. **Registre individuel par fonction**.
+- **Ne pas casser** (T17/T18) : isolation par boîte, persistance dans le **script Sieve unique**
   (règles et blocages cohabitent), **répondeur borné mono-boîte** (fuseau/`from < to`, anti-boucle
-  natif RFC 3834) ni les jalons envoi/brouillons (idempotence T13, verrous T11).
+  natif RFC 3834) ; rattrapage par états (`Foo/changes`, reset sur `cannotCalculateChanges`), push
+  SSE lu en `fetch`, repli sondage 30 s, isolation **par adresse**, états **locaux par
+  utilisateur** ; cache hors connexion **opt-in** cloisonné **utilisateur → organisation →
+  adresse**, **file d'actions** de classement + brouillons (envoi **exclu**), réglage « appareil
+  partagé », purge à la déconnexion, indicateur « local / en attente réseau » ; jalons
+  envoi/brouillons (idempotence T13, verrous T11).
 - **Preuves acquises à conserver** : classement **navigateur fermé**, isolation **boîte A ≠ B**,
   prévisualisation **sans écriture**, répondeur borné + anti-boucle, blocage effectif, modèle
   inséré puis modifié, **rattrapage déclenché par un changement externe** (sans rechargement
-  inutile), **reset complet** sur état trop ancien, **lecture hors connexion** (listes/fils/PJ) et
-  **rejeu de la file d'actions** à la reconnexion.
+  inutile), **reset complet** sur état trop ancien, **lecture hors connexion** (listes/fils/PJ),
+  **rejeu de la file d'actions** à la reconnexion, parcours **clavier** sans souris
+  (recherche → ouverture → réponse → pièce jointe → envoi).

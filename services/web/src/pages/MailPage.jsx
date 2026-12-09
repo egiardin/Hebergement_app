@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
+import ShortcutsHelp from "../components/ShortcutsHelp.jsx";
+import { useFocusScope } from "../lib/focus.js";
 import { fullDate, pluralize } from "../lib/format.js";
+import { isTypingTarget, modalOpen, moveThreadFocus } from "../lib/shortcuts.js";
 import { ACTION_LABELS, MailProvider, useMail } from "../mail/MailProvider.jsx";
 import AccountSwitcher from "../mail/AccountSwitcher.jsx";
 import FolderList from "../mail/FolderList.jsx";
@@ -33,10 +36,14 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
   const { openCompose, activeMailboxId } = useMail();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const drawerRef = useRef(null);
+  // Tiroir mobile : le focus reste dedans, « Échap » le referme (T19).
+  useFocusScope(drawerOpen, drawerRef, onClose, { trap: true, initial: '[data-drawer-close]' });
   // Une règle de classement est propre à une adresse : pas de vue unifiée.
   const canRules = Number.isInteger(activeMailboxId);
   return (
     <aside
+      ref={drawerRef}
       aria-label="Navigation de la messagerie"
       className={`fixed inset-y-0 left-0 z-40 flex w-[262px] flex-none flex-col border-r border-line bg-cream transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 lg:transition-none ${
         drawerOpen ? "translate-x-0" : "-translate-x-full"
@@ -46,6 +53,7 @@ function MailRail({ drawerOpen, railCollapsed, onClose }) {
         <span className="pierre-eyebrow">Navigation</span>
         <button
           type="button"
+          data-drawer-close
           onClick={onClose}
           aria-label="Fermer la navigation"
           className="flex h-8 w-8 items-center justify-center rounded-full text-muted transition hover:bg-white hover:text-ink"
@@ -300,10 +308,120 @@ function UndoSendToast() {
 }
 
 function MailWorkspace() {
-  const { activeMailboxId, activeFolderId, activeThread, scheduledView } = useMail();
+  const {
+    activeMailboxId,
+    activeFolderId,
+    activeThread,
+    scheduledView,
+    prefs,
+    openCompose,
+    openReply,
+    openForward,
+    undo,
+    undoToast,
+    undoLastAction,
+    closeThread,
+    runAction,
+  } = useMail();
   const [railOpen, setRailOpen] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [readerPaneOn, setReaderPaneOn] = useState(true);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  // Commandes globales au clavier (T19) : mêmes gestes que Gmail, **désactivables**
+  // dans les Réglages. Elles se taisent pendant une saisie dans un champ, quand un
+  // dialogue modal est ouvert, et laissent à la ligne focalisée les lettres qui lui
+  // appartiennent (« x », « e », « s », « u », « # »).
+  useEffect(() => {
+    if (prefs.shortcuts === false) return undefined;
+    const ROW_KEYS = new Set(["x", "e", "s", "u", "#", "Delete", "Enter", " "]);
+    const onKey = (event) => {
+      if (event.defaultPrevented) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (isTypingTarget(event.target)) return;
+      if (modalOpen()) return;
+      const key = event.key;
+      const inRow = Boolean(event.target?.closest?.("[data-thread-row]"));
+      if (inRow && ROW_KEYS.has(key)) return;
+      switch (key) {
+        case "j":
+          if (moveThreadFocus(1)) event.preventDefault();
+          break;
+        case "k":
+          if (moveThreadFocus(-1)) event.preventDefault();
+          break;
+        case "c":
+          event.preventDefault();
+          openCompose();
+          break;
+        case "/":
+          event.preventDefault();
+          document.querySelector("[data-search-input]")?.focus();
+          break;
+        case "?":
+          event.preventDefault();
+          setHelpOpen(true);
+          break;
+        case "u":
+          if (activeThread) {
+            event.preventDefault();
+            closeThread();
+          }
+          break;
+        case "e":
+          if (activeThread) {
+            event.preventDefault();
+            runAction("archive", { threads: [activeThread.thread_id] });
+          }
+          break;
+        case "r":
+          if (activeThread) {
+            event.preventDefault();
+            openReply(null, false);
+          }
+          break;
+        case "a":
+          if (activeThread) {
+            event.preventDefault();
+            openReply(null, true);
+          }
+          break;
+        case "f":
+          if (activeThread) {
+            event.preventDefault();
+            openForward(null);
+          }
+          break;
+        case "z":
+          if (!undoToast && undo) {
+            event.preventDefault();
+            undoLastAction();
+          }
+          break;
+        case "Escape":
+          if (activeThread && !undoToast) {
+            event.preventDefault();
+            closeThread();
+          }
+          break;
+        default:
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    prefs.shortcuts,
+    activeThread,
+    undo,
+    undoToast,
+    undoLastAction,
+    closeThread,
+    runAction,
+    openCompose,
+    openReply,
+    openForward,
+  ]);
 
   // Toute navigation referme le tiroir mobile.
   useEffect(() => {
@@ -313,9 +431,10 @@ function MailWorkspace() {
   const showReader = Boolean(activeThread) || readerPaneOn;
   const listColumn = activeThread ? "hidden lg:flex" : "flex";
   const readerColumn = activeThread ? "flex" : "hidden lg:flex";
+  const density = prefs.density === "compact" ? "density-compact" : "";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className={`flex min-h-0 flex-1 flex-col ${density}`}>
       <header className="flex items-center gap-3 border-b border-border-nav px-4 py-3 sm:px-5 sm:py-4">
         <button
           type="button"
@@ -373,6 +492,7 @@ function MailWorkspace() {
       </div>
       <ComposeDock />
       <UndoSendToast />
+      {helpOpen ? <ShortcutsHelp onClose={() => setHelpOpen(false)} /> : null}
     </div>
   );
 }

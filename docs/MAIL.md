@@ -1028,6 +1028,54 @@ préchargement d'une fenêtre glissante) ; l'**envoi** hors connexion n'est pas 
 
 Vérification : `npm run build` (seule vérification front).
 
+### 5.21 Clavier, accessibilité et confort de lecture (T19 — livré)
+
+Tout est **front** : **aucune route ni migration** (base gelée intacte). Cible **WCAG 2.2 AA**.
+
+#### Raccourcis clavier (type Gmail, activés par défaut)
+
+- Schéma « lettres seules » : `j`/`k` (conversation suivante/précédente), `Entrée` (ouvrir),
+  `u` (revenir à la liste), `c` (nouveau message), `/` (aller à la recherche), `?` (aide),
+  `e` (archiver), `r`/`a`/`f` (répondre / répondre à tous / transférer), `z` (annuler la
+  dernière action). La ligne focalisée garde ses propres commandes : `x`, `e`, `s`, `u`, `#`,
+  `Suppr`.
+- **Activables / désactivables** dans **Réglages → Raccourcis et accessibilité**
+  (`prefs.shortcuts`, préférence **locale par utilisateur**). Aucune commande globale ne se
+  déclenche pendant une saisie (champ de formulaire ou éditeur de texte), ni quand un dialogue
+  modal est ouvert, ni avec `Ctrl`/`Cmd`/`Alt`.
+- **Aide intégrée** : panneau « ? » (`ShortcutsHelp.jsx`) déclenché par la touche `?` **et**
+  depuis les Réglages ; il se nomme, se ferme sur `Échap` et **rend le focus** à son déclencheur.
+
+#### Gestion du focus (menus, tiroirs, rédaction, dialogues)
+
+- Un hook unique `useFocusScope` (`lib/focus.js`) assure, pour chaque surface qui prend la main :
+  **entrée du focus** (point d'entrée désigné le cas échéant), **piège à tabulation** (dialogues,
+  tiroirs), **navigation par flèches** des `menuitem` (menus), **fermeture sur `Échap`** et
+  **retour du focus au déclencheur** à la fermeture.
+- Surfaces couvertes : menus de ligne, sélecteur de boîtes, sélecteur de libellés, mise en
+  attente, menu de modèles de la rédaction, tiroir de navigation (messagerie et coquille
+  Workspace), fenêtres Réglages et Règles, confirmation de suppression, aperçu de pièce jointe,
+  panneau d'aide.
+- **Fenêtre de rédaction** : non modale (elle flotte au-dessus de la boîte) → **pas de piège**,
+  le focus entre par le champ « À » et `Échap` y est **laissé passer**. Après suppression d'une
+  ligne, le focus est reposé **en tête de liste** (la ligne visée ayant disparu).
+- **Noms accessibles** : contrôles d'icône nommés (`aria-label`), lignes de conversation décrites
+  (expéditeur, objet, date, non-lu), régions **live** (`role="status"`) pour le bilan d'action,
+  l'envoi retenu et le statut de sauvegarde/envoi de la rédaction.
+
+#### Confort de lecture
+
+- **Densité des listes** : « Confortable » (défaut) ou « Compacte » (`prefs.density`), appliquée
+  par une classe sur la racine de l'espace de travail.
+- **Mouvement réduit** : `@media (prefers-reduced-motion: reduce)` neutralise animations et
+  transitions (dont les repères animés), sur le réglage du système.
+- **Focus visible** : anneau de focus global (`:focus-visible`) sur liens, boutons, champs,
+  résumés et éléments `tabindex`.
+
+Vérification : `npm run build` (seule vérification front) ; parcours clavier
+recherche → ouverture → réponse → pièce jointe → envoi à recette manuelle (VoiceOver/Safari ou
+NVDA/Firefox).
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -1064,7 +1112,9 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Suggestions de destinataires | [11] | Suggestions limitées au périmètre autorisé | client (données `accounts` + `threads` déjà chargées) | T17 | livré | **adresses de l'organisation + correspondants récents** uniquement, jamais d'adresse extérieure arbitraire ; la saisie libre reste toujours possible |
 | Répondeur d'absence | [11] | Activation serveur, dates bornées, anti-boucle, désactivation | `VacationResponse/get\|set` | T17 | livré | singleton **natif** Stalwart (RFC 9073), **mono-boîte**, bornes optionnelles en UTC (fuseau explicite exigé), désactivation effaçant bornes + message ; **anti-boucle natif** (RFC 3834, aucune réponse à `Auto-Submitted: auto-replied`) ; base gelée intacte |
 | Synchronisation / reconnexion | cahier §T18 | Vue rafraîchie après un changement venu d'ailleurs, sans rechargement inutile ; resynchronisation complète si l'état est trop ancien | états JMAP + `GET /mail/sync/state` · `POST /mail/sync/changes` · `GET /mail/sync/events` | T18 | livré | **tranche A** (§5.19) : rattrapage par états (`Mailbox`/`Email`/`Thread`/`EmailSubmission`), push **SSE natif** relayé (jeton en en-tête → `fetch`, jamais `EventSource`), **repli sondage 30 s** + réveils `focus`/`online`/visibilité, **reset complet** sur `cannotCalculateChanges`, isolation **par adresse**, états **locaux par utilisateur**. **tranche B** (§5.20) : cache **opt-in** IndexedDB isolé **utilisateur → organisation → adresse**, listes/fils/**PJ** conservés, **file d'actions** de classement + brouillon rejouée à la reconnexion (envoi **exclu**), bornes **30 j / 200 Mo** (purge LRU), réglage **appareil partagé** (cache en mémoire), indicateur « local / en attente réseau », **purge** à la déconnexion |
-| Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
+| Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | livré | schéma « lettres seules » façon Gmail **activé par défaut**, **désactivable** en Réglages (WCAG 2.2 SC 2.1.4), aide intégrée par « ? » **et** dans les Réglages ; les commandes globales se taisent pendant une saisie, un dialogue modal ou avec Ctrl/Cmd/Alt (§5.21) |
+| Accessibilité clavier (WCAG 2.2 AA) | cahier §T19 | Focus visible, piège/retour de focus, noms de contrôles, régions live | client | T19 | livré | hook unique `useFocusScope` (menus, tiroirs, rédaction, dialogues) ; ligne de conversation décrite ; régions `role="status"` ; fenêtre de rédaction non modale (pas de piège) ; focus reposé en tête de liste après suppression (§5.21) |
+| Confort de lecture | cahier §T19 | Densité, mouvement réduit, focus visible | client | T19 | livré | densité « Confortable »/« Compacte » (Réglages), `prefers-reduced-motion` respecté, anneau `:focus-visible` global (§5.21) |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
 
 ## 7. Commandes
@@ -1276,4 +1326,20 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   occupation, **Vider le cache**), bandeau de fraîcheur, statut « en attente réseau » du brouillon.
   Docs : `MAIL.md` §5.19/§5.20/§6. `npm run build` vert (**67 modules**), `./scripts/verify.sh` →
   204 passés, 1 ignoré.
+- **2026-12-09 (T19)** : clavier, accessibilité et confort de lecture (§5.21). **Front seul** —
+  aucune route ni migration (**base gelée** intacte). `lib/shortcuts.js` (schéma « lettres
+  seules », `isTypingTarget`, `modalOpen`, `moveThreadFocus`, groupes d'aide) et `lib/focus.js`
+  (`useFocusScope` : entrée de focus, piège Tab, flèches des `menuitem`, `Échap`, retour du focus
+  au déclencheur) ; `prefs.js` : `shortcuts` (**actif par défaut**, désactivable) et `density`.
+  `MailProvider` expose `openReply`/`openForward` (commandes partagées boutons ↔ raccourcis).
+  `MailPage` : gestionnaire global des commandes (j/k, c, /, e, r, a, f, z, ?, u, Échap) qui
+  s'efface pendant une saisie, un dialogue modal ou avec un modificateur, et laisse à la ligne
+  focalisée ses lettres propres. `ShortcutsHelp.jsx` (panneau d'aide « ? ») ; focus câblé sur
+  `MailRail`, `AppShell`, `PreferencesDialog`, `RulesDialog`, `AttachmentPreview`, `ConfirmDelete`,
+  `ThreadRow`/`SnoozeMenu`/`RowMenu`/`LabelPicker`/`AccountSwitcher`/menu de modèles de
+  `ComposeWindow` (rédaction non modale : pas de piège, `Échap` laissé passer, focus sur « À ») ;
+  section **Raccourcis et accessibilité** des Réglages ; `index.css` : anneau `:focus-visible`
+  global, `prefers-reduced-motion`, `scroll-margin`, densité ; lignes de conversation décrites et
+  régions `role="status"` (statut de sauvegarde/envoi de la rédaction). `npm run build` vert
+  (**70 modules**), `./scripts/verify.sh` → 204 passés, 1 ignoré.
 

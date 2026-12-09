@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
 import Avatar from "../components/Avatar.jsx";
+import { useFocusScope } from "../lib/focus.js";
 import { displayName, listDate, pluralize } from "../lib/format.js";
 import { SORT_OPTIONS, sortThreads } from "../lib/prefs.js";
 import { useMail } from "./MailProvider.jsx";
@@ -41,6 +42,8 @@ function SelectionCheckbox({ checked, onChange, label }) {
 /** Menu « … » d'une ligne : mêmes commandes métier que la barre d'actions. */
 function RowMenu({ item, onCommand, onSnooze, onLabels, onClose }) {
   const snoozed = Boolean(item.snoozed_until);
+  const ref = useRef(null);
+  useFocusScope(true, ref, onClose, { arrows: true });
   const entries = [
     {
       action: item.is_unread ? "read" : "unread",
@@ -72,7 +75,9 @@ function RowMenu({ item, onCommand, onSnooze, onLabels, onClose }) {
     <>
       <div className="fixed inset-0 z-20" onClick={onClose} aria-hidden="true" />
       <div
+        ref={ref}
         role="menu"
+        aria-label="Autres actions"
         className="absolute right-2 top-11 z-30 w-60 overflow-hidden rounded-card border border-line bg-white py-1 shadow-card"
       >
         {entries.map((entry) => (
@@ -105,6 +110,8 @@ function RowMenu({ item, onCommand, onSnooze, onLabels, onClose }) {
  */
 function LabelPicker({ applied, targets, onDone, onClose, className = "" }) {
   const { labels, runAction } = useMail();
+  const ref = useRef(null);
+  useFocusScope(true, ref, onClose, { arrows: true });
   const toggle = (label, checked) => {
     runAction(checked ? "unlabel" : "label", { threads: targets, labelId: label.id });
     onDone?.();
@@ -113,7 +120,9 @@ function LabelPicker({ applied, targets, onDone, onClose, className = "" }) {
     <>
       <div className="fixed inset-0 z-20" onClick={onClose} aria-hidden="true" />
       <div
+        ref={ref}
         role="menu"
+        aria-label="Étiqueter"
         className={`absolute z-30 w-64 overflow-hidden rounded-card border border-line bg-white py-1 shadow-card ${className}`}
       >
         <p className="px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wide text-muted">
@@ -184,7 +193,11 @@ function ThreadRow({
       <div
         role="button"
         tabIndex={0}
+        data-thread-row={item.thread_id}
         aria-selected={selected}
+        aria-label={`${item.is_unread ? "Non lu. " : ""}${displayName(item.from) || "Expéditeur inconnu"}, ${
+          item.subject || "sans objet"
+        }, ${listDate(item.date)}`}
         onClick={() => onOpen(item.thread_id)}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
@@ -412,9 +425,12 @@ function UnavailableBanner({ entries, accounts, onRetry, loading }) {
 
 /** Confirmation d'un niveau supérieur pour la suppression définitive (irréversible). */
 function ConfirmDelete({ count, onCancel, onConfirm }) {
+  const ref = useRef(null);
+  useFocusScope(true, ref, onCancel, { trap: true, initial: '[data-confirm-cancel]' });
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4">
       <div
+        ref={ref}
         role="alertdialog"
         aria-modal="true"
         aria-label="Confirmer la suppression définitive"
@@ -430,6 +446,7 @@ function ConfirmDelete({ count, onCancel, onConfirm }) {
         <div className="mt-4 flex justify-end gap-2">
           <button
             type="button"
+            data-confirm-cancel
             onClick={onCancel}
             className="rounded-full border border-border-input px-4 py-2 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
           >
@@ -571,6 +588,10 @@ export default function ThreadList({ className = "flex" }) {
     setPendingDelete(null);
     if (!pending) return;
     runAction("delete", pending.scope ? { scope: true } : { threads: pending.targets });
+    // La ligne visée disparaît : on repose le focus en tête de liste (T19).
+    requestAnimationFrame(() => {
+      document.querySelector("[data-thread-row]")?.focus();
+    });
   };
 
   const togglePage = () => {
@@ -587,6 +608,8 @@ export default function ThreadList({ className = "flex" }) {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Rechercher dans les messages"
+            data-search-input=""
+            aria-label="Rechercher dans les messages"
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted"
           />
           {query ? (

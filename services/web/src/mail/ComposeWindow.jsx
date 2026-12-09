@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
 import { previewKind } from "../lib/attachments.js";
+import { useFocusScope } from "../lib/focus.js";
 import { formatSize, fullDate } from "../lib/format.js";
 import { htmlToText } from "../lib/sanitize.js";
 import { parseRecipients, textToHtml } from "../lib/compose.js";
@@ -158,7 +159,7 @@ function Field({ label, value, onChange, placeholder, type = "text" }) {
  * fragment en cours de frappe et laisse une virgule pour enchaîner — la saisie
  * libre reste toujours possible.
  */
-function RecipientField({ label, value, onChange, placeholder, suggestions }) {
+function RecipientField({ label, value, onChange, placeholder, suggestions, primary = false }) {
   const [open, setOpen] = useState(false);
   const tokens = String(value || "").split(/[,;]/);
   const typing = (tokens[tokens.length - 1] || "").trim().toLowerCase();
@@ -183,6 +184,7 @@ function RecipientField({ label, value, onChange, placeholder, suggestions }) {
         <span className="w-8 flex-none text-xs font-bold text-muted">{label}</span>
         <input
           value={value}
+          data-compose-primary={primary ? "" : undefined}
           onChange={(event) => {
             onChange(event.target.value);
             setOpen(true);
@@ -257,6 +259,8 @@ export default function ComposeWindow({ compose }) {
   const textRef = useRef(null);
   const fileRef = useRef(null);
   const imageRef = useRef(null);
+  const paneRef = useRef(null);
+  const templateMenuRef = useRef(null);
   // Profondeur des survols : `dragenter`/`dragleave` se déclenchent sur chaque
   // enfant, seul un compteur évite de faire clignoter la surbrillance.
   const dragDepth = useRef(0);
@@ -264,6 +268,16 @@ export default function ComposeWindow({ compose }) {
   const [preview, setPreview] = useState(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [templateOpen, setTemplateOpen] = useState(false);
+
+  // Fenêtre de rédaction (T19) : à l'ouverture, le focus entre par le champ
+  // « À » ; Échap y est **laissé passer** (il ne doit pas fermer la rédaction).
+  // Pas de piège à tabulation : sur grand écran la fenêtre flotte au-dessus de
+  // la boîte et reste non modale — le focus doit pouvoir en sortir.
+  useFocusScope(!compose.minimized, paneRef, () => {}, {
+    escape: false,
+    initial: "[data-compose-primary]",
+  });
+  useFocusScope(templateOpen, templateMenuRef, () => setTemplateOpen(false), { arrows: true });
 
   // Suggestions de destinataires (T17) **bornées au périmètre autorisé** :
   // adresses de l'organisation et correspondants récents. On écarte seulement
@@ -419,6 +433,9 @@ export default function ComposeWindow({ compose }) {
       if (area) {
         area.value = next;
         area.selectionStart = area.selectionEnd = start + inserted.length;
+        // Le menu se referme : le focus lui revient après l'insertion, on le
+        // repose donc sur le corps une fois le hook de focus passé.
+        requestAnimationFrame(() => area.focus());
       }
       updateCompose(compose.id, { htmlBody: textToHtml(next) });
       return;
@@ -427,6 +444,7 @@ export default function ComposeWindow({ compose }) {
     if (editor) {
       editor.focus();
       document.execCommand("insertHTML", false, templateBodyHtml(template));
+      requestAnimationFrame(() => editor.focus());
     }
     updateCompose(compose.id, { htmlBody: readBody() });
   };
@@ -455,6 +473,7 @@ export default function ComposeWindow({ compose }) {
 
   return (
     <div
+      ref={paneRef}
       onDragEnter={onDragEnter}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -531,6 +550,7 @@ export default function ComposeWindow({ compose }) {
           onChange={(value) => updateCompose(compose.id, { to: value })}
           placeholder="destinataire@exemple.fr, autre@exemple.fr"
           suggestions={suggestions}
+          primary
         />
         {compose.showCc ? (
           <>
@@ -607,11 +627,17 @@ export default function ComposeWindow({ compose }) {
                   onClick={() => setTemplateOpen(false)}
                   className="fixed inset-0 z-10 cursor-default"
                 />
-                <ul className="absolute left-0 top-full z-20 mt-1 w-64 rounded-input border border-line bg-white py-1 shadow-card">
+                <ul
+                  ref={templateMenuRef}
+                  role="menu"
+                  aria-label="Insérer un modèle de réponse"
+                  className="absolute left-0 top-full z-20 mt-1 w-64 rounded-input border border-line bg-white py-1 shadow-card"
+                >
                   {templates.map((template) => (
                     <li key={template.id}>
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={() => applyTemplate(template)}
                         className="block w-full px-3 py-1.5 text-left transition hover:bg-cream"
                       >
@@ -849,7 +875,11 @@ export default function ComposeWindow({ compose }) {
             Enregistrer le brouillon
           </button>
 
-          <span className="ml-auto flex items-center gap-2 text-[11px] text-muted">
+          <span
+            role="status"
+            aria-live="polite"
+            className="ml-auto flex items-center gap-2 text-[11px] text-muted"
+          >
             {compose.status === "saving" ? <span>Enregistrement…</span> : null}
             {compose.status === "saved" ? <span>Enregistré</span> : null}
             {compose.status === "pending" ? (

@@ -10,7 +10,13 @@ import {
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, readToken, uploadFile } from "../lib/api.js";
-import { parseRecipients } from "../lib/compose.js";
+import {
+  parseRecipients,
+  quoteForward,
+  quoteReply,
+  replyRecipients,
+  replySubject,
+} from "../lib/compose.js";
 import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
 import {
   cacheStats,
@@ -1082,6 +1088,60 @@ export function MailProvider({ children }) {
     [accounts, activeMailboxId, replaceComposes]
   );
 
+  /** Boîte d'un fil affiché : déduite de l'identifiant en vue unifiée. */
+  const threadMailboxId =
+    activeMailboxId === "all"
+      ? Number((activeThread?.thread_id || "").split(":")[0])
+      : activeMailboxId;
+
+  /**
+   * Ouvre une réponse (ou une réponse à tous) sur la conversation affichée (T19).
+   * Exposée dans le fournisseur — et non dans le volet de lecture — pour que les
+   * raccourcis clavier globaux (« r », « a ») partagent exactement la même
+   * commande que les boutons.
+   */
+  const openReply = useCallback(
+    (message = null, all = false) => {
+      const messages = activeThread?.messages || [];
+      const target = message || messages[messages.length - 1];
+      if (!target) return null;
+      const own = accounts.map((box) => box.address);
+      const { to, cc } = replyRecipients(target, { all, own });
+      return openCompose({
+        mailboxId: threadMailboxId,
+        mode: all ? "replyAll" : "reply",
+        to: to.join(", "),
+        cc: cc.join(", "),
+        showCc: cc.length > 0,
+        subject: replySubject(activeThread?.subject, "Re"),
+        inReplyTo: target.id || null,
+        htmlBody: quoteReply(target),
+      });
+    },
+    [activeThread, accounts, threadMailboxId, openCompose]
+  );
+
+  /** Prépare un transfert : objet, citation et pièces jointes d'origine repris (T19). */
+  const openForward = useCallback(
+    (message = null) => {
+      const messages = activeThread?.messages || [];
+      const target = message || messages[messages.length - 1];
+      if (!target) return null;
+      return openCompose({
+        mailboxId: threadMailboxId,
+        mode: "forward",
+        subject: replySubject(activeThread?.subject, "Fwd"),
+        htmlBody: quoteForward(target, activeThread?.subject),
+        attachments: (target.attachments || []).map((file) => ({
+          blobId: file.blob_id,
+          name: file.name,
+          size: file.size,
+        })),
+      });
+    },
+    [activeThread, threadMailboxId, openCompose]
+  );
+
   const updateCompose = useCallback(
     (id, patch) => {
       replaceComposes(
@@ -1561,6 +1621,8 @@ export function MailProvider({ children }) {
       undoLastAction,
       dismissReport,
       openCompose,
+      openReply,
+      openForward,
       updateCompose,
       closeCompose,
       saveCompose,
@@ -1622,6 +1684,8 @@ export function MailProvider({ children }) {
       undoLastAction,
       dismissReport,
       openCompose,
+      openReply,
+      openForward,
       updateCompose,
       closeCompose,
       saveCompose,

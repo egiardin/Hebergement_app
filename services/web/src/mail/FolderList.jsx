@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
+import { useFocusScope } from "../lib/focus.js";
 import { useMail } from "./MailProvider.jsx";
 
 const ROLE_ICON = {
@@ -125,6 +126,9 @@ function LabelRow({ label, depth, active, canEdit, onSelect }) {
     setConfirming(false);
   };
 
+  const menuRef = useRef(null);
+  useFocusScope(menuOpen, menuRef, closeMenus, { arrows: true });
+
   const entries = [
     { key: "child", icon: Icon.Plus, label: "Nouveau sous-libellé" },
     { key: "rename", icon: Icon.Pencil, label: "Renommer" },
@@ -205,7 +209,9 @@ function LabelRow({ label, depth, active, canEdit, onSelect }) {
         <>
           <div className="fixed inset-0 z-30" onClick={closeMenus} aria-hidden="true" />
           <div
+            ref={menuRef}
             role="menu"
+            aria-label={`Actions pour ${label.name}`}
             className="relative z-40 ml-3 w-56 overflow-hidden rounded-card border border-line bg-white py-1 shadow-card"
           >
             {entries.map((entry) => (

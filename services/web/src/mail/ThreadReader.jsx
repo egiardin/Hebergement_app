@@ -4,12 +4,6 @@ import Avatar from "../components/Avatar.jsx";
 import Icon from "../components/Icon.jsx";
 import { cidToken, downloadAttachment, fetchAttachment, previewKind } from "../lib/attachments.js";
 import { displayName, fullDate, formatSize, listDate, recipientsLabel } from "../lib/format.js";
-import {
-  quoteForward,
-  quoteReply,
-  replyRecipients,
-  replySubject,
-} from "../lib/compose.js";
 import { collapseQuotes, countRemoteImages, htmlToText, sanitizeHtml } from "../lib/sanitize.js";
 import AttachmentPreview from "./AttachmentPreview.jsx";
 import SnoozeMenu from "./SnoozeMenu.jsx";
@@ -246,8 +240,8 @@ export default function ThreadReader({ className = "flex" }) {
     activeThread,
     loadingThread,
     activeMailboxId,
-    accounts,
-    openCompose,
+    openReply,
+    openForward,
     closeThread,
     runAction,
     threads,
@@ -279,41 +273,6 @@ export default function ThreadReader({ className = "flex" }) {
   const starred = Boolean(row?.is_starred);
   const snoozed = Boolean(row?.snoozed_until);
   const muted = Boolean(row?.is_muted);
-
-  // Adresses de l'utilisateur : exclues de « répondre à tous ».
-  const ownAddresses = accounts.map((box) => box.address);
-
-  /** Ouvre une réponse (au dernier message par défaut) ou une réponse à tous. */
-  const openReply = (message, all = false) => {
-    const target = message || messages[messages.length - 1];
-    const { to, cc } = replyRecipients(target, { all, own: ownAddresses });
-    openCompose({
-      mailboxId,
-      mode: all ? "replyAll" : "reply",
-      to: to.join(", "),
-      cc: cc.join(", "),
-      showCc: cc.length > 0,
-      subject: replySubject(activeThread?.subject, "Re"),
-      inReplyTo: target?.id || null,
-      htmlBody: quoteReply(target),
-    });
-  };
-
-  /** Prépare un transfert : objet, citation et pièces jointes d'origine reprisent. */
-  const openForward = (message) => {
-    const target = message || messages[messages.length - 1];
-    openCompose({
-      mailboxId,
-      mode: "forward",
-      subject: replySubject(activeThread?.subject, "Fwd"),
-      htmlBody: quoteForward(target, activeThread?.subject),
-      attachments: (target?.attachments || []).map((file) => ({
-        blobId: file.blob_id,
-        name: file.name,
-        size: file.size,
-      })),
-    });
-  };
 
   /**
    * Actions du fil : mêmes commandes métier que la barre d'actions et les menus.

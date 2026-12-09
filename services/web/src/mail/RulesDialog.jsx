@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import Icon from "../components/Icon.jsx";
 import { api } from "../lib/api.js";
+import { useFocusScope } from "../lib/focus.js";
 import {
   ACTION_TYPES,
   BLOCK_SCOPES,
@@ -305,6 +306,8 @@ function RuleCard({ rule, folders, index, count, onPatch, onMove, onRemove }) {
  */
 export default function RulesDialog({ mailboxId, onClose }) {
   const { folders } = useMail();
+  const dialogRef = useRef(null);
+  useFocusScope(true, dialogRef, onClose, { trap: true, initial: '[data-rules-close]' });
   const [rules, setRules] = useState([]);
   const [blocks, setBlocks] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -445,6 +448,7 @@ export default function RulesDialog({ mailboxId, onClose }) {
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink/40 p-4">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Règles et filtres"
@@ -457,6 +461,7 @@ export default function RulesDialog({ mailboxId, onClose }) {
           </h2>
           <button
             type="button"
+            data-rules-close
             onClick={onClose}
             aria-label="Fermer les règles"
             className="flex h-8 w-8 flex-none items-center justify-center rounded-full text-muted transition hover:bg-cream hover:text-ink"
