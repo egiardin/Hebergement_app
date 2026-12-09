@@ -1215,9 +1215,52 @@ méthode, **chemin** de l'URL (jamais la requête ni les en-têtes), **résultat
 `test_failed_request_is_logged_with_error_outcome`.
 
 > Pagination serveur et « aucun appel par ligne » (§T21) sont **déjà** en place : `PAGE_SIZE = 30`,
-> un seul `GET /mail/threads?...page=N&limit=30` par page, sans requête par ligne. Le harnais de
-> performance (tranche B, §5.25) et les vérifications de droits/cache (tranche C, §5.26) restent à
-> livrer.
+> un seul `GET /mail/threads?...page=N&limit=30` par page, sans requête par ligne — confirmé par le
+> harnais de performance (tranche B, §5.25). Les vérifications de droits/cache restent à livrer
+> (tranche C, §5.26).
+
+### 5.25 Harnais de performance et budget (T21, tranche B)
+
+Le cahier T21 (« À vérifier ») demande des **mesures sur 10 000 messages synthétiques**
+(premier affichage, recherche, ouverture de fil, navigation), des **p50/p95**, un **budget
+reproductible comparé**, et la confirmation de la **pagination serveur** sans appel par ligne.
+La tranche B livre un harnais **opt-in**, hors `verify.sh` (il exige la pile démarrée et un
+corpus chargé).
+
+**Corpus volumineux.** `python -m fixtures corpus --bulk N` charge le lot. Stalwart limite le
+débit des écritures trop rapprochées (`rateLimit` → HTTP 429) : le lot est donc **créé par
+paquets** (`BULK_BATCH = 100` messages par `Email/set`, une clé `m<n>` par message) au lieu d'un
+appel par message, avec **reprise à délai doublant** sur `rateLimit` (`_email_set`, `corpus.py`).
+Charger 10 000 messages passe d'un échec immédiat à ~6 s. Garde-fou :
+`test_bulk_seed_groups_creations` (250 messages ⇒ bien moins d'`Email/set` que de messages).
+
+**Harnais.** `services/api/perf.py` (client `httpx` async) se connecte à l'API, résout la boîte
+et la Réception, puis mesure :
+
+| Opération | Requête |
+|---|---|
+| `premier_affichage` | `GET /mail/threads?...page=1&limit=30` |
+| `recherche` | `GET /mail/threads?...&q=…` |
+| `ouverture_fil` | `GET /mail/threads/{id}` du 1ᵉʳ fil |
+| `navigation` | `GET /mail/threads?...page=2` |
+
+Pour chaque opération il rapporte **p50 / p95 / p99** et le **nombre d'appels API** compté côté
+client (hook d'événements `httpx`) : l'invariant « **aucun appel par ligne** » se vérifie par
+**1 appel API par opération** (une page de 30 lignes). Le **coût JMAP** d'une page est compté
+dans les journaux du conteneur api (delta de lignes `outcome=`, §5.24) — **6 appels JMAP par
+page** (1 `GET /jmap/session` + 5 `POST /jmap/`), sans appel par ligne.
+
+**Budget reproductible.** `services/api/perf_budget.json` fixe, par opération, un **plafond de
+p95** (ms) et le **nombre d'appels API** attendu, plus `jmap_calls_per_page_max`. Les seuils sont
+des plafonds sur pile locale (10 000 messages) avec marge : une mesure au-delà signale une
+régression. Exécution : `./scripts/perf.sh` (mesure le corpus courant) ou
+`./scripts/perf.sh --seed 10000` (recharge le corpus + 10 000 messages puis mesure). Le harnais
+**rejoue hors échantillon** toute réponse `503` (serveur occupé, `rateLimit`) et en affiche le
+nombre : la limite de débit de Stalwart n'est pas confondue avec la latence de l'opération.
+
+> Résultat de référence (10 000 messages, 60 itérations) : p95 ≈ 40–55 ms par opération, **1
+> appel API** partout, **6 appels JMAP** par page — sous budget (p95 ≤ 1500–2000 ms). Les
+> vérifications de droits, la portée des blobs et la purge de cache relèvent de la tranche C.
 
 ## 6. Matrice de suivi
 
@@ -1293,6 +1336,10 @@ pytest services/api/tests
 
 # Tranche verticale live (T04) — pile démarrée + fixtures chargées
 MAIL_E2E=1 python3 -m pytest services/api/tests/test_e2e_mail.py -q
+
+# Harnais de performance (T21) — pile démarrée ; recharge le corpus puis mesure
+./scripts/perf.sh                  # mesure sur le corpus courant
+./scripts/perf.sh --seed 10000     # réinjecte le corpus + 10 000 messages puis mesure
 
 # Webmail (frontend) — développement et construction
 cd services/web && npm install
@@ -1535,4 +1582,15 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   (`ok`/`timeout`/`unavailable`/statut) et durée (`perf_counter`) — sans journaliser requête ni
   en-têtes. Tests : 2 nouveaux (`test_jmap_client.py`) sur le journal ok/échec. `npm run build` vert
   (**70 modules**), `./scripts/verify.sh` → **217 passés, 1 ignoré**.
+- **2026-12-09 (T21 — tranche B)** : harnais de performance + budget reproductible (§5.25).
+  **Aucune route ni migration** (**base gelée** intacte). `services/api/perf.py` mesure
+  `premier_affichage`, `recherche`, `ouverture_fil` et `navigation` (p50/p95/p99, appels API côté
+  client, appels JMAP par page via les journaux) et compare au budget `perf_budget.json`
+  (`jmap_calls_per_page_max` resserré à **8**, observé **6**). `scripts/perf.sh` recharge le corpus
+  puis mesure. Blocage levé : le lot volumineux créait un `Email/set` par message → `rateLimit`
+  Stalwart ; `corpus.py` **regroupe désormais par paquets** (`BULK_BATCH = 100`) avec reprise à
+  délai doublant (10 000 messages : échec immédiat → ~6 s). Le harnais **rejoue hors échantillon**
+  les `503` (serveur occupé). Référence : 10 000 messages, p95 ≈ 40–55 ms/opération, **1 appel API**
+  et **6 appels JMAP** par page, sous budget. Tests : `test_bulk_seed_groups_creations` ajouté.
+  `./scripts/verify.sh` → **218 passés, 1 ignoré**.
 

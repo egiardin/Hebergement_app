@@ -35,6 +35,9 @@ class FakeJmap:
         self.stores: dict[str, dict] = {}
         self.counter = 0
         self.uploads: list[tuple[str, int]] = []
+        # Nombre de `Email/set` porteurs de `create` : sert à vérifier que le lot
+        # volumineux regroupe ses écritures (T21) au lieu d'écrire message par message.
+        self.email_set_creates = 0
 
     def store(self, address: str) -> dict:
         return self.stores.setdefault(
@@ -113,6 +116,8 @@ class FakeJmap:
             return {**base, "ids": ids, "queryState": "q"}
         if method == "Email/set":
             created, destroyed = {}, {}
+            if arguments.get("create"):
+                self.email_set_creates += 1
             for key, message in (arguments.get("create") or {}).items():
                 message_id = self._next_id("mail")
                 store["emails"][message_id] = message
@@ -244,3 +249,11 @@ def test_other_org_and_bulk():
     assert len(server.messages("direction@hotel-b.localhost")) == 1
     assert report.created_total == 12 + 25
     assert sum(1 for m in server.messages("contact@hotel-a.localhost") if m["subject"].startswith("Lot")) == 25
+
+
+def test_bulk_seed_groups_creations():
+    """Le lot volumineux regroupe ses écritures (T21), bien moins qu'un appel par message."""
+    server, report = _seed(bulk=250)
+    assert report.created_total == 12 + 250
+    # Scénarios + paquets de `BULK_BATCH` : très en deçà des 250 appels d'un envoi unitaire.
+    assert server.email_set_creates <= 25

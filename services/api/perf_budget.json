@@ -1,0 +1,11 @@
+{
+  "_comment": "Budget reproductible du harnais de performance (T21 — tranche B). Les seuils sont des plafonds de p95 sur une pile locale (10 000 messages), avec marge ; une mesure au-delà signale une régression.",
+  "iterations": 20,
+  "operations": {
+    "premier_affichage": { "p95_ms": 1500, "api_calls": 1 },
+    "recherche": { "p95_ms": 2000, "api_calls": 1 },
+    "ouverture_fil": { "p95_ms": 1500, "api_calls": 1 },
+    "navigation": { "p95_ms": 1500, "api_calls": 1 }
+  },
+  "jmap_calls_per_page_max": 8
+}

@@ -1,6 +1,7 @@
 """Point d'entrée FastAPI — Pierre Workspace."""
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -8,6 +9,18 @@ from fastapi import FastAPI
 
 from .routers import admin, analytics, auth, documents, mail
 from .routers.mail import snooze_wakeup_loop
+
+# Journalisation applicative (T21) : rend visibles les traces INFO de la couche
+# métier (ex. durée/résultat des appels JMAP de `jmap_client`). uvicorn ne pose un
+# gestionnaire que sur ses propres loggers ; sans cette configuration, les traces
+# `app.*` seraient supprimées par le gestionnaire de dernier recours (niveau WARNING).
+# On tait les journaux bavards des bibliothèques réseau pour garder une trace lisible.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 @asynccontextmanager

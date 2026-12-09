@@ -19,18 +19,25 @@ reproductible sans réinitialiser les comptes. Un lot volumineux se génère à 
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from app.services.jmap_client import JMAPClient
+from app.services.jmap_client import JMAPClient, JMAPError
 
 from . import assets, dataset, settings
 
 PURGE_PAGE = 200
 DESTROY_BATCH = 100
+# Lot volumineux (T21) : Stalwart limite le débit des écritures trop rapprochées
+# (HTTP 429 → `JMAPError("rateLimit")`). On regroupe donc les créations en un
+# `Email/set` (une clé par message) et on reprend avec un délai doublant en cas de
+# refus, au lieu d'écrire message par message.
+BULK_BATCH = 100
+RATE_LIMIT_ATTEMPTS = 5
 
 INBOX = "inbox"
 DRAFTS = "drafts"
@@ -46,6 +53,20 @@ LABEL_CLIENTS = "Clients"
 
 class SeedError(RuntimeError):
     """Échec de fabrication du corpus (import ou libellé refusé par Stalwart)."""
+
+
+async def _email_set(client: JMAPClient, **arguments: Any) -> dict[str, Any]:
+    """`Email/set` avec reprise sur `rateLimit` (délai doublant, lot volumineux T21)."""
+    delay = 0.5
+    for attempt in range(RATE_LIMIT_ATTEMPTS):
+        try:
+            return await client.call("Email/set", **arguments)
+        except JMAPError as exc:
+            if exc.kind != "rateLimit" or attempt == RATE_LIMIT_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(delay)
+            delay *= 2
+    raise SeedError("Reprise épuisée sur rateLimit.")  # inatteignable (boucle exhaustive)
 
 
 @dataclass(frozen=True)
@@ -155,6 +176,20 @@ class SeedMailbox:
             )
         return created["id"]
 
+    async def add_many(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        """Importe plusieurs messages en un seul `Email/set` (une clé `m<n>` par message)."""
+        create = {
+            f"m{index}": dict(message) for index, message in enumerate(messages, 1)
+        }
+        result = await _email_set(self.client, create=create)
+        refused = result.get("notCreated") or {}
+        if refused:
+            first = next(iter(refused.values()))
+            raise SeedError(
+                f"Import en lot refusé pour {self.address} : {first.get('type')}"
+            )
+        return len(result.get("created") or {})
+
     async def purge(self) -> int:
         """Supprime tout le courrier de la boîte. Retourne le nombre de messages retirés."""
         seen: set[str] = set()
@@ -177,7 +212,7 @@ class SeedMailbox:
                     break
                 position += len(batch)
         for start in range(0, len(ids), DESTROY_BATCH):
-            await self.client.call("Email/set", destroy=ids[start : start + DESTROY_BATCH])
+            await _email_set(self.client, destroy=ids[start : start + DESTROY_BATCH])
         return len(ids)
 
 
@@ -380,20 +415,32 @@ async def _seed_hotel_b(box: SeedMailbox, report: CorpusReport) -> None:
 
 
 async def _seed_bulk(box: SeedMailbox, report: CorpusReport, count: int) -> None:
-    """Lot volumineux généré à la demande dans la Réception de l'Hôtel A."""
+    """Lot volumineux généré à la demande dans la Réception de l'Hôtel A.
+
+    Les messages sont créés par paquets (`BULK_BATCH`) en un `Email/set` chacun :
+    assez peu d'écritures pour rester sous le `rateLimit` de Stalwart, tout en
+    restant déterministe (sujets et `Message-ID` indexés).
+    """
     inbox = await box.role_id(INBOX)
     closed = Contact(HOTEL_A_FROM, "Réception Hôtel A")
-    for index in range(1, count + 1):
-        await box.add(build_message(
-            mailbox_ids={inbox: True},
-            sender=Contact(f"lot-{index}@exemple.test", f"Expéditeur {index}"),
-            to=[closed],
-            subject=f"Lot — message {index}",
-            text=f"Message {index} du lot volumineux généré à la demande.",
-            message_id=f"lot-{index}@pierre.localhost",
-        ))
-    report.created[box.address] = report.created.get(box.address, 0) + count
-    report.bulk = count
+    created = 0
+    index = 0
+    while created < count:
+        batch = min(BULK_BATCH, count - created)
+        messages = []
+        for _ in range(batch):
+            index += 1
+            messages.append(build_message(
+                mailbox_ids={inbox: True},
+                sender=Contact(f"lot-{index}@exemple.test", f"Expéditeur {index}"),
+                to=[closed],
+                subject=f"Lot — message {index}",
+                text=f"Message {index} du lot volumineux généré à la demande.",
+                message_id=f"lot-{index}@pierre.localhost",
+            ))
+        created += await box.add_many(messages)
+    report.created[box.address] = report.created.get(box.address, 0) + created
+    report.bulk = created
 
 
 # --- Orchestration ----------------------------------------------------------------
