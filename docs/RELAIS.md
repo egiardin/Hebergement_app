@@ -17,13 +17,19 @@ complet en français, Gmail Web comme référence de comportement, à partir du 
 ### Dépôt
 
 - `/Users/enzo/Desktop/mon-hebergeur-ia` · branche `feat/lots-3-4-jmap-pdf`.
-- Dernier commit : **`4369f3f`** « feat(mail): T19 — clavier, accessibilité et confort de lecture ».
+- Dernier commit : **`bdcdf3d`** « feat(mail): T20 — fonctions étendues (tranche A) ».
 - **T17 complet** (tranches A/B/C/D) : `aeafd0a` (A), `e2d9378` (B), `7fff70d` (C/D).
 - **T18 complet** (tranches A/B) : `abbb91f` (A, synchronisation + reconnexion), `29f998f`
   (B, mode hors connexion).
 - **T19 (raccourcis clavier / accessibilité / confort de lecture)** : **FAIT et committé**
   (`4369f3f` ; `./scripts/verify.sh` vert : 204 passés, 1 ignoré, build **70 modules**).
-- **Prochain lot : T20 (fonctions étendues — cartographie + implémentation)**.
+- **T20 — tranche A (fonctions étendues « message & confort »)** : **FAIT et committé**
+  (`bdcdf3d`) — recherche avancée restante (`older_than`/`newer_than`), importance (`$important`),
+  téléchargement de l'original (`.eml`), transfert en pièce jointe, notifications bureau
+  (opt-in, onglet requis), import/export de filtres. Base gelée intacte. `./scripts/verify.sh`
+  vert : **215 passés, 1 ignoré**, build **70 modules**. Voir `MAIL.md` §5.22.
+- **Prochain lot : T20 (suite — tranche B)** alias/identités, accusés de lecture (MDN),
+  catégories, traduction ; intégrations externes en « dépendance ouverte ».
 
 ### Règles du dépôt (AGENTS.md) — à respecter strictement
 
