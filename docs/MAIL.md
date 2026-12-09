@@ -1135,15 +1135,54 @@ format strict du contrat (`{ "rules": [ … ] }`) ; **Importer** relit un tel fi
 règles de l'éditeur (rien n'est envoyé au serveur avant « Enregistrer ») et refuse sans rien changer
 un fichier hors format. Le fichier exporté est donc réimportable tel quel sur une autre adresse.
 
-#### Dépendances ouvertes (non engagées dans cette tranche)
+#### Dépendances ouvertes et fonctions restantes
 
-- **Délégation / boîtes partagées** : Stalwart 1.2.4 n'expose pas `mail:share` → à statuer.
-- **Alias / identités multiples**, **accusés de lecture (MDN)**, **catégories**, **traduction** :
-  non engagés (relèvent d'une tranche B ou d'un arbitrage).
-- **Integrations externes** (Drive/Chat/Meet) : hors pile, `dépendance ouverte`.
+Le **registre individuel** de ces fonctions (statut, écart avec Gmail) et les **spécifications des
+intégrations externes** figurent au **§5.23**.
 
 Vérification : `npm run build` (seule vérification front) ; côté API, 3 tests d'intégration et
 l'extension du parseur (`test_mail_search.py`).
+
+### 5.23 Registre des fonctions restantes et intégrations externes (T20)
+
+Le cahier T20 (« À vérifier ») demande **un statut individuel par fonction** et, pour les
+intégrations externes, leurs **spécifications** (service requis, autorisations, données échangées,
+mode de révocation, limites observables). Aucune des fonctions ci-dessous n'est **branchée** : le
+produit livré ne présente donc **aucun contrôle mort** (seuls les boutons réellement opérants sont
+affichés). Base **gelée** intacte.
+
+#### Fonctions Gmail encore découvertes — statut
+
+| Fonction | Réalisable sur la pile ? | Statut | Motif / écart |
+|---|---|---|---|
+| Alias / identités multiples (envoyer « en tant que » une autre adresse) | non en l'état | dépendance ouverte | `Identity/get` (lot 3) expose les identités **existantes** ; **créer** un alias « send as » relève de la configuration serveur (administrateur/domaine), pas de l'API messagerie. T16 a livré nom/couleur/signature **par adresse existante** |
+| Catégories (onglets Primaire / Social / Promotions / Mises à jour / Forums) | oui (mots-clés JMAP) | à faire | réalisable comme l'importance (`$important`), via des mots-clés `$category-*` et un filtrage `Email/query` ; **non engagé** (relève d'un arbitrage tranche B), aucune UI livrée |
+| Accusés de lecture (MDN) | à confirmer | dépendance ouverte | la session Stalwart 1.2.4 **annonce** `urn:ietf:params:jmap:mdn`, mais aucune route d'implémentation n'est engagée dans ce lot ; le comportement réel (demande, émission, journal) reste **à confirmer** avant tout engagement |
+| Délégation / boîtes partagées | non | dépendance ouverte | Stalwart 1.2.4 n'expose pas `mail:share` (§2) |
+| Traduction | non (service externe) | dépendance ouverte | requiert un moteur tiers → voir « Intégrations externes » |
+| Modèles de réponse | oui | livré (T17) | déjà livré (tranche D, §5.18) ; rappel du cahier T20 |
+| Transfert en pièce jointe · Télécharger l'original · Import / export de filtres · Notifications bureau · Importance · Recherche avancée restante | oui | livré (tranche A) | voir §5.22 |
+
+#### Intégrations externes — spécifications (dépendance ouverte)
+
+Toutes **hors pile** : aucun adaptateur n'est branché, aucun contrôle n'est présenté dans le
+produit. Chaque ligne fixe le **service requis**, les **autorisations**, les **données échangées**,
+le **mode de révocation** et les **limites observables**, pour décision produit ultérieure [14].
+
+| Intégration | Service requis | Autorisations | Données échangées | Révocation | Limites observables |
+|---|---|---|---|---|---|
+| Contacts externes | API People (Google) / CardDAV | OAuth 2.0, portée contacts (lecture, ou lecture-écriture) | noms, adresses, photos — pour l'autocomplétion des destinataires | révocation du jeton OAuth chez le fournisseur + purge du cache local | quota et latence de l'API ; correspondance partielle ; les suggestions restent, sans intégration, **bornées à l'organisation** (§5.18) |
+| Agenda et invitations | API Calendar (Google) / CalDAV + iTIP/iMIP | OAuth 2.0, portée agenda ; envoi d'invitations via le relais | événements (date, participants, RSVP) | révocation OAuth ; une invitation déjà remise chez le destinataire **n'est pas rappelable** | fuseaux et récurrences ; fusion des réponses ; la capacité `calendars` est **annoncée** mais non branchée par la pile |
+| Fichiers Drive | API Drive (Google) | OAuth 2.0, portée Drive (fichier ou dossier) | dépôt d'une pièce jointe vers Drive, insertion d'un **lien de partage** à la place de l'octet | révocation OAuth ; retrait du partage côté Drive (l'octet déjà copié chez le destinataire ne revient pas) | taille de fichier, quotas, permissions de partage ; la pièce jointe classique (T12) reste le chemin **livré** |
+| Chat / Meet | API Chat / Meet (Google) | OAuth 2.0, portées Chat/Meet | message de chat depuis un fil, création d'un lien de réunion | révocation OAuth | disponibilité selon l'édition Workspace ; hors périmètre messagerie |
+| Tâches | API Tasks (Google) | OAuth 2.0, portée tasks | création d'une tâche à partir d'un message | révocation OAuth | synchronisation bidirectionnelle non couverte |
+| Rédaction / réponse assistée | modèle génératif externe (LLM) | clé d'API / OAuth du fournisseur ; **envoi du contenu du message** au service | corps du message (et contexte du fil) transmis pour générer une proposition | retrait de la clé ; le contenu déjà transmis **n'est pas rappelable** | confidentialité : le contenu sort du périmètre produit ; qualité et coût variables ; **jamais activé par défaut** |
+| Publipostage | service d'envoi en masse (SMTP/API) | identifiants du relais ; **consentement** des destinataires | liste de destinataires + corps personnalisé | arrêt de la campagne ; désabonnement côté destinataire | débit du relais, conformité (RGPD / anti-spam), réputation d'expédition ; distinct de l'envoi unitaire **idempotent** (T13) |
+| Mode confidentiel | politique d'accès **côté destinataire** (service tiers) | n/a (repose sur un service tiers) | message à accès restreint (expiration, code) | — | exige une **vraie** politique d'accès et de révocation **testée chez le destinataire** ; sans cela, un bouton « confidentiel » ne peut pas être présenté honnêtement |
+
+**Décision produit en attente** pour l'ensemble : **brancher** (adaptateur + test de bout en bout
+sur compte autorisé) ou **retirer** de la cible. Tant qu'aucune n'est branchée, **aucun contrôle**
+ne les expose.
 
 ## 6. Matrice de suivi
 
@@ -1190,8 +1229,12 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Transférer en pièce jointe | [1] | Joindre le message d'origine (`.eml`) à une nouvelle composition | `POST /mail/attachments` + `POST /mail/send` | T20 | livré | l'octet-source est déposé comme une pièce jointe ordinaire (objet `Fwd:`, corps vide) — même chemin d'envoi que les autres pièces |
 | Notifications bureau | [13] | Alerte à l'arrivée de nouveaux messages | client (`Notification` API) | T20 | livré | **opt-in** (autorisation à l'activation), alerte sur les fils non lus **réellement nouveaux** de la portée affichée ; **écart** : pas de push VAPID Stalwart → l'onglet doit rester ouvert (§5.22) |
 | Import / export de filtres | [11] | Exporter puis réimporter les règles | client (`{ "rules": […] }`) | T20 | livré | export `.json` du format du contrat, import **remplaçant l'éditeur** (envoi serveur seulement au « Enregistrer »), fichier hors format refusé sans changement (§5.22) |
-| Délégation / boîtes partagées | [2] | — | — | T20 | dépendance ouverte | Stalwart 1.2.4 n'expose pas `mail:share` ; à statuer (§5.22) |
-| Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
+| Alias / identités multiples | [8] | Envoyer « en tant que » une autre adresse | — | T20 | dépendance ouverte | `Identity/get` n'expose que les identités **existantes** ; créer un alias relève de la configuration serveur (administrateur/domaine), pas de l'API messagerie (§5.23) |
+| Catégories | [2] | Onglets Primaire / Social / Promotions / Mises à jour / Forums, classement | `POST /mail/messages/actions` (`$category-*`) | T20 | à faire | réalisable en mots-clés JMAP comme l'importance ; **non engagé** (arbitrage tranche B), aucune UI livrée (§5.23) |
+| Accusés de lecture (MDN) | [8] | Demander / honorer un accusé de lecture | `urn:ietf:params:jmap:mdn` | T20 | dépendance ouverte | capacité **annoncée** par Stalwart 1.2.4 mais non engagée ; comportement réel (demande, émission, journal) à confirmer (§5.23) |
+| Traduction | [14] | Traduire un message reçu | service externe | T20 | dépendance ouverte | hors pile, moteur tiers requis (voir intégrations externes, §5.23) |
+| Délégation / boîtes partagées | [2] | — | — | T20 | dépendance ouverte | Stalwart 1.2.4 n'expose pas `mail:share` ; à statuer (§5.23) |
+| Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile ; spécifications détaillées et décision produit en attente (§5.23) |
 
 ## 7. Commandes
 
@@ -1437,4 +1480,14 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   alias/identités, MDN, catégories, traduction, intégrations externes. Tests : `test_mail_search.py`
   étendu (`older_than`/`newer_than`) + 3 intégration `test_mail.py`. `npm run build` vert (**70
   modules**), `./scripts/verify.sh` → **215 passés, 1 ignoré**.
+- **2026-12-09 (T20 — clôture)** : **registre + spécifications** (§5.23), documentation seule,
+  **base gelée** intacte, aucune route ni migration. Registre **individuel par fonction** pour les
+  fonctions Gmail encore découvertes : alias / identités multiples et accusés de lecture (MDN) en
+  **dépendance ouverte** (`Identity/get` n'expose que les identités existantes ; MDN annoncé mais
+  non engagé), catégories en **à faire** (réalisables en mots-clés JMAP `$category-*`, non
+  engagées), traduction en dépendance ouverte ; modèles rappelés **livrés** (T17). **Spécifications
+  des intégrations externes** (contacts, agenda et invitations, Drive, Chat/Meet, tâches, rédaction
+  assistée, publipostage, mode confidentiel) avec service requis, autorisations, données échangées,
+  mode de révocation et limites observables. Produit livré : **aucun contrôle mort** (seuls les
+  boutons réellement opérants sont présentés). `./scripts/verify.sh` → **215 passés, 1 ignoré**.
 
