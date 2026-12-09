@@ -5,7 +5,7 @@ suivi demandée, la référence fonctionnelle Gmail, l'état du contrat API v1 e
 constatés. Les détails de mise en œuvre restent dans le code et les tests.
 
 - Branche : `feat/lots-3-4-jmap-pdf`
-- Dernière mise à jour : 2026-12-08
+- Dernière mise à jour : 2026-12-09
 
 ## 0. Rattachement aux lots
 
@@ -1216,8 +1216,8 @@ méthode, **chemin** de l'URL (jamais la requête ni les en-têtes), **résultat
 
 > Pagination serveur et « aucun appel par ligne » (§T21) sont **déjà** en place : `PAGE_SIZE = 30`,
 > un seul `GET /mail/threads?...page=N&limit=30` par page, sans requête par ligne — confirmé par le
-> harnais de performance (tranche B, §5.25). Les vérifications de droits/cache restent à livrer
-> (tranche C, §5.26).
+> harnais de performance (tranche B, §5.25). Droits, portée des blobs, purge de cache et diagnostic
+> sont livrés (tranche C, §5.26).
 
 ### 5.25 Harnais de performance et budget (T21, tranche B)
 
@@ -1260,7 +1260,91 @@ nombre : la limite de débit de Stalwart n'est pas confondue avec la latence de 
 
 > Résultat de référence (10 000 messages, 60 itérations) : p95 ≈ 40–55 ms par opération, **1
 > appel API** partout, **6 appels JMAP** par page — sous budget (p95 ≤ 1500–2000 ms). Les
-> vérifications de droits, la portée des blobs et la purge de cache relèvent de la tranche C.
+> vérifications de droits, la portée des blobs et la purge de cache sont livrées (tranche C,
+> §5.26).
+
+### 5.26 Droits, portée des blobs, purge de cache et diagnostic (T21, tranche C)
+
+La tranche C clôt T21 : elle **revérifie** les droits et la portée des données, **documente le
+diagnostic** d'une boîte indisponible et d'un envoi incertain (« À faire »), et consigne la
+**relecture finale du diff** (« À vérifier »).
+
+#### Droits — rôle, organisation, boîte
+
+- **Rôle admin / client** : `require_admin` (`deps.py`) réserve `/api/admin/*`, l'agrégat
+  multi-organisations (`/api/analytics/summary`) et l'export CSV au rôle `admin` ; un porteur
+  client reçoit **403** (`test_non_admin_forbidden`, `test_export_csv_is_admin_only`).
+  L'impersonation (`POST /api/admin/impersonate/{org_id}`) émet un **JWT temporaire** portant
+  `org_id` + `impersonating` : `get_current_user` recale l'**organisation**, jamais le rôle
+  (`test_impersonate_scopes_token`).
+- **Portée organisation / boîte** : `MailRepository` est construit sur l'`org_id` du jeton ; toute
+  lecture (`list`) et mutation (`update_settings`) filtre sur `(id, org_id)`. Une boîte d'une autre
+  organisation est **introuvable** (404), sans distinguer « inexistante » de « hors périmètre »
+  (`test_repository_list_is_scoped_to_organization`,
+  `test_repository_update_settings_rejects_foreign_mailbox`,
+  `test_mailbox_outside_organization_is_invisible`,
+  `test_routes_bind_the_repository_to_the_token_organization`). Un sélecteur contradictoire
+  (`mailbox_id` **et** `x-mailbox-id` divergents) est refusé (**422**,
+  `test_mailbox_selector_rejects_contradictory_scope`) ; un jeton **sans organisation** est refusé
+  (**403**, `test_get_repository_requires_an_organization`).
+
+#### Portée des pièces jointes (référence signée)
+
+`attachment_ref` scelle en **HMAC-SHA256** (`_attachment_key`, dérivée de `MAIL_CREDENTIALS_KEY`)
+la liste `[mailbox_id, blob_id, nom, type, taille]`. À la résolution (`resolve_attachment`) :
+
+- le **sceau** est revérifié (`hmac.compare_digest`) : une charge utile modifiée sans resigner est
+  **refusée** (**422**, `test_tampered_attachment_reference_is_rejected`) ;
+- le `mailbox_id` **scellé** est comparé au sélecteur : une référence émise pour une boîte ne lit
+  jamais le blob depuis une autre (**404**, `test_attachment_reference_is_bound_to_its_mailbox`).
+
+Nom, type et taille sont donc **non falsifiables** par le client. L'identifiant JMAP brut reste
+accepté, mais **sans taille** et rattaché au sélecteur courant.
+
+#### Purge du cache (front)
+
+`purgeUser(userId)` (`lib/offline.js`) efface **cache et file** de l'utilisateur, en mémoire comme
+dans IndexedDB. Il est déclenché à la **déconnexion** (`AuthProvider.logout`, avec
+`forgetSyncStates`) et quand le mode hors connexion est **désactivé** ou l'appareil passé en
+**partagé** (`MailProvider`, effet de session). Aucune donnée d'un utilisateur ne survit à sa
+session.
+
+#### Diagnostic — boîte indisponible
+
+Symptôme : une adresse (ou toutes) ne répond pas ; en vue unifiée la liste signale un
+`unavailable[]`, en mono-boîte l'appel échoue.
+
+1. `docker compose ps` : le service `stalwart` répond-il `healthy` ?
+2. `docker compose logs api --no-color | grep ' outcome='` (§5.24) : filtrer sur
+   `outcome=unavailable` (session JMAP injoignable) ou `outcome=timeout` (délai) ; le chemin
+   (`/jmap/session`, `/jmap/`) et la durée bornent la cause.
+3. `outcome=authentication` / `forbidden` ⇒ identifiants de la boîte (Fernet) ou droits Stalwart —
+   **pas** une panne réseau : ne pas rejouer en boucle.
+4. `outcome=rateLimit` (API **503**) ⇒ **débit** : espacer et rejouer plus tard, ne pas confondre
+   avec une panne.
+5. La liste unifiée **isole** l'échec par adresse (les autres restent lisibles) ; « Réessayer »
+   relance la seule adresse fautive.
+
+#### Diagnostic — envoi incertain
+
+Symptôme : `POST /mail/send` répond **202 `uncertain`** (réponse perdue, timeout ou 5xx alors que
+l'acceptation est possible). Le message et sa **trace** (`client_key` + `Message-ID`) restent en
+place.
+
+1. Ne **jamais** renvoyer à l'aveugle : une seconde remise créerait un doublon.
+2. `POST /mail/send` avec la **même** `client_key` **réconcilie** (verrou advisory par intention) :
+   le serveur recherche la trace avant toute resoumission. Le front « Revérifier l'envoi » rejoue
+   cette même intention (§5.12).
+3. `accepted` (201) = accepté par le serveur, **pas** livré ; un rejet ultérieur du relais (DSN)
+   arrive en rebond dans la boîte, hors de la réponse HTTP.
+
+#### Relecture finale du diff
+
+Le diff T21 (tranches A–C) est relu : **aucune** route ni migration ajoutée (**base gelée**
+intacte), **aucune dépendance** nouvelle, pas de duplication introduite (le regroupement des
+écritures de seed et le rejeu 503 sont chacun centralisés : `_email_set`, `_retry`/`measure`).
+Code mort retiré : les opérations du harnais (`op_*`) ne portent plus que les paramètres
+réellement utilisés.
 
 ## 6. Matrice de suivi
 
@@ -1593,4 +1677,15 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   les `503` (serveur occupé). Référence : 10 000 messages, p95 ≈ 40–55 ms/opération, **1 appel API**
   et **6 appels JMAP** par page, sous budget. Tests : `test_bulk_seed_groups_creations` ajouté.
   `./scripts/verify.sh` → **218 passés, 1 ignoré**.
+- **2026-12-09 (T21 — tranche C)** : droits, portée des blobs, purge de cache et diagnostic
+  (§5.26), **T21 clos**. **Aucune route ni migration** (**base gelée** intacte). **Revue** des
+  droits (rôle `admin`/client 403, org/boîte bornées, sélecteur contradictoire 422, impersonation
+  qui recale l'organisation sans le rôle), de la portée des pièces jointes (référence HMAC-SHA256
+  scellant `[mailbox_id, blob_id, nom, type, taille]`) et de la purge de cache front
+  (`purgeUser` à la déconnexion / désactivation / appareil partagé). **Test ajouté** :
+  `test_tampered_attachment_reference_is_rejected` (charge utile modifiée sans resigner ⇒ **422**).
+  **Diagnostic documenté** : boîte indisponible (filtrer les journaux sur `outcome=`) et envoi
+  incertain (`202 uncertain`, réconciliation par `client_key`, pas de remise aveugle). **Relecture
+  finale du diff** : paramètres morts retirés des `op_*` de `perf.py`, aucune dépendance nouvelle.
+  `./scripts/verify.sh` → **219 passés, 1 ignoré**.
 

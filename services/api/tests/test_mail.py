@@ -1062,6 +1062,26 @@ def test_attachment_reference_is_bound_to_its_mailbox(mail_app):
         asyncio.run(http.aclose())
 
 
+def test_tampered_attachment_reference_is_rejected(mail_app):
+    """Modifier la charge utile sans resigner casse le sceau HMAC : référence invalide (422)."""
+    http = httpx.AsyncClient(transport=jmap_transport())
+    context = MailContext(FakeMailRepository(mailbox_rows()), http)
+    try:
+        reference = context.attachment_ref(1, "b1", "devis.pdf", "application/pdf", 45120)
+        _, tag = reference.split(".")
+        forged_payload = json.dumps(
+            [2, "b1", "devis.pdf", "application/pdf", 45120],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        forged = f"{base64.urlsafe_b64encode(forged_payload).rstrip(b'=').decode('ascii')}.{tag}"
+        with pytest.raises(HTTPException) as excinfo:
+            context.resolve_attachment(forged, "all")
+        assert excinfo.value.status_code == 422
+    finally:
+        asyncio.run(http.aclose())
+
+
 def test_routes_bind_the_repository_to_the_token_organization(monkeypatch):
     """Bout en bout HTTP : le dépôt réel est construit depuis l'organisation du jeton."""
     monkeypatch.setenv("MAIL_CREDENTIALS_KEY", FERNET_KEY.decode("ascii"))
