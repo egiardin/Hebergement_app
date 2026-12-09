@@ -957,6 +957,39 @@ Vérification : `pytest services/api/tests/test_mail.py -k vacation` (**8 tests*
 Vérification : `pytest services/api/tests/test_mail.py -k "block or build_script or filters"` ;
 `npm run build`.
 
+### 5.19 Synchronisation, reconnexion (T18 — tranche A)
+
+#### Fraîcheur des vues — états JMAP + push
+
+- **Types suivis** : `Mailbox` (dossiers, libellés, compteurs), `Email` (messages et mots-clés
+  étoile/lu), `Thread` (fils) et `EmailSubmission` (envois retenus). Un état se lit **à vide**
+  (`Foo/get` à `ids: []`) : connaître l'état ne charge aucun objet.
+- **Rattrapage** : le client mémorise ses états (`localStorage`, clé `pierre.workspace.sync`,
+  **par utilisateur puis par adresse**) et demande `POST /mail/sync/changes` au réveil. Le serveur
+  répond `states` (nouveaux états), `changed` (types ayant bougé) et `resync` (types **trop
+  anciens** : `cannotCalculateChanges` ⇒ rechargement complet de la vue). Un type absent du body est
+  **amorcé** : le premier appel ne rafraîchit rien.
+- **Push natif** : `GET /mail/sync/events` relaie le flux `eventSourceUrl` de Stalwart (SSE,
+  RFC 8620 §7.3). Le navigateur s'abonne en **`fetch`** (le jeton voyage dans l'en-tête
+  `Authorization`, qu'`EventSource` ne permet pas de poser). Le relais ne transmet que les **types
+  suivis**, sous forme `data: {"changed": {...}}` ; les `ping` du serveur deviennent des
+  commentaires de maintien.
+
+#### Reconnexion et repli
+
+- **Réveils** : au retour au premier plan (`focus`), à la reconnexion réseau (`online`), au
+  changement de visibilité et par **sondage de secours toutes les 30 s**, le client lance le **même
+  rattrapage**. Flux coupé, proxy sans SSE ou boîte sans `eventSourceUrl` (**503**
+  `pushUnavailable`) : le sondage prend le relais, sans intervention.
+- **Un seul rattrapage à la fois** (verrou client) : push, réveil et sondage ne s'empilent pas.
+- **Vue unifiée** : chaque adresse est interrogée séparément (la synchronisation est **mono-boîte**).
+
+Écart avec Gmail (assumé) : SSE natif Stalwart uniquement (pas de canal de push binaire
+sélectionnable) ; le **mode hors connexion** (cache local, file d'actions, indicateur « local /
+en attente réseau ») est la **tranche B**, non livrée dans ce lot.
+
+Vérification : `pytest services/api/tests/test_mail.py -k sync` ; `npm run build`.
+
 ## 6. Matrice de suivi
 
 Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
@@ -992,6 +1025,7 @@ Statuts : `livré` · `partiel` · `à faire` · `dépendance ouverte`.
 | Modèles de réponse | [11] | Modèle inséré dans une rédaction puis modifiable | client (`localStorage`, par `user.id`) | T17 | livré | gestion dans **Réglages** (nom/objet/corps), insertion **au curseur** depuis la rédaction (objet repris, corps éditable) ; **client** comme les préférences (base gelée) → ne suit pas d'un poste à l'autre |
 | Suggestions de destinataires | [11] | Suggestions limitées au périmètre autorisé | client (données `accounts` + `threads` déjà chargées) | T17 | livré | **adresses de l'organisation + correspondants récents** uniquement, jamais d'adresse extérieure arbitraire ; la saisie libre reste toujours possible |
 | Répondeur d'absence | [11] | Activation serveur, dates bornées, anti-boucle, désactivation | `VacationResponse/get\|set` | T17 | livré | singleton **natif** Stalwart (RFC 9073), **mono-boîte**, bornes optionnelles en UTC (fuseau explicite exigé), désactivation effaçant bornes + message ; **anti-boucle natif** (RFC 3834, aucune réponse à `Auto-Submitted: auto-replied`) ; base gelée intacte |
+| Synchronisation / reconnexion | cahier §T18 | Vue rafraîchie après un changement venu d'ailleurs, sans rechargement inutile ; resynchronisation complète si l'état est trop ancien | états JMAP + `GET /mail/sync/state` · `POST /mail/sync/changes` · `GET /mail/sync/events` | T18 | livré | **tranche A livrée** : rattrapage par états (`Mailbox`/`Email`/`Thread`/`EmailSubmission`), push **SSE natif** relayé (jeton en en-tête → `fetch`, jamais `EventSource`), **repli sondage 30 s** + réveils `focus`/`online`/visibilité, **reset complet** sur `cannotCalculateChanges`, isolation **par adresse**, états **locaux par utilisateur** ; **mode hors connexion** (cache, file d'actions) = **tranche B**, à venir |
 | Raccourcis clavier | [12] | Navigation, composer, archiver, annuler | client | T19 | à faire | — |
 | Functions Google (Drive, Chat, Meet…) | [14] | — | — | T20 | dépendance ouverte | hors pile, à statuer |
 
@@ -1177,4 +1211,18 @@ Comptes de test du jeu de données : `admin@pierre-ai.fr` / `admin1234` (admin),
   suggestions de destinataires **bornées** (adresses de l'organisation + correspondants récents,
   `lib/recipients.js`). Tests : 7 intégration blocage (`test_mail.py`), transport Sieve simulé ;
   `npm run build` vert.
+- **2026-12-09 (T18 — tranche A)** : synchronisation et reconnexion (§5.19). **Backend** : `jmap_client`
+  expose les **états JMAP** (`Foo/get` à `ids: []`) et le **rattrapage** (`Foo/changes`), un état trop
+  ancien (`cannotCalculateChanges`) étant signalé pour **reset complet** ; `event_source_url` +
+  `stream_events` relaient le flux `eventSourceUrl` (SSE, RFC 8620 §7.3). `routers/mail.py` :
+  `GET /mail/sync/state`, `POST /mail/sync/changes`, `GET /mail/sync/events` (**503**
+  `pushUnavailable` si la boîte n'annonce pas de flux ; **422** en vue unifiée). **Front** :
+  `lib/sync.js` (états en `localStorage`, clé `pierre.workspace.sync`, **par utilisateur puis par
+  adresse**) ; `MailProvider` — `reconcileScope` (rattrapage **mono-boîte**, un appel par adresse en
+  vue unifiée, rechargement conditionnel des dossiers et des fils), **push** lu en `fetch` avec jeton
+  en en-tête (`getReader`, découpe des trames `\n\n`), **réveils** `focus`/`online`/visibilité +
+  **sondage 30 s**, verrou anti-empilement. **Aucune migration** (**base gelée** intacte). Docs :
+  `API_CONTRACT.md` §5, `MAIL.md` §5.19/§6. Tests : 8 intégration (`test_mail.py`, transport SSE
+  simulé) → suite API 204 passés, 1 ignoré ; `npm run build` vert (66 modules). Mode hors connexion
+  (**tranche B**) à venir.
 

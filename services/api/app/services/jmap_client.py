@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Mapping
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -18,6 +18,12 @@ SUBMISSION = "urn:ietf:params:jmap:submission"
 SIEVE = "urn:ietf:params:jmap:sieve"
 # Répondeur d'absence (T17) : singleton `VacationResponse` (RFC 9073).
 VACATION = "urn:ietf:params:jmap:vacationresponse"
+
+# Synchronisation (T18) : types JMAP suivis pour la fraîcheur des vues. `Mailbox`
+# porte dossiers, libellés et compteurs ; `Email` les messages et mots-clés
+# (étoile, lu) ; `Thread` les fils ; `EmailSubmission` les envois retenus. L'ordre
+# est stable pour que les états se comparent d'un appel à l'autre.
+SYNC_TYPES = ("Mailbox", "Email", "Thread", "EmailSubmission")
 
 logger = logging.getLogger(__name__)
 
@@ -782,3 +788,107 @@ class JMAPClient:
             vacation=True,
         )
         self._set_item(result, "updated", "singleton")
+
+    # --- Synchronisation (T18) : états JMAP, rattrapage et push ------------- #
+
+    async def _state(self, type_name: str) -> str:
+        """État courant d'un type (`Foo/get` à liste vide : aucun objet chargé)."""
+        result, _ = await self._call(
+            f"{type_name}/get",
+            {"ids": []},
+            submission=type_name == "EmailSubmission",
+        )
+        state = result.get("state")
+        if not isinstance(state, str) or not state:
+            raise JMAPError("invalidResponse", uncertain=True)
+        return state
+
+    async def states(self) -> dict[str, str]:
+        """États JMAP courants des types suivis : point de départ du rattrapage."""
+        return {name: await self._state(name) for name in SYNC_TYPES}
+
+    async def changes(self, since: Mapping[str, str]) -> dict[str, Any]:
+        """Rattrapage par états : interroge `Foo/changes` pour chaque type suivi.
+
+        Renvoie `states` (nouveaux états à mémoriser par le client), `changed`
+        (types ayant bougé depuis `since`) et `resync` (types dont l'état est trop
+        ancien — `cannotCalculateChanges` : le client doit alors recharger la vue
+        entière). Un type absent de `since` est simplement **amorcé**, sans
+        changement signalé : le premier appel n'entraîne aucun rafraîchissement.
+        """
+        states: dict[str, str] = {}
+        changed: dict[str, bool] = {}
+        resync: list[str] = []
+        for name in SYNC_TYPES:
+            old = since.get(name)
+            if not isinstance(old, str) or not old:
+                states[name] = await self._state(name)
+                changed[name] = False
+                continue
+            try:
+                result, _ = await self._call(
+                    f"{name}/changes",
+                    {"sinceState": old},
+                    submission=name == "EmailSubmission",
+                )
+            except JMAPError as exc:
+                if exc.kind != "cannotCalculateChanges":
+                    raise
+                resync.append(name)
+                states[name] = await self._state(name)
+                changed[name] = True
+                continue
+            new_state = result.get("newState")
+            if not isinstance(new_state, str) or not new_state:
+                raise JMAPError("invalidResponse", uncertain=True)
+            states[name] = new_state
+            changed[name] = bool(
+                result.get("created")
+                or result.get("updated")
+                or result.get("destroyed")
+                or result.get("hasMoreChanges")
+            )
+        return {"states": states, "changed": changed, "resync": resync}
+
+    async def event_source_url(self, types: list[str], *, ping: int = 10) -> str:
+        """URL du flux d'événements du serveur (`eventSourceUrl`, RFC 8620 §7.3)."""
+        session = await self.session()
+        template = session.get("eventSourceUrl")
+        if not isinstance(template, str) or not template:
+            raise JMAPError("pushUnavailable")
+        return self._url(
+            template, types=",".join(types), closeafter="no", ping=str(ping)
+        )
+
+    async def stream_events(self, url: str) -> AsyncIterable[tuple[str, str]]:
+        """Flux d'événements SSE depuis `url` : rend `(event, data)` au fil de l'eau.
+
+        `url` provient de `event_source_url` (vérifiée en amont : une boîte sans
+        `eventSourceUrl` échoue avant l'ouverture du flux). `event` vaut `state`
+        (changement d'état), `ping` (battement de maintien) ou `close`. Le flux HTTP
+        est **refermé** dès que l'appelant quitte le générateur.
+        """
+        response = await self._request(
+            "GET", url, stream=True, headers={"Accept": "text/event-stream"}
+        )
+        try:
+            event: str | None = None
+            data: list[str] = []
+            async for raw in response.aiter_lines():
+                line = raw.rstrip("\r")
+                if not line:
+                    if data:
+                        yield event or "message", "\n".join(data)
+                    event, data = None, []
+                    continue
+                if line.startswith(":"):
+                    continue
+                field, _, value = line.partition(":")
+                if value.startswith(" "):
+                    value = value[1:]
+                if field == "event":
+                    event = value
+                elif field == "data":
+                    data.append(value)
+        finally:
+            await response.aclose()

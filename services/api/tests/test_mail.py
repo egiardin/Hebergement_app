@@ -41,6 +41,10 @@ SESSION = {
     "apiUrl": "https://localhost:8443/jmap/",
     "uploadUrl": "https://localhost:8443/jmap/upload/{accountId}/",
     "downloadUrl": "https://localhost:8443/jmap/download/{accountId}/{blobId}/{name}?accept={type}",
+    "eventSourceUrl": (
+        "https://localhost:8443/jmap/eventsource/"
+        "?types={types}&closeafter={closeafter}&ping={ping}"
+    ),
 }
 
 FOLDERS = [
@@ -574,6 +578,21 @@ def sieve_set_result(store: list[dict], arguments: dict, seq: list[int]) -> dict
     return result
 
 
+# Synchronisation (T18) : états simulés par type JMAP. `SYNC_STATES` est l'état
+# courant (`Foo/get`), `SYNC_NEXT` celui qu'annonce `Foo/changes` ; `Email` bouge
+# par défaut. Le corps SSE porte un type suivi (`Email`, `Mailbox`), un type
+# inconnu (`Foo`, à filtrer) et un événement `ping` (commentaire de maintien).
+SYNC_STATES = {"Mailbox": "mb1", "Email": "e1", "Thread": "t1", "EmailSubmission": "s1"}
+SYNC_NEXT = {"Mailbox": "mb2", "Email": "e2", "Thread": "t2", "EmailSubmission": "s2"}
+EVENTS_BODY = (
+    ": écoute\n\n"
+    "event: state\n"
+    'data: {"@type":"StateChange","changed":{"c":{"Email":"e2","Mailbox":"mb2","Foo":"x"}}}\n\n'
+    "event: ping\n"
+    "data: {}\n\n"
+)
+
+
 def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = None,
                    records: list | None = None,
                    labels: dict[str, list[dict]] | None = None,
@@ -582,7 +601,9 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
                    submission_state: dict[str, list[dict]] | None = None,
                    sieve_state: dict[str, list[dict]] | None = None,
                    vacation_state: dict[str, dict] | None = None,
-                   cannot_unsend: bool = False) -> httpx.MockTransport:
+                   cannot_unsend: bool = False,
+                   resync_types: set[str] | None = None,
+                   push: bool = True) -> httpx.MockTransport:
     """Transport JMAP simulé et *état* par boîte (`store`), routé par principal.
 
     `failing` nomme les adresses injoignables : leurs requêtes lèvent une erreur
@@ -598,6 +619,9 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     `sieve_state` porte les scripts Sieve mutables par boîte (T17), avec leurs
     blobs en mémoire pour l'aller-retour `upload`/`download`.
     `vacation_state` porte le singleton `VacationResponse` mutable par boîte (T17).
+    `resync_types` fait répondre `cannotCalculateChanges` au `Foo/changes` d'un
+    type (état trop ancien, T18) ; `push` retiré de la session ⇒ pas de flux
+    d'événements (`eventSourceUrl` absent), pour éprouver le repli en sondage.
     """
     log = records if records is not None else []
     failing = failing or set()
@@ -605,6 +629,10 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
     state = submission_state if submission_state is not None else {}
     scripts = sieve_state if sieve_state is not None else {}
     vacations = vacation_state if vacation_state is not None else {}
+    resync = resync_types or set()
+    session = SESSION if push else {
+        key: value for key, value in SESSION.items() if key != "eventSourceUrl"
+    }
     blobs: dict[str, str] = {}
     seq = [0]
     email_seq = [0]
@@ -613,11 +641,16 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
 
     def handler(request: httpx.Request) -> httpx.Response:
         log.append(request)
+        if "/eventsource/" in request.url.path:
+            return httpx.Response(
+                200, content=EVENTS_BODY.encode("utf-8"),
+                headers={"content-type": "text/event-stream"},
+            )
         if "/download/" in request.url.path:
             blob_id = request.url.path.split("/download/", 1)[1].split("/")[1]
             return httpx.Response(200, content=blobs.get(blob_id, "").encode("utf-8"))
         if request.method == "GET":
-            return httpx.Response(200, json=SESSION)
+            return httpx.Response(200, json=session)
         principal = basic_principal(request)
         if principal in failing:
             raise httpx.ConnectError("boîte injoignable", request=request)
@@ -634,6 +667,23 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
         payload = json.loads(request.content)
         method, arguments, _ = payload["methodCalls"][0]
         messages = store.get(principal, [])
+        if method.endswith("/changes"):
+            type_name = method.split("/", 1)[0]
+            if type_name in resync:
+                return jmap_ok("error", {"type": "cannotCalculateChanges"})
+            result = {
+                "accountId": "c",
+                "oldState": SYNC_STATES.get(type_name, "s1"),
+                "newState": SYNC_NEXT.get(type_name, "s2"),
+                "hasMoreChanges": False,
+            }
+            if type_name == "Email":
+                result["updated"] = ["m1"]
+            else:
+                result["created"] = []
+                result["updated"] = []
+                result["destroyed"] = []
+            return jmap_ok(method, result)
         if method == "SieveScript/get":
             listing = [
                 {key: item.get(key) for key in ("id", "name", "blobId", "isActive")}
@@ -678,7 +728,9 @@ def mail_transport(store: dict[str, list[dict]], *, failing: set[str] | None = N
             })
         if method == "Mailbox/get":
             listing = mailbox_list(messages) + labels.get(principal, [])
-            return jmap_ok("Mailbox/get", {"accountId": "c", "list": listing})
+            return jmap_ok("Mailbox/get", {
+                "accountId": "c", "list": listing, "state": SYNC_STATES["Mailbox"],
+            })
         if method == "Mailbox/set":
             result = mailbox_set_result(
                 labels.setdefault(principal, []), messages, seq, arguments
@@ -3331,4 +3383,99 @@ def test_vacation_is_isolated_per_mailbox(mail_app):
     ).json()["vacation"]["is_enabled"] is False
     assert CONTACT in vacation_state
     assert RESERVATIONS not in vacation_state
+
+
+# --- T18 : synchronisation, reconnexion (états JMAP et push) ------------------
+
+
+def test_sync_state_returns_tracked_types(mail_app):
+    """`/sync/state` expose un état par type suivi : point de départ du rattrapage."""
+    client = mail_app.install(mail_transport({}))
+    response = client.get("/api/mail/sync/state", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    states = response.json()["states"]
+    assert set(states) == {"Mailbox", "Email", "Thread", "EmailSubmission"}
+    assert all(isinstance(value, str) and value for value in states.values())
+
+
+def test_sync_state_requires_a_single_mailbox(mail_app):
+    """La synchronisation est propre à une adresse : la vue unifiée est refusée."""
+    client = mail_app.install(mail_transport({}))
+    assert client.get("/api/mail/sync/state").status_code == 422
+    assert client.get(
+        "/api/mail/sync/state", params={"mailbox_id": "all"}
+    ).status_code == 422
+
+
+def test_sync_changes_reports_moved_type(mail_app):
+    """Un type ayant bougé est signalé ; les états neufs sont renvoyés au client."""
+    client = mail_app.install(mail_transport({}))
+    known = {"Mailbox": "mb1", "Email": "e1", "Thread": "t1", "EmailSubmission": "s1"}
+    response = client.post(
+        "/api/mail/sync/changes", params={"mailbox_id": 1}, json={"states": known}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["changed"]["Email"] is True
+    assert body["changed"]["Thread"] is False
+    assert body["resync"] == []
+    assert body["states"]["Email"] == "e2"
+
+
+def test_sync_changes_bootstrap_signals_no_change(mail_app):
+    """Sans état connu, on **amorce** : aucun changement signalé (pas de rechargement)."""
+    client = mail_app.install(mail_transport({}))
+    response = client.post(
+        "/api/mail/sync/changes", params={"mailbox_id": 1}, json={"states": {}}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body["states"]) == {"Mailbox", "Email", "Thread", "EmailSubmission"}
+    assert not any(body["changed"].values())
+    assert body["resync"] == []
+
+
+def test_sync_changes_forces_resync_on_stale_state(mail_app):
+    """Un état trop ancien (`cannotCalculateChanges`) impose un rechargement complet."""
+    client = mail_app.install(mail_transport({}, resync_types={"Email"}))
+    response = client.post(
+        "/api/mail/sync/changes", params={"mailbox_id": 1},
+        json={"states": {"Email": "trop-vieux"}},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert "Email" in body["resync"]
+    assert body["changed"]["Email"] is True
+    assert body["states"]["Email"] == "e1"  # état relu, prêt pour le prochain cycle
+
+
+def test_sync_changes_requires_a_single_mailbox(mail_app):
+    """Le rattrapage est mono-boîte : `mailbox_id` précis obligatoire."""
+    client = mail_app.install(mail_transport({}))
+    assert client.post(
+        "/api/mail/sync/changes", json={"states": {}}
+    ).status_code == 422
+    assert client.post(
+        "/api/mail/sync/changes", params={"mailbox_id": "all"}, json={"states": {}}
+    ).status_code == 422
+
+
+def test_sync_events_relays_only_tracked_types(mail_app):
+    """Le flux SSE ne relaie que les types suivis, sous forme de trames `data:`."""
+    client = mail_app.install(mail_transport({}))
+    response = client.get("/api/mail/sync/events", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    body = response.text
+    assert ": connecté" in body
+    assert '"Email":"e2"' in body
+    assert '"Mailbox":"mb2"' in body
+    assert "Foo" not in body  # type non suivi écarté
+
+
+def test_sync_events_degrades_without_push(mail_app):
+    """Boîte sans flux d'événements : **503** explicite, le client bascule en sondage."""
+    client = mail_app.install(mail_transport({}, push=False))
+    response = client.get("/api/mail/sync/events", params={"mailbox_id": 1})
+    assert response.status_code == 503
 

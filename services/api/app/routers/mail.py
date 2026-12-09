@@ -47,6 +47,7 @@ from app.services import mail_rules, mail_search
 from app.services.jmap_client import (
     DEFAULT_SESSION_URL,
     JMAP_ID,
+    SYNC_TYPES,
     JMAPClient,
     JMAPError,
 )
@@ -174,6 +175,8 @@ JMAP_ERRORS = {
     "sieveIsActive": (409, "Le script de règles est actif : désactive-le avant de le supprimer."),
     # Répondeur d'absence (T17) : boîte sans capacité `vacationresponse`.
     "vacationUnavailable": (503, "Le répondeur d’absence est indisponible sur cette boîte."),
+    # Synchronisation (T18) : boîte sans flux d'événements (`eventSourceUrl`).
+    "pushUnavailable": (503, "La synchronisation en temps réel est indisponible sur cette boîte."),
 }
 
 
@@ -3022,3 +3025,84 @@ async def write_vacation(
         }
     await client.set_vacation_response(patch)
     return {"vacation": vacation_json(await client.vacation_response())}
+
+
+# --- Synchronisation (T18) : fraîcheur des vues (états JMAP et push) --------- #
+# On suit les états JMAP de la boîte affichée. Le client mémorise `states` et,
+# après une reconnexion ou un événement de push, demande le **rattrapage**
+# (`/sync/changes`) : on ne recharge une vue que si un type suivi a bougé, et une
+# **resynchronisation complète** est imposée quand l'état est trop ancien. Toute
+# la synchronisation est **mono-boîte** (une adresse = un compte Stalwart) ; la
+# vue unifiée interroge chaque adresse.
+
+class SyncChanges(BaseModel):
+    """États connus du client, par type JMAP (`Mailbox`, `Email`…)."""
+
+    states: dict[str, StrictStr] = Field(default_factory=dict)
+
+
+async def sync_client(request: Request, mail: MailContext) -> JMAPClient:
+    """Client de la boîte choisie : la synchronisation est propre à une adresse."""
+    return await mail.client(mailbox_selector(request, unified=False))
+
+
+@router.get("/sync/state")
+async def read_sync_state(request: Request, mail: MailContext = Depends(get_mail)):
+    """États JMAP de la boîte (mono-boîte) : point de départ du rattrapage."""
+    client = await sync_client(request, mail)
+    return {"states": await client.states()}
+
+
+@router.post("/sync/changes")
+async def read_sync_changes(
+    body: SyncChanges, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Rattrapage depuis des états connus ; `resync` impose un rechargement complet."""
+    client = await sync_client(request, mail)
+    return await client.changes(body.states)
+
+
+@router.get("/sync/events")
+async def read_sync_events(request: Request, mail: MailContext = Depends(get_mail)):
+    """Flux SSE des changements de la boîte : push natif Stalwart relayé.
+
+    Le navigateur s'y abonne en `fetch` (le jeton voyage dans l'en-tête
+    `Authorization`, qu'`EventSource` ne permet pas de poser). Chaque événement
+    porte la carte des types ayant changé ; toute coupure est traitée côté client
+    comme un repli vers le sondage. La disponibilité du flux est vérifiée **avant**
+    d'ouvrir la réponse : une boîte sans `eventSourceUrl` répond **503**
+    (`pushUnavailable`) et le client bascule immédiatement en sondage.
+    """
+    client = await sync_client(request, mail)
+    url = await client.event_source_url(list(SYNC_TYPES))
+
+    async def relay():
+        # Un premier commentaire ouvre le flux sans le fermer (SSE).
+        yield ": connecté\n\n"
+        try:
+            async for event, payload in client.stream_events(url):
+                if event != "state":
+                    yield ": ping\n\n"
+                    continue
+                changed: dict[str, str] = {}
+                try:
+                    data = json.loads(payload)
+                except ValueError:
+                    data = {}
+                for group in (data.get("changed") or {}).values():
+                    if not isinstance(group, dict):
+                        continue
+                    for name, state in group.items():
+                        if name in SYNC_TYPES and isinstance(state, str):
+                            changed[name] = state
+                body = json.dumps({"changed": changed}, separators=(",", ":"))
+                yield f"data: {body}\n\n"
+        except (JMAPError, httpx.HTTPError):
+            # Fin de flux : le client se reconnecte ou bascule en sondage.
+            return
+
+    return StreamingResponse(
+        relay(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

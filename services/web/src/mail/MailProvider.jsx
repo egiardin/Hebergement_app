@@ -9,10 +9,11 @@ import {
 } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, uploadFile } from "../lib/api.js";
+import { api, readToken, uploadFile } from "../lib/api.js";
 import { parseRecipients } from "../lib/compose.js";
 import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
 import { loadPrefs, savePrefs } from "../lib/prefs.js";
+import { loadSyncStates, saveSyncStates } from "../lib/sync.js";
 import { loadTemplates, saveTemplates } from "../lib/templates.js";
 import { useAuth } from "../auth/AuthProvider.jsx";
 
@@ -215,6 +216,10 @@ export function MailProvider({ children }) {
   const [loadingScheduled, setLoadingScheduled] = useState(false);
   const [undoToast, setUndoToast] = useState(null);
   const accountsRequested = useRef(false);
+  // Synchronisation (T18) : états JMAP connus par adresse, et verrou pour ne pas
+  // empiler deux rattrapages concurrents (sondage + push + réveil).
+  const syncStatesRef = useRef(loadSyncStates(userId));
+  const syncBusyRef = useRef(false);
 
   // --- Navigation dérivée de l'URL -----------------------------------------
   const mailboxParam = params.mailboxId || null;
@@ -283,6 +288,12 @@ export function MailProvider({ children }) {
   useEffect(() => {
     saveTemplates(userId, templates);
   }, [userId, templates]);
+
+  // Synchronisation (T18) : états JMAP propres à l'utilisateur, rechargés au
+  // changement de compte — jamais d'état hérité d'une session précédente.
+  useEffect(() => {
+    syncStatesRef.current = loadSyncStates(userId);
+  }, [userId]);
 
   // Sans boîte dans l'URL : on bascule sur la boîte par défaut.
   useEffect(() => {
@@ -567,6 +578,115 @@ export function MailProvider({ children }) {
       setError(failure?.detail || "Impossible de charger les dossiers.");
     }
   }, [activeMailboxId]);
+
+  // --- Synchronisation (T18) : fraîcheur des vues ---------------------------
+  // On suit les états JMAP de la portée affichée. Un événement de push, un retour
+  // au premier plan, une reconnexion réseau ou le sondage de secours déclenche le
+  // même **rattrapage** : on demande au serveur ce qui a bougé depuis nos états
+  // connus et on ne recharge la vue que si un type suivi a effectivement changé.
+  // Un état trop ancien (`resync`) est traité comme un changement. La
+  // synchronisation est mono-boîte ; la vue unifiée interroge chaque adresse.
+  const reconcileScope = useCallback(async () => {
+    if (activeMailboxId === null || !activeFolderId) return undefined;
+    if (syncBusyRef.current) return undefined;
+    syncBusyRef.current = true;
+    try {
+      const targets =
+        activeMailboxId === "all" ? accounts.map((box) => box.id) : [activeMailboxId];
+      let changed = false;
+      for (const mailboxId of targets) {
+        const known = syncStatesRef.current[mailboxId];
+        try {
+          const result = await api.post(
+            `/mail/sync/changes?mailbox_id=${mailboxId}`,
+            { states: known || {} }
+          );
+          syncStatesRef.current = {
+            ...syncStatesRef.current,
+            [mailboxId]: result?.states || {},
+          };
+          if (Object.values(result?.changed || {}).some(Boolean)) changed = true;
+        } catch {
+          /* réseau indisponible : on retentera au prochain réveil */
+        }
+      }
+      saveSyncStates(userId, syncStatesRef.current);
+      if (changed) {
+        await reloadFolders();
+        setReloadToken((token) => token + 1);
+      }
+    } finally {
+      syncBusyRef.current = false;
+    }
+    return undefined;
+  }, [activeMailboxId, activeFolderId, accounts, userId, reloadFolders]);
+
+  // Push natif : abonnement au flux SSE de la boîte en cours. On lit le flux en
+  // `fetch` (le jeton voyage dans l'en-tête `Authorization`) ; toute coupure est
+  // silencieuse, le sondage ci-dessous prend alors le relais.
+  useEffect(() => {
+    if (activeMailboxId === null || activeMailboxId === "all" || !activeFolderId) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    let stopped = false;
+    (async () => {
+      try {
+        const token = readToken();
+        const response = await fetch(
+          `/api/mail/sync/events?mailbox_id=${activeMailboxId}`,
+          {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: controller.signal,
+          }
+        );
+        if (!response.ok || !response.body) return;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!stopped) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary = buffer.indexOf("\n\n");
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            if (/^data:/m.test(frame)) reconcileScope();
+            boundary = buffer.indexOf("\n\n");
+          }
+        }
+      } catch {
+        /* flux coupé : on retombe sur le sondage */
+      }
+    })();
+    return () => {
+      stopped = true;
+      controller.abort();
+    };
+  }, [activeMailboxId, activeFolderId, reconcileScope]);
+
+  // Réveils : retour au premier plan, reconnexion réseau, sondage de secours.
+  // Le sondage couvre les push indisponibles (proxy, serveur sans `eventSourceUrl`)
+  // et rattrape les événements manqués pendant une coupure.
+  useEffect(() => {
+    if (activeMailboxId === null || !activeFolderId) return undefined;
+    const wake = () => {
+      if (document.visibilityState === "hidden") return;
+      reconcileScope();
+    };
+    window.addEventListener("focus", wake);
+    window.addEventListener("online", wake);
+    document.addEventListener("visibilitychange", wake);
+    const timer = window.setInterval(wake, 30000);
+    wake();
+    return () => {
+      window.removeEventListener("focus", wake);
+      window.removeEventListener("online", wake);
+      document.removeEventListener("visibilitychange", wake);
+      window.clearInterval(timer);
+    };
+  }, [activeMailboxId, activeFolderId, reconcileScope]);
 
   // Créer, renommer, imbriquer et supprimer un libellé n'ont de sens que sur une
   // adresse précise : en vue unifiée, l'édition est désactivée côté interface.

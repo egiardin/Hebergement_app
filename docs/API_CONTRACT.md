@@ -158,3 +158,14 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - Quand `is_enabled` est à `false` : le répondeur est désactivé et bornes et message sont effacés.
   - Réponse 200 : le même objet `{ "vacation": { ... } }` que `GET`, relu après écriture. **Mono-boîte obligatoire** (**422**), **503** `vacationUnavailable`.
   - **Garde-fou anti-boucle** : Stalwart applique la RFC 3834 — aucune réponse automatique n'est envoyée à un message déjà marqué `Auto-Submitted: auto-replied` (aucune protection applicative requise).
+- `GET /api/mail/sync/state?mailbox_id=1` — états JMAP courants de la boîte (T18).
+  - Réponse 200 : `{ "states": { "Mailbox": "mb1", "Email": "e1", "Thread": "t1", "EmailSubmission": "s1" } }`
+  - **Mono-boîte obligatoire** (`mailbox_id` précis, `"all"` refusé en **422**) : une synchronisation est propre à **une** adresse (un compte Stalwart). Ce sont les **états de départ** du rattrapage ; le client les mémorise **localement, par utilisateur et par adresse**.
+- `POST /api/mail/sync/changes?mailbox_id=1` — rattrapage depuis les états connus du client (T18).
+  - Body : `{ "states": { "Mailbox": "mb1", "Email": "e1", "Thread": "t1", "EmailSubmission": "s1" } }`
+  - Réponse 200 : `{ "states": { "Mailbox": "mb2", "Email": "e2", "Thread": "t2", "EmailSubmission": "s2" }, "changed": { "Mailbox": false, "Email": true, "Thread": false, "EmailSubmission": false }, "resync": [] }`
+  - `states` = **nouveaux** états à mémoriser ; `changed` = types ayant bougé depuis l'état fourni ; `resync` = types dont l'état est **trop ancien** (`cannotCalculateChanges` ⇒ le client recharge la vue entière). Un type **absent** du body est simplement **amorcé** (nouvel état, `changed: false`) : le premier appel n'entraîne aucun rafraîchissement.
+  - **Mono-boîte obligatoire** (422 sur `"all"`).
+- `GET /api/mail/sync/events?mailbox_id=1` — flux **SSE** des changements de la boîte (T18) : push natif Stalwart (`eventSourceUrl`, RFC 8620 §7.3) relayé par l'API.
+  - Réponse `text/event-stream` : une trame `data: { "changed": { "Email": "e2", ... } }` par événement d'état (types suivis **uniquement**), plus des commentaires `: ping` de maintien. Le client s'y abonne en **`fetch`** (le jeton voyage dans l'en-tête `Authorization`, qu'`EventSource` ne permet pas de poser).
+  - **503** (`pushUnavailable`) si la boîte n'annonce pas d'`eventSourceUrl` ; toute coupure du flux est traitée côté client comme un **repli vers le sondage**. **Mono-boîte obligatoire** (422 sur `"all"`).
