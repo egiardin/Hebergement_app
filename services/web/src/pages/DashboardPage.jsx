@@ -46,6 +46,39 @@ function formatStamp(iso, tz) {
   }
 }
 
+/**
+ * Libellé du jour calendaire **précédent** `iso`, calculé dans `tz`.
+ * On retranche un jour **calendaire** — et non 24 h — car une journée ne fait
+ * pas toujours 24 h : au changement d'heure, soustraire 86 400 000 ms décale
+ * l'affichage d'un jour (ex. Europe/Paris au passage à l'heure d'été).
+ */
+export function previousDayLabel(iso, tz) {
+  if (!iso) return "";
+  const base = new Date(iso);
+  if (Number.isNaN(base.getTime())) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      timeZone: tz || undefined,
+    }).formatToParts(base);
+    const at = (type) => Number(parts.find((part) => part.type === type)?.value);
+    // Date « civile » ramenée à un instant UTC : l'arithmétique en UTC ignore
+    // les changements d'heure, seul le décalage calendaire nous intéresse.
+    const civil = new Date(Date.UTC(at("year"), at("month") - 1, at("day")));
+    civil.setUTCDate(civil.getUTCDate() - 1);
+    return new Intl.DateTimeFormat("fr-FR", {
+      day: "2-digit",
+      month: "long",
+      year: "numeric",
+      timeZone: "UTC",
+    }).format(civil);
+  } catch (error) {
+    return formatDay(iso, tz);
+  }
+}
+
 function percent(share) {
   return `${Math.round((share || 0) * 100)} %`;
 }
@@ -370,9 +403,9 @@ export default function DashboardPage() {
     if (!summary) return "";
     const { start, end, timezone } = summary.period;
     // La borne de fin est **exclusive** (aujourd'hui à minuit) : on affiche le
-    // dernier jour complet.
-    const lastDay = new Date(new Date(end).getTime() - 86400000);
-    return `du ${formatDay(start, timezone)} au ${formatDay(lastDay.toISOString(), timezone)}`;
+    // dernier jour complet (la veille), en retranchant un **jour calendaire**
+    // dans le fuseau de la période — jamais 24 h, faux au changement d'heure.
+    return `du ${formatDay(start, timezone)} au ${previousDayLabel(end, timezone)}`;
   }, [summary]);
 
   return (

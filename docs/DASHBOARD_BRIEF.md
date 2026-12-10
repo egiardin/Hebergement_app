@@ -92,7 +92,7 @@
 |---|---|---|
 | Page Dashboard (période, composition) | `services/web/src/pages/DashboardPage.jsx` | Sélectionne la période, appelle le résumé, compose les cartes |
 | Catalogue des cartes | `services/web/src/lib/dashboardCards.js` | **Identifiants stables** + ordre par défaut (V2 : préférences par utilisateur/hôtel) |
-| Protection de rendu | `services/web/src/components/ErrorBoundary.jsx` | Isole le rendu de **chaque page** ; barre latérale hors zone d'erreur |
+| Protection de rendu | `services/web/src/components/ErrorBoundary.jsx` | Isole le rendu de **chaque module** ; barre latérale hors zone d'erreur |
 | Moteur métier (pur) | `services/api/app/dashboard.py` | Périodes, attribution de source, comptages, classement IA (réutilisable par le récapitulatif hebdomadaire) |
 | Routeur | `services/api/app/routers/dashboard.py` | `GET /api/dashboard/summary` (protégé), `POST /api/dashboard/collect` (public) |
 | Accès base | `services/api/app/db.py` | `PgRepo` : seul propriétaire de PostgreSQL |
@@ -157,8 +157,12 @@ explicite, distinct de l'erreur), **source à connecter** (`coverage: "none"`),
 
 - Dashboard et Messagerie sont des routes **sœurs** ; le Dashboard n'importe ni
   `MailProvider`, ni `/api/mail`, ni quoi que ce soit de Stalwart.
-- La **barre latérale** est rendue **hors** des zones d'erreur ; **chaque page** a
-  sa propre `ErrorBoundary` (réarmée au changement de page).
+- La **barre latérale** est rendue **hors** des zones d'erreur ; la protection est
+  posée **par module** (`AppShell`, clé = premier segment de route : réarmée au
+  changement de module, **pas** au changement de dossier). Un module qui échoue
+  n'emporte ni la barre latérale ni les autres modules, et à l'intérieur d'un même
+  module l'état local (brouillons de la messagerie) **survit** aux changements de
+  sous-route.
 - Si une source échoue, les cartes des autres sources **restent lisibles**
   (`_card` côté serveur, `status: "unavailable"` côté client).
 

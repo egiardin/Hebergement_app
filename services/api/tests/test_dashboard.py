@@ -247,6 +247,93 @@ def test_collect_rejects_mixed_site_keys(client):
     assert resp.status_code == 422
 
 
+def test_collect_attaches_a_lone_event_to_the_key_site(client, admin_user, client_user):
+    # Cas d'un **seul** événement : la garde « multi-sites » ne s'applique pas.
+    # Le rattachement doit malgré tout suivre **la clé**, jamais l'origine : un
+    # événement portant la clé de l'hôtel B est attribué à B (pas à A), et un
+    # `domain` glissé par le client est **ignoré**.
+    resp = client.post(
+        "/api/dashboard/collect",
+        json={
+            "events": [
+                dict(
+                    _event("X", "pageview", key="b-lone"),
+                    site_key="site-2",
+                    domain="hotel-a.localhost",  # champ forgé : ignoré côté serveur
+                )
+            ]
+        },
+    )
+    assert resp.status_code == 202
+    assert resp.json() == {"accepted": 1, "received": 1}
+
+    # Rien n'a été attribué à l'hôtel A…
+    a = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    assert a["cards"]["visits"]["sessions"] == 0
+
+    # …mais bien à l'hôtel B, seul propriétaire de la clé employée.
+    b = client.get(
+        "/api/dashboard/summary?period=7d&domain=resto-b.localhost",
+        headers=_header(admin_user),
+    ).json()
+    assert b["cards"]["visits"]["sessions"] == 1
+
+
+def test_audience_failure_does_not_break_the_ai_card(client, fake_repo, client_user):
+    # Panne de la source « audience » (site_events) : les cartes visites / actions
+    # / provenance passent « unavailable », mais la carte IA (bot_hits) **reste
+    # lisible** — la panne d'une source ne masque pas l'autre.
+    fake_repo.bot_rows.append(
+        {"bot_name": "OpenAI", "bot_category": "search_bot", "path": "/tarifs", "requests": 5, "ok": 4}
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("site_events indisponible")
+
+    fake_repo.list_site_events = boom
+    body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    assert body["cards"]["visits"]["status"] == "unavailable"
+    assert body["cards"]["actions"]["status"] == "unavailable"
+    assert body["cards"]["sources"]["status"] == "unavailable"
+    assert body["cards"]["ai"]["status"] == "ok"
+    assert body["cards"]["ai"]["services"][0]["name"] == "OpenAI"
+
+
+def test_ai_failure_does_not_break_the_audience_cards(client, fake_repo, client_user):
+    # Sens inverse : la source « IA » (bot_hits) tombe. Les cartes d'audience
+    # restent lisibles et exactes.
+    client.post("/api/dashboard/collect", json={"events": [_event("A", "pageview")]})
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("bot_hits indisponible")
+
+    fake_repo.list_bot_content_rows = boom
+    body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    assert body["cards"]["ai"]["status"] == "unavailable"
+    assert body["cards"]["visits"]["status"] == "ok"
+    assert body["cards"]["visits"]["sessions"] == 1
+    assert body["cards"]["actions"]["status"] == "ok"
+    assert body["cards"]["sources"]["status"] == "ok"
+
+
+def test_coverage_read_failure_keeps_the_page_available(client, fake_repo, client_user):
+    # Lecture de la **couverture** en panne : la page reste servie (200) et les
+    # cartes indépendantes restent lisibles, plutôt qu'une erreur globale.
+    fake_repo.bot_rows.append(
+        {"bot_name": "GPTBot", "bot_category": "training_bot", "path": "/chambres", "requests": 2, "ok": 1}
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("couverture indisponible")
+
+    fake_repo.site_events_first_ts = boom
+    resp = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["period"]["coverage"] == "none"
+    assert body["cards"]["ai"]["status"] == "ok"
+
+
 def test_period_value_is_validated_server_side(client, client_user):
     resp = client.get("/api/dashboard/summary?period=2y", headers=_header(client_user))
     assert resp.status_code == 422

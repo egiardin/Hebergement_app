@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { useAuth } from "./auth/AuthProvider.jsx";
 import AppShell from "./shell/AppShell.jsx";
@@ -13,11 +13,21 @@ function Splash() {
   );
 }
 
-/** Garde de route : redirige vers la connexion si aucun utilisateur. */
+/** Garde de route : redirige vers la connexion si aucun utilisateur, en
+ * mémorisant la destination **interne** demandée pour y revenir après connexion. */
 function RequireAuth({ children }) {
   const { user, ready } = useAuth();
+  const location = useLocation();
   if (!ready) return <Splash />;
-  if (!user) return <Navigate to="/connexion" replace />;
+  if (!user) {
+    return (
+      <Navigate
+        to="/connexion"
+        replace
+        state={{ from: `${location.pathname}${location.search}` }}
+      />
+    );
+  }
   return children;
 }
 

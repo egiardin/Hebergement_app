@@ -1,19 +1,31 @@
 import { useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthProvider.jsx";
 import Button from "../components/Button.jsx";
 import Logo from "../components/Logo.jsx";
 
+/** Destination **interne** sûre : un chemin du site (commence par « / » sans être
+ * protocol-relative « // »). Toute autre valeur est ignorée (repli messagerie). */
+export function safeInternalPath(value) {
+  if (typeof value !== "string") return null;
+  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  return value;
+}
+
 export default function LoginPage() {
   const { user, ready, login } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  // Après connexion, on restaure la destination interne demandée (ex. `/dashboard`),
+  // sinon on retombe sur la messagerie.
+  const destination = safeInternalPath(location.state?.from) || "/messagerie";
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  if (ready && user) return <Navigate to="/messagerie" replace />;
+  if (ready && user) return <Navigate to={destination} replace />;
 
   const onSubmit = async (event) => {
     event.preventDefault();
@@ -21,7 +33,7 @@ export default function LoginPage() {
     setBusy(true);
     try {
       await login(email.trim(), password);
-      navigate("/messagerie", { replace: true });
+      navigate(destination, { replace: true });
     } catch (failure) {
       setError(failure?.detail || "Connexion impossible. Réessaie.");
     } finally {

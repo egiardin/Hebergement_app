@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 // Le front parle à l'API via `/api`. En développement, Vite relaie vers l'API FastAPI
@@ -16,5 +16,11 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
+  },
+  // Tests de régression (vitest) : environnement DOM pour les composants React.
+  test: {
+    environment: "jsdom",
+    include: ["src/**/*.test.{js,jsx}"],
+    restoreMocks: true,
   },
 });

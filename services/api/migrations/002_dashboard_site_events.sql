@@ -49,13 +49,43 @@ CREATE INDEX IF NOT EXISTS idx_site_events_domain_session
 CREATE INDEX IF NOT EXISTS idx_site_events_domain_received
     ON site_events (domain, received_at DESC);
 
--- Amorçage : un site par organisation existante. La clé de collecte est **dérivée
--- du domaine** (stable et lisible, ex. `hotel-a.localhost` → `site-hotel-a-localhost`).
--- Elle ne dépend donc **pas** de l'`id` de l'organisation (qui varie d'une
--- installation à l'autre) : la même balise `<script data-site-key="…">` reste
--- valable après ré-amorçage ou migration vers une autre base.
-INSERT INTO sites (org_id, domain, site_key)
-SELECT id, domain,
-       'site-' || regexp_replace(lower(domain), '[^a-z0-9]+', '-', 'g')
-FROM organizations
-ON CONFLICT (domain) DO NOTHING;
+-- Amorçage : un site par organisation **pas encore rattachée**. La clé de collecte
+-- est **dérivée du domaine** (stable et lisible, ex. `hotel-a.localhost` →
+-- `site-hotel-a-localhost`) ; elle ne dépend donc **pas** de l'`id` de
+-- l'organisation (qui varie d'une installation à l'autre) : la même balise
+-- `<script data-site-key="…">` reste valable après ré-amorçage ou migration.
+--
+-- Deux garanties recherchées :
+--   * **clés existantes préservées** : on ne touche jamais à une organisation qui
+--     possède déjà un site — un rejeu sur une base déjà migrée n'écrit rien ;
+--   * **aucune collision** : deux domaines distincts peuvent produire le même
+--     « slug » (ex. `hotel.a.localhost` et `hotel-a.localhost` se replient tous
+--     deux en `site-hotel-a-localhost`). La clé est alors suffixée (`-2`, `-3`, …)
+--     jusqu'à être libre, sans jamais reprendre une clé déjà attribuée.
+-- Un simple `INSERT … ON CONFLICT (domain) DO NOTHING` ne suffit pas : il ne
+-- couvre pas la contrainte `UNIQUE (site_key)` et ferait échouer tout le lot.
+DO $$
+DECLARE
+    org       RECORD;
+    base_key  TEXT;
+    candidate TEXT;
+    suffix    INTEGER;
+BEGIN
+    FOR org IN
+        SELECT o.id, o.domain
+        FROM organizations o
+        WHERE NOT EXISTS (SELECT 1 FROM sites s WHERE s.domain = o.domain)
+        ORDER BY o.id
+    LOOP
+        base_key := 'site-' || regexp_replace(lower(org.domain), '[^a-z0-9]+', '-', 'g');
+        candidate := base_key;
+        suffix := 2;
+        WHILE EXISTS (SELECT 1 FROM sites s WHERE s.site_key = candidate) LOOP
+            candidate := base_key || '-' || suffix;
+            suffix := suffix + 1;
+        END LOOP;
+        INSERT INTO sites (org_id, domain, site_key)
+        VALUES (org.id, org.domain, candidate)
+        ON CONFLICT (domain) DO NOTHING;
+    END LOOP;
+END $$;

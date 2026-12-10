@@ -33,11 +33,14 @@
 
   <script>
     // La mesure attend la **confirmation du serveur** du formulaire : on
-    // remplace l'envoi natif par un POST, puis on signale l'action au module.
+    // remplace l'envoi natif par un POST, puis on signale l'action au module
+    // uniquement si le serveur a **accepté** la demande (réponse 2xx). Une
+    // réponse d'erreur (4xx/5xx) n'est pas une confirmation : elle ne compte pas.
     document.getElementById("contact").addEventListener("submit", function (event) {
       event.preventDefault();
       fetch("/contact", { method: "POST", body: new FormData(event.target) })
-        .then(function () {
+        .then(function (response) {
+          if (!response.ok) throw new Error("HTTP " + response.status);
           if (window.pierreMeasure) window.pierreMeasure.formConfirmed();
           alert("Votre demande a bien été envoyée.");
           event.target.reset();

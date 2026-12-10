@@ -94,6 +94,11 @@ export default function AppShell() {
   const [navOpen, setNavOpen] = useState(false);
   const drawerRef = useRef(null);
   const location = useLocation();
+  // Clé de **module** : premier segment de route (`/dashboard`, `/messagerie`,
+  // `/admin`). La protection d'erreur se réarme au changement de module, mais
+  // **pas** au sein d'un même module : les brouillons ouverts de la messagerie
+  // survivent au changement de dossier (l'`Outlet` n'est plus remonté).
+  const moduleKey = location.pathname.split("/")[1] || "";
   // Tiroir mobile : focus maintenu dedans, « Échap » referme, retour au déclencheur (T19).
   useFocusScope(navOpen, drawerRef, () => setNavOpen(false), { trap: true });
 
@@ -130,11 +135,12 @@ export default function AppShell() {
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Chaque page est protégée pour son propre rendu : une panne de la
+        {/* Chaque **module** est protégé pour son propre rendu : une panne de la
             messagerie n'affecte pas le dashboard, et la barre latérale (au-dessus
-            de cette zone) reste toujours accessible. La clé réarme la protection
-            à chaque changement de page. */}
-        <ErrorBoundary key={location.pathname}>
+            de cette zone) reste toujours accessible. La clé ne change qu'au
+            changement de module : à l'intérieur d'un module (changement de
+            dossier), l'`Outlet` est préservé et l'état local survit. */}
+        <ErrorBoundary key={moduleKey}>
           <Outlet />
         </ErrorBoundary>
       </main>

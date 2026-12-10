@@ -238,7 +238,10 @@ Réponse 200 :
 ```
 
 - Chaque carte porte son propre `status` (`ok` | `unavailable`) : **la panne d'une
-  source n'invalide pas les autres cartes** (`_card`, côté serveur).
+  source n'invalide pas les autres cartes** (`_card`, côté serveur), **dans les
+  deux sens** — une lecture audience en échec laisse la carte IA disponible, et
+  réciproquement. La **couverture** (première mesure reçue) est lue séparément :
+  si elle échoue, `coverage` retombe à `none` **sans** faire tomber les cartes.
 - **Visites (A)** : `sessions` = `session_id` **distincts** ; `top_pages` = top 3
   des pages **après l'accueil**, classées par nombre de sessions distinctes.
 - **Actions (B)** : `action_sessions` = sessions ayant au moins **une** action ;
@@ -277,6 +280,11 @@ le client ne fournit **jamais** de `domain`.
   **429** débit > `DASHBOARD_RATE_PER_MINUTE` (600/min, sur l'horodatage
   **serveur**) ; **422** action sans nature, lot mélangeant **plusieurs clés de
   site** (tentative d'attribution à un autre hôtel), ou corps invalide.
+- **Rattachement serveur, même pour un événement isolé** : chaque événement est
+  attribué à l'hôtel de **son** `site_key` (table `sites`), et à lui seul. Un
+  **seul** événement envoyé avec la clé de l'hôtel B est donc compté pour B —
+  jamais pour l'hôtel A depuis lequel la requête a été émise. Le client ne
+  fournit jamais de `domain`.
 - **Déduplication** : contrainte `UNIQUE (domain, event_key)` ; `event_key`
   fourni par le site, sinon dérivé. **Contenu des formulaires jamais transmis** :
   seul l'événement `action=form` est envoyé, **après confirmation du serveur** du
@@ -288,9 +296,14 @@ nouvel hôtel : copier le fichier à la racine du site, puis ajouter en fin de
 `body` une balise `<script src="/pierre-measure.js" data-site-key="site-<domaine-en-slug>"
 data-endpoint="<api>/api/dashboard/collect" defer>`. La clé est **dérivée du
 domaine** côté serveur (`hotel-a.localhost` → `site-hotel-a-localhost`) : elle
-reste valable d'une installation à l'autre. Le module respecte « Do Not
-Track » et l'opposition du visiteur, envoie en arrière-plan (`sendBeacon`) et
-n'enregistre jamais le contenu des formulaires.
+reste valable d'une installation à l'autre. L'amorçage (`002_…sql`) est
+idempotent et **sans collision** : deux domaines distincts produisant le même
+slug (`hotel.a.localhost`, `hotel-a.localhost`) reçoivent des clés **suffixées**
+(`-2`, `-3`, …), et une base **déjà migrée** n'est jamais réécrite — les clés et
+les données existantes sont préservées. Le module respecte « Do Not
+Track » et l'opposition du visiteur (arrêt **immédiat** des envois dès
+l'opposition), envoie en arrière-plan (`sendBeacon`) et n'enregistre jamais le
+contenu des formulaires.
 
 ### Liens à marquer (provenance)
 - **Fiche Google et cartes** : liens sortants avec `utm_medium=gmb` (ou

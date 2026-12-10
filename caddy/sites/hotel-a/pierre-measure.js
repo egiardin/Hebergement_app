@@ -113,6 +113,12 @@
   }
 
   function push(event) {
+    // L'opposition peut survenir **après** le chargement (bouton de refus) : on
+    // revérifie la décision à chaque signal, sans attendre un rechargement.
+    if (visitorOptedOut()) {
+      queue = [];
+      return;
+    }
     var utm = utmFromQuery();
     queue.push({
       site_key: SITE_KEY,
@@ -138,6 +144,11 @@
 
   function flush() {
     timer = null;
+    // Un envoi déjà programmé ne doit pas partir après un refus du visiteur.
+    if (visitorOptedOut()) {
+      queue = [];
+      return;
+    }
     if (!queue.length) return;
     var payload = JSON.stringify({ events: queue.splice(0, queue.length) });
     // `sendBeacon` survit à la navigation ; `fetch(keepalive)` sert de repli.
@@ -245,7 +256,13 @@
       } catch (error) {
         /* ignore */
       }
+      // Arrêt **immédiat** : file vidée et envoi différé annulé. Les signaux
+      // suivants sont bloqués par la revérification dans `push()`/`flush()`.
       queue = [];
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
     },
   };
 

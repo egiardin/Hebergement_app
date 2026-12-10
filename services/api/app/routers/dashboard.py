@@ -51,6 +51,27 @@ def _card(builder) -> dict:
         return {"status": "unavailable"}
 
 
+def _source(loader):
+    """Lecture **paresseuse et mémorisée** d'une source : le premier accès tente
+    la lecture, les suivants réutilisent le résultat — ou rejouent l'échec. Une
+    panne reste ainsi locale à sa source, sans être recalculée à chaque carte."""
+    cache: dict = {}
+
+    def read():
+        if "value" in cache:
+            return cache["value"]
+        if "error" in cache:
+            raise cache["error"]
+        try:
+            cache["value"] = loader()
+        except Exception as exc:  # noqa: BLE001 — l'échec est rejoué à l'appelant
+            cache["error"] = exc
+            raise
+        return cache["value"]
+
+    return read
+
+
 
 def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
     """Ramène un horodatage de base en UTC (les colonnes TIMESTAMPTZ sont déjà
@@ -83,13 +104,21 @@ def summary(
     now = datetime.now(timezone.utc)
     window = dashboard.resolve_period(period, now, DEFAULT_TIMEZONE)
 
-    events = repo.list_site_events(target, window["start"], window["end"])
+    # La source « audience » (site_events) est chargée **paresseusement** et une
+    # seule fois ; sa panne éventuelle reste locale. La source « IA » (contenus
+    # servis aux robots) est lue dans sa propre carte. Les deux sont donc isolées
+    # dans les deux sens : la panne de l'une ne masque pas les cartes de l'autre.
+    audience = _source(lambda: repo.list_site_events(target, window["start"], window["end"]))
 
     # Couverture de la période, signalée honnêtement au directeur :
     # - « none »    : aucune mesure n'a jamais été enregistrée (source à connecter) ;
     # - « partial »  : la mesure a commencé **après** le début de la période ;
     # - « full »     : toute la période est couverte.
-    first_ts = _as_utc(repo.site_events_first_ts(target))
+    try:
+        first_ts = _as_utc(repo.site_events_first_ts(target))
+    except Exception:  # noqa: BLE001 — la couverture ne doit pas faire tomber les cartes
+        logger.exception("Couverture du Dashboard indisponible")
+        first_ts = None
     if first_ts is None:
         coverage = "none"
     elif first_ts > window["start"]:
@@ -98,8 +127,10 @@ def summary(
         coverage = "full"
     # Comparaison possible seulement si la fenêtre précédente est entièrement couverte.
     compare = first_ts is not None and first_ts <= window["previous"]["start"]
-    prev_events = (
-        repo.list_site_events(target, window["previous"]["start"], window["previous"]["end"])
+    previous = _source(
+        lambda: repo.list_site_events(
+            target, window["previous"]["start"], window["previous"]["end"]
+        )
         if compare
         else None
     )
@@ -107,10 +138,10 @@ def summary(
     # Chaque carte est calculée en isolation : si une source tombe (ex. table des
     # bots indisponible), les cartes des autres sources restent lisibles.
     cards = {
-        "visits": _card(lambda: dashboard.count_visits(events, prev_events)),
-        "actions": _card(lambda: dashboard.count_actions(events)),
+        "visits": _card(lambda: dashboard.count_visits(audience(), previous())),
+        "actions": _card(lambda: dashboard.count_actions(audience())),
         # `own_host = target` : une navigation interne n'est pas une provenance.
-        "sources": _card(lambda: dashboard.count_sources(events, target)),
+        "sources": _card(lambda: dashboard.count_sources(audience(), target)),
         "ai": _card(
             lambda: dashboard.count_ai(
                 repo.list_bot_content_rows(target, window["start"], window["end"])
