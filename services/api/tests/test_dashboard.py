@@ -249,9 +249,9 @@ def test_collect_rejects_mixed_site_keys(client):
 
 def test_collect_attaches_a_lone_event_to_the_key_site(client, admin_user, client_user):
     # Cas d'un **seul** événement : la garde « multi-sites » ne s'applique pas.
-    # Le rattachement doit malgré tout suivre **la clé**, jamais l'origine : un
-    # événement portant la clé de l'hôtel B est attribué à B (pas à A), et un
-    # `domain` glissé par le client est **ignoré**.
+    # Le rattachement suit **la clé** : un événement portant la clé de l'hôtel B
+    # est attribué à B (pas à A), et un `domain` glissé par le client est **ignoré**.
+    # L'origine de la requête (ici celle du site B) doit, elle, correspondre au site.
     resp = client.post(
         "/api/dashboard/collect",
         json={
@@ -263,6 +263,7 @@ def test_collect_attaches_a_lone_event_to_the_key_site(client, admin_user, clien
                 )
             ]
         },
+        headers={"Origin": "http://resto-b.localhost"},
     )
     assert resp.status_code == 202
     assert resp.json() == {"accepted": 1, "received": 1}
@@ -277,6 +278,57 @@ def test_collect_attaches_a_lone_event_to_the_key_site(client, admin_user, clien
         headers=_header(admin_user),
     ).json()
     assert b["cards"]["visits"]["sessions"] == 1
+
+
+def test_collect_rejects_event_key_from_a_foreign_origin(client, admin_user, client_user):
+    # Depuis l'**origine du site A**, un lot à **un seul** événement portant la clé
+    # de l'hôtel B est refusé côté serveur (403) **avant toute écriture** : ni A ni
+    # B ne bougent. La garde « lot hétérogène » (422) est un contrôle distinct.
+    before_a = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    before_b = client.get(
+        "/api/dashboard/summary?period=7d&domain=resto-b.localhost", headers=_header(admin_user)
+    ).json()
+
+    resp = client.post(
+        "/api/dashboard/collect",
+        json={"events": [dict(_event("SPOOF", "pageview", key="spoof-lone"), site_key="site-2")]},
+        headers={"Origin": "http://hotel-a.localhost"},
+    )
+    assert resp.status_code == 403
+
+    after_a = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    after_b = client.get(
+        "/api/dashboard/summary?period=7d&domain=resto-b.localhost", headers=_header(admin_user)
+    ).json()
+    assert after_a["cards"]["visits"]["sessions"] == before_a["cards"]["visits"]["sessions"] == 0
+    assert after_b["cards"]["visits"]["sessions"] == before_b["cards"]["visits"]["sessions"] == 0
+
+
+def test_collect_without_origin_falls_back_to_the_key(client, admin_user):
+    # Sans en-tête d'origine (appel hors navigateur), on ne peut rien contrôler :
+    # le rattachement reste fait par la clé — le site B est alimenté normalement.
+    resp = client.post(
+        "/api/dashboard/collect",
+        json={"events": [dict(_event("Y", "pageview", key="b-no-origin"), site_key="site-2")]},
+    )
+    assert resp.status_code == 202
+    b = client.get(
+        "/api/dashboard/summary?period=7d&domain=resto-b.localhost",
+        headers=_header(admin_user),
+    ).json()
+    assert b["cards"]["visits"]["sessions"] == 1
+
+
+def test_collect_accepts_request_from_its_own_origin(client, client_user):
+    # Le module s'exécute sur le domaine de l'hôtel : origine = domaine du site.
+    resp = client.post(
+        "/api/dashboard/collect",
+        json={"events": [_event("OK", "pageview", key="own-origin")]},
+        headers={"Origin": "http://hotel-a.localhost"},
+    )
+    assert resp.status_code == 202
+    body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    assert body["cards"]["visits"]["sessions"] == 1
 
 
 def test_audience_failure_does_not_break_the_ai_card(client, fake_repo, client_user):

@@ -15,8 +15,9 @@ n'importe que la base et `app/dashboard.py`.
 from datetime import datetime, timedelta, timezone
 import logging
 from typing import Literal, Optional
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from .. import dashboard
@@ -212,6 +213,23 @@ def _event_key(event: CollectEvent) -> str:
     )
 
 
+def _origin_host(request: Request) -> Optional[str]:
+    """Hôte de l'origine de la requête : en-tête `Origin`, à défaut `Referer`.
+    `None` s'il est absent ou inexploitable (appel hors navigateur)."""
+    raw = request.headers.get("origin") or request.headers.get("referer") or ""
+    return (urlsplit(raw).hostname or "").lower() or None
+
+
+def _origin_belongs_to(host: Optional[str], domain: str) -> bool:
+    """L'origine du navigateur doit être le domaine du site de la clé — ou l'un
+    de ses sous-domaines. Sans origine exploitable, on ne peut rien contrôler :
+    on laisse passer (le rattachement reste fait **par la clé**, côté serveur)."""
+    if host is None:
+        return True
+    domain = domain.lower()
+    return host == domain or host.endswith("." + domain)
+
+
 @router.options("/collect", status_code=status.HTTP_204_NO_CONTENT)
 def collect_preflight():
     """Réponse au contrôle préalable CORS du module de mesure (origine de l'hôtel)."""
@@ -220,6 +238,7 @@ def collect_preflight():
 
 @router.post("/collect", status_code=status.HTTP_202_ACCEPTED)
 def collect(
+    request: Request,
     payload: CollectPayload,
     response: Response,
     repo: PgRepo = Depends(get_repo),
@@ -249,6 +268,16 @@ def collect(
             detail="Site inconnu : clé de collecte invalide.",
         )
     domain = site["domain"]
+
+    # Le module s'exécute sur le domaine de l'hôtel : l'origine du navigateur doit
+    # correspondre au site de la clé. Une page tierce (origine A) présentant la clé
+    # d'un autre hôtel (B) est rejetée **avant toute écriture** : elle n'alimente
+    # ni A, ni B. Un lot hétérogène reste, lui, refusé plus haut (422).
+    if not _origin_belongs_to(_origin_host(request), domain):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origine non autorisée pour cette clé de collecte.",
+        )
 
     # Débit borné, sur l'horodatage **serveur** (insensible à l'heure du client).
     now = datetime.now(timezone.utc)

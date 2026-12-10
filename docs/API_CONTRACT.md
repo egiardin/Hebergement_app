@@ -279,12 +279,16 @@ le client ne fournit **jamais** de `domain`.
 - Codes : **404** clé de site inconnue ; **413** lot > `DASHBOARD_MAX_BATCH` (50) ;
   **429** débit > `DASHBOARD_RATE_PER_MINUTE` (600/min, sur l'horodatage
   **serveur**) ; **422** action sans nature, lot mélangeant **plusieurs clés de
-  site** (tentative d'attribution à un autre hôtel), ou corps invalide.
+  site** (tentative d'attribution à un autre hôtel), ou corps invalide ;
+  **403** origine (`Origin`, à défaut `Referer`) étrangère au domaine du site de
+  la clé.
 - **Rattachement serveur, même pour un événement isolé** : chaque événement est
-  attribué à l'hôtel de **son** `site_key` (table `sites`), et à lui seul. Un
-  **seul** événement envoyé avec la clé de l'hôtel B est donc compté pour B —
-  jamais pour l'hôtel A depuis lequel la requête a été émise. Le client ne
-  fournit jamais de `domain`.
+  attribué à l'hôtel de **son** `site_key` (table `sites`), et à lui seul. Une
+  page **du domaine du site** qui présente la clé de B alimente donc B, jamais A.
+  Depuis l'**origine d'un autre hôtel** (ex. A), un lot — **même réduit à un seul
+  événement** — portant la clé de B est **refusé (403) avant toute écriture** :
+  il n'alimente ni A, ni B. Sans origine exploitable (appel hors navigateur), le
+  rattachement reste fait par la clé. Le client ne fournit jamais de `domain`.
 - **Déduplication** : contrainte `UNIQUE (domain, event_key)` ; `event_key`
   fourni par le site, sinon dérivé. **Contenu des formulaires jamais transmis** :
   seul l'événement `action=form` est envoyé, **après confirmation du serveur** du
