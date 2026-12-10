@@ -73,6 +73,33 @@ def _source(loader):
     return read
 
 
+def _reset_connection(repo: PgRepo) -> None:
+    """Après une lecture SQL en échec, remet la connexion partagée en état
+    exploitable. Sous psycopg2 (autocommit désactivé), une requête en erreur
+    **avorte la transaction** de la connexion : sans annulation, *toutes* les
+    lectures suivantes échouent (« current transaction is aborted »), y compris
+    celles d'une **autre** source. Le Dashboard lisant chaque source
+    indépendamment, on annule la transaction fautive avant de propager l'erreur."""
+    conn = getattr(repo, "conn", None)
+    if conn is None:
+        return
+    try:
+        conn.rollback()
+    except Exception:  # noqa: BLE001 — le rétablissement ne masque pas l'erreur d'origine
+        logger.exception("Rétablissement de la connexion du Dashboard impossible")
+
+
+def _read(repo: PgRepo, loader, *args):
+    """Lecture SQL du Dashboard : isole son échec au niveau de la **connexion**
+    (voir `_reset_connection`), puis propage l'erreur à l'appelant (la carte
+    concernée passera « unavailable » sans masquer les autres sources)."""
+    try:
+        return loader(*args)
+    except Exception:  # noqa: BLE001 — l'erreur est rejouée à l'appelant
+        _reset_connection(repo)
+        raise
+
+
 
 def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
     """Ramène un horodatage de base en UTC (les colonnes TIMESTAMPTZ sont déjà
@@ -109,14 +136,18 @@ def summary(
     # seule fois ; sa panne éventuelle reste locale. La source « IA » (contenus
     # servis aux robots) est lue dans sa propre carte. Les deux sont donc isolées
     # dans les deux sens : la panne de l'une ne masque pas les cartes de l'autre.
-    audience = _source(lambda: repo.list_site_events(target, window["start"], window["end"]))
+    # Chaque lecture passe par `_read`, qui rétablit la connexion en cas d'échec
+    # pour que la source suivante reste interrogeable (transaction non avortée).
+    audience = _source(
+        lambda: _read(repo, repo.list_site_events, target, window["start"], window["end"])
+    )
 
     # Couverture de la période, signalée honnêtement au directeur :
     # - « none »    : aucune mesure n'a jamais été enregistrée (source à connecter) ;
     # - « partial »  : la mesure a commencé **après** le début de la période ;
     # - « full »     : toute la période est couverte.
     try:
-        first_ts = _as_utc(repo.site_events_first_ts(target))
+        first_ts = _as_utc(_read(repo, repo.site_events_first_ts, target))
     except Exception:  # noqa: BLE001 — la couverture ne doit pas faire tomber les cartes
         logger.exception("Couverture du Dashboard indisponible")
         first_ts = None
@@ -129,8 +160,12 @@ def summary(
     # Comparaison possible seulement si la fenêtre précédente est entièrement couverte.
     compare = first_ts is not None and first_ts <= window["previous"]["start"]
     previous = _source(
-        lambda: repo.list_site_events(
-            target, window["previous"]["start"], window["previous"]["end"]
+        lambda: _read(
+            repo,
+            repo.list_site_events,
+            target,
+            window["previous"]["start"],
+            window["previous"]["end"],
         )
         if compare
         else None
@@ -145,14 +180,14 @@ def summary(
         "sources": _card(lambda: dashboard.count_sources(audience(), target)),
         "ai": _card(
             lambda: dashboard.count_ai(
-                repo.list_bot_content_rows(target, window["start"], window["end"])
+                _read(repo, repo.list_bot_content_rows, target, window["start"], window["end"])
             )
         ),
     }
 
     hotel = user.get("org_name")
     if not hotel:
-        org = repo.get_org_by_domain(target)
+        org = _read(repo, repo.get_org_by_domain, target)
         hotel = (org or {}).get("name") or target
 
     return {
