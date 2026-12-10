@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from .routers import admin, analytics, auth, documents, mail
+from .routers import admin, analytics, auth, dashboard, documents, mail
 from .routers.mail import snooze_wakeup_loop
 
 # Journalisation applicative (T21) : rend visibles les traces INFO de la couche
@@ -44,6 +44,7 @@ app = FastAPI(title="Pierre Workspace API", version="1.0.0", lifespan=lifespan)
 
 app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
+app.include_router(dashboard.router, prefix="/api/dashboard", tags=["dashboard"])
 app.include_router(documents.router, prefix="/api/documents", tags=["documents"])
 app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
 app.include_router(mail.router)

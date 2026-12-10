@@ -304,6 +304,84 @@ class PgRepo:
             (domain, days),
         )
 
+    # --- Dashboard hôtelier V1 --------------------------------------------
+    def get_org_by_domain(self, domain: str) -> Optional[dict]:
+        return self._one(
+            "SELECT id, name, domain, plan FROM organizations WHERE domain = %s",
+            (domain,),
+        )
+
+    def get_site_by_key(self, site_key: str) -> Optional[dict]:
+        """Résout la clé publique de collecte d'un site vers son organisation."""
+        return self._one(
+            "SELECT id, org_id, domain FROM sites WHERE site_key = %s",
+            (site_key,),
+        )
+
+    def insert_site_events(self, rows: list[tuple]) -> int:
+        """Insère un lot d'événements ; les réémissions (même `event_key`) sont ignorées."""
+        if not rows:
+            return 0
+        with self.conn, self.conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO site_events
+                    (domain, session_id, event_type, action, path, referer,
+                     utm_source, utm_medium, utm_campaign, event_key, occurred_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (domain, event_key) DO NOTHING
+                """,
+                rows,
+            )
+            return cur.rowcount or 0
+
+    def site_events_first_ts(self, domain: str) -> Optional[datetime]:
+        """Instant du premier événement jamais reçu pour ce domaine (couverture)."""
+        row = self._one(
+            "SELECT MIN(occurred_at) AS first_at FROM site_events WHERE domain = %s",
+            (domain,),
+        )
+        return row["first_at"] if row else None
+
+    def count_site_events_since(self, domain: str, since: datetime) -> int:
+        """Événements reçus depuis `since` (borne de débit, horodatage serveur)."""
+        row = self._one(
+            """
+            SELECT COUNT(*) AS n FROM site_events
+            WHERE domain = %s AND received_at >= %s
+            """,
+            (domain, since),
+        )
+        return int((row or {}).get("n") or 0)
+
+    def list_site_events(self, domain: str, start, end) -> list[dict]:
+        """Événements d'une fenêtre [start, end[ — lus par le moteur de métriques."""
+        return self._query(
+            """
+            SELECT id, session_id, event_type, action, path, referer,
+                   utm_source, utm_medium, utm_campaign, occurred_at AS ts
+            FROM site_events
+            WHERE domain = %s AND occurred_at >= %s AND occurred_at < %s
+            ORDER BY occurred_at, id
+            """,
+            (domain, start, end),
+        )
+
+    def list_bot_content_rows(self, domain: str, start, end) -> list[dict]:
+        """Contenus demandés par les services IA sur la fenêtre (carte D)."""
+        return self._query(
+            """
+            SELECT bot_name, bot_category, path,
+                   COUNT(*) AS requests,
+                   COUNT(*) FILTER (WHERE status < 400) AS ok
+            FROM bot_hits
+            WHERE domain = %s AND ts >= %s AND ts < %s
+            GROUP BY bot_name, bot_category, path
+            ORDER BY requests DESC
+            """,
+            (domain, start, end),
+        )
+
     # --- Documents ---------------------------------------------------------
     def list_documents(self, org_id: Optional[int], doc_type: Optional[str]) -> list[dict]:
         rows = self._query(

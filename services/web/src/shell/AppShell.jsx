@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthProvider.jsx";
+import ErrorBoundary from "../components/ErrorBoundary.jsx";
 import Icon from "../components/Icon.jsx";
 import Logo from "../components/Logo.jsx";
 import Avatar from "../components/Avatar.jsx";
@@ -9,11 +10,14 @@ import { useFocusScope } from "../lib/focus.js";
 
 /**
  * Destinations de premier niveau du Workspace : c'est le **sélecteur de brique**.
- * Chaque entrée change de section (messagerie, dashboard, facturation…). Ajouter
+ * Chaque entrée change de section (dashboard, messagerie, facturation…). Ajouter
  * une brique se limite à une entrée ici (et à une route dans `App.jsx`), sans
  * toucher aux autres briques : elles restent indépendantes.
  */
-const DESTINATIONS = [{ to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox }];
+const DESTINATIONS = [
+  { to: "/dashboard", label: "Dashboard", Icon: Icon.Panel },
+  { to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox },
+];
 
 function SidebarLink({ to, label, Icon: Component }) {
   return (
@@ -89,6 +93,7 @@ function SidebarContent({ onNavigate }) {
 export default function AppShell() {
   const [navOpen, setNavOpen] = useState(false);
   const drawerRef = useRef(null);
+  const location = useLocation();
   // Tiroir mobile : focus maintenu dedans, « Échap » referme, retour au déclencheur (T19).
   useFocusScope(navOpen, drawerRef, () => setNavOpen(false), { trap: true });
 
@@ -125,7 +130,13 @@ export default function AppShell() {
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <Outlet />
+        {/* Chaque page est protégée pour son propre rendu : une panne de la
+            messagerie n'affecte pas le dashboard, et la barre latérale (au-dessus
+            de cette zone) reste toujours accessible. La clé réarme la protection
+            à chaque changement de page. */}
+        <ErrorBoundary key={location.pathname}>
+          <Outlet />
+        </ErrorBoundary>
       </main>
     </div>
   );

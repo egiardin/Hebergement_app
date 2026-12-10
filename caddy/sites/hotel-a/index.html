@@ -1,8 +1,64 @@
 <!DOCTYPE html>
 <html lang="fr">
-<head><meta charset="UTF-8"><title>Hôtel A</title></head>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hôtel A</title>
+</head>
 <body>
   <h1>Bienvenue à l'Hôtel A</h1>
   <p>Tarif chambre double : 120 € / nuit.</p>
+
+  <!--
+    Actions suivies par le Dashboard. Les libellés du Dashboard reflètent le
+    signal réellement observé : « Appeler » et « Réserver » s'arrêtent au clic.
+  -->
+  <p>
+    <a href="tel:+33123456789">Appeler la réception</a><br />
+    <a href="https://booking.example.com/hotel-a" data-pierre-action="book">
+      Réserver en ligne
+    </a>
+  </p>
+
+  <!--
+    Formulaire de contact. Le contenu saisi n'est **jamais** transmis à la
+    mesure : seule l'action « Formulaire de contact » est signalée, et
+    uniquement lorsque l'envoi est confirmé par le serveur du formulaire.
+  -->
+  <form id="contact" method="post" action="/contact">
+    <label>Votre e-mail <input type="email" name="email" required /></label>
+    <label>Votre message <textarea name="message" required></textarea></label>
+    <button type="submit">Envoyer la demande</button>
+  </form>
+
+  <script>
+    // La mesure attend la **confirmation du serveur** du formulaire : on
+    // remplace l'envoi natif par un POST, puis on signale l'action au module.
+    document.getElementById("contact").addEventListener("submit", function (event) {
+      event.preventDefault();
+      fetch("/contact", { method: "POST", body: new FormData(event.target) })
+        .then(function () {
+          if (window.pierreMeasure) window.pierreMeasure.formConfirmed();
+          alert("Votre demande a bien été envoyée.");
+          event.target.reset();
+        })
+        .catch(function () {
+          alert("L'envoi a échoué. Merci de réessayer.");
+        });
+    });
+  </script>
+
+  <!--
+    Module de mesure Pierre — clé de collecte du site Hôtel A.
+    La clé est **dérivée du domaine** côté serveur (`hotel-a.localhost` →
+    `site-hotel-a-localhost`) : elle ne change pas d'une installation à l'autre.
+    `data-endpoint` pointe vers l'API Pierre (même machine, autre origine).
+  -->
+  <script
+    src="/pierre-measure.js"
+    data-site-key="site-hotel-a-localhost"
+    data-endpoint="http://app.localhost/api/dashboard/collect"
+    defer
+  ></script>
 </body>
 </html>

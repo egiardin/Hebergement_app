@@ -172,3 +172,134 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
 - `GET /api/mail/sync/events?mailbox_id=1` — flux **SSE** des changements de la boîte (T18) : push natif Stalwart (`eventSourceUrl`, RFC 8620 §7.3) relayé par l'API.
   - Réponse `text/event-stream` : une trame `data: { "changed": { "Email": "e2", ... } }` par événement d'état (types suivis **uniquement**), plus des commentaires `: ping` de maintien. Le client s'y abonne en **`fetch`** (le jeton voyage dans l'en-tête `Authorization`, qu'`EventSource` ne permet pas de poser).
   - **503** (`pushUnavailable`) si la boîte n'annonce pas d'`eventSourceUrl` ; toute coupure du flux est traitée côté client comme un **repli vers le sondage**. **Mono-boîte obligatoire** (422 sur `"all"`).
+
+## 6. Dashboard hôtelier V1 (mission temporaire — TRAE)
+
+Le Dashboard est une brique **sœur** de la messagerie : routes de premier niveau,
+modules et données propres, **aucune dépendance** à `MailProvider`, `/api/mail`
+ou Stalwart. Il lit deux sources : les **visites humaines** mesurées sur le site
+de l'hôtel (table `site_events`) et le trafic **des services IA** déjà collecté
+(table `bot_hits`).
+
+### Périmètre des hôtels (identique à §2)
+- Rôle `client` : borné à l'organisation de son JWT (`domain` interdit → **403**).
+- Rôle `admin` **hors impersonation** : doit choisir un hôtel (`?domain=`), sinon **400**.
+- Rôle `admin` **en impersonation** : borné à l'organisation impersonnée.
+
+### Périodes
+Trois valeurs acceptées (toute autre → **422**), bornes calculées **côté serveur**
+dans le fuseau de l'hôtel (`DEFAULT_TIMEZONE`, défaut `Europe/Paris`) :
+- `7d` — **sept derniers jours complets** (défaut) ;
+- `1m` — un mois glissant, de date à date ;
+- `3m` — trois mois glissants, de date à date.
+
+La fenêtre se termine **aujourd'hui à minuit** (la journée en cours, incomplète,
+n'est pas comptée). `coverage` vaut `full`, `partial` (la mesure a commencé après
+le début de la période) ou `none` (aucune mesure reçue : *source à connecter*).
+`compare` n'est `true` que si la fenêtre **précédente de même durée** est
+entièrement couverte (sinon `previous_sessions`/`delta` sont absents).
+
+### `GET /api/dashboard/summary?period=7d|1m|3m[&domain=<slug>]`
+Réponse 200 :
+
+```json
+{
+  "scope": { "role": "client", "org_id": 1, "hotel": "Hôtel A",
+             "domain": "hotel-a.localhost", "impersonating": false },
+  "period": { "key": "7d", "label": "7 derniers jours",
+              "start": "2026-12-03T00:00:00Z", "end": "2026-12-10T00:00:00Z",
+              "previous_start": "2026-11-26T00:00:00Z", "previous_end": "2026-12-03T00:00:00Z",
+              "days": 7, "timezone": "Europe/Paris",
+              "coverage": "full|partial|none", "compare": true },
+  "cards": {
+    "visits":  { "status": "ok", "sessions": 3,
+                 "top_pages": [ { "path": "/chambres", "sessions": 2 } ],
+                 "previous_sessions": 1, "delta": 2 },
+    "actions": { "status": "ok", "action_sessions": 2, "share": 0.6667,
+                 "sessions": 3,
+                 "lines": [ { "action": "form", "label": "Formulaire de contact",
+                              "measure": "envoi confirmé par le serveur du formulaire",
+                              "sessions": 1 } ],
+                 "overlap_note": "Une même visite peut cumuler plusieurs actions…" },
+    "sources": { "status": "ok", "total_sessions": 3,
+                 "channels": [ { "channel": "search_engines", "label": "Moteurs de recherche",
+                                 "sessions": 2, "share": 0.6667,
+                                 "action_sessions": 1, "paid_sessions": 0 } ] },
+    "ai":      { "status": "ok",
+                 "services": [ { "name": "OpenAI", "category": "search",
+                                 "category_label": "recherche", "requests": 20 } ],
+                 "top_content": [ { "path": "/tarifs", "requests": 10, "ok": 8,
+                                    "services": ["OpenAI"] } ],
+                 "category_labels": { "search": "recherche", "user": "accès utilisateur",
+                                      "training": "entraînement" } }
+  },
+  "generated_at": "2026-12-10T08:00:00Z"
+}
+```
+
+- Chaque carte porte son propre `status` (`ok` | `unavailable`) : **la panne d'une
+  source n'invalide pas les autres cartes** (`_card`, côté serveur).
+- **Visites (A)** : `sessions` = `session_id` **distincts** ; `top_pages` = top 3
+  des pages **après l'accueil**, classées par nombre de sessions distinctes.
+- **Actions (B)** : `action_sessions` = sessions ayant au moins **une** action ;
+  `share` = part de ces sessions dans les visites. Les `lines` comptent chaque
+  action en sessions distinctes. **Chevauchement assumé** : une session qui
+  appelle *et* réserve compte une fois dans le total et une fois dans **chaque**
+  ligne (le total ≤ somme des lignes). Les libellés décrivent le signal
+  réellement observé : pour le pilote, « Appeler » et « Réserver » **s'arrêtent
+  au clic**.
+- **Provenance (C)** : une **seule** source par session, décidée à son entrée par
+  priorité — **marquage de campagne reconnu**, puis **référent externe reconnu**,
+  puis « Accès direct ou origine inconnue ». Le total des canaux est **toujours
+  égal** au total des visites. `paid_sessions` conserve le détail payant de
+  Google Hotels / campagnes lorsqu'un marquage le fournit.
+- **Services IA (D)** : `services` = services observés (nom, catégorie, requêtes) ;
+  `top_content` = top 3 des contenus servis avec **réponse réussie** (HTTP < 400),
+  ressources techniques écartées. `category` distingue `search` (recherche),
+  `user` (accès utilisateur) et `training` (entraînement) quand la signature
+  disponible le permet.
+
+### `POST /api/dashboard/collect` — collecte publique
+Appelée par le **module de mesure** embarqué dans le site de l'hôtel. Le
+rattachement site → hôtel est fait **côté serveur** (clé publique → organisation) ;
+le client ne fournit **jamais** de `domain`.
+
+- Body : `{ "events": [ { "site_key": "site-hotel-a-localhost", "session_id": "…",
+  "event_type": "pageview|action", "action": "form|call|book|null",
+  "path": "/", "referer": "", "utm_source": "", "utm_medium": "",
+  "utm_campaign": "", "event_key": "…", "occurred_at": "ISO 8601" } ] }`
+- Réponse **202** : `{ "accepted": 6, "received": 6 }` (`accepted` = lignes
+  réellement insérées ; une **réémission** de même `event_key` est ignorée).
+- **CORS** : le module s'exécute sur le domaine de l'hôtel (origine différente de
+  l'API). `OPTIONS /api/dashboard/collect` (→ **204**) et la réponse **202**
+  portent `Access-Control-Allow-Origin: *` (route publique, sans identifiants).
+- Codes : **404** clé de site inconnue ; **413** lot > `DASHBOARD_MAX_BATCH` (50) ;
+  **429** débit > `DASHBOARD_RATE_PER_MINUTE` (600/min, sur l'horodatage
+  **serveur**) ; **422** action sans nature, lot mélangeant **plusieurs clés de
+  site** (tentative d'attribution à un autre hôtel), ou corps invalide.
+- **Déduplication** : contrainte `UNIQUE (domain, event_key)` ; `event_key`
+  fourni par le site, sinon dérivé. **Contenu des formulaires jamais transmis** :
+  seul l'événement `action=form` est envoyé, **après confirmation du serveur** du
+  formulaire.
+
+### Brancher un site hôtel (module de mesure)
+Le module réutilisable est `caddy/sites/hotel-a/pierre-measure.js`. Pour un
+nouvel hôtel : copier le fichier à la racine du site, puis ajouter en fin de
+`body` une balise `<script src="/pierre-measure.js" data-site-key="site-<domaine-en-slug>"
+data-endpoint="<api>/api/dashboard/collect" defer>`. La clé est **dérivée du
+domaine** côté serveur (`hotel-a.localhost` → `site-hotel-a-localhost`) : elle
+reste valable d'une installation à l'autre. Le module respecte « Do Not
+Track » et l'opposition du visiteur, envoie en arrière-plan (`sendBeacon`) et
+n'enregistre jamais le contenu des formulaires.
+
+### Liens à marquer (provenance)
+- **Fiche Google et cartes** : liens sortants avec `utm_medium=gmb` (ou
+  `utm_source=google_business`) ; une arrivée Google **générique** reste
+  « Moteurs de recherche » (un simple référent Google ne suffit pas à
+  identifier la fiche).
+- **Campagnes payantes** : `utm_medium=cpc` (ou `ppc`, `paid`, `ads`,
+  `display`…) ; une publicité Instagram identifiée va dans **Publicités**.
+  Google Hotels conserve le détail gratuit/payant via `utm_medium=hotels` (payant)
+  ou `gmb` (gratuit).
+- **QR codes / supports physiques** : `utm_medium=qr` (ou `utm_source=qr`).
+- **Réseaux sociaux** : `utm_medium=social` ou `utm_source=instagram|facebook|tiktok|linkedin`.

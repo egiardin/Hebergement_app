@@ -11,8 +11,13 @@ router = APIRouter()
 
 
 def resolve_domain(user: dict, domain: str | None) -> str:
-    """Le paramètre `domain` est réservé aux admins ; un client est scopé à son domaine."""
-    if user.get("role") == "admin":
+    """Le paramètre `domain` est réservé aux admins ; un client est scopé à son domaine.
+
+    Un administrateur **en impersonation** est traité comme un client : il est
+    borné au domaine de l'organisation qu'il a ouverte, même si son rôle reste
+    « admin » (le rôle est lu en base et n'est pas modifié par l'impersonation).
+    """
+    if user.get("role") == "admin" and not user.get("impersonating"):
         if not domain:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

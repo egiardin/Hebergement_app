@@ -80,7 +80,7 @@ flowchart LR
 
 ### 1.3 Flux métier de bout en bout
 
-- **Authentification** : `POST /api/auth/login` → JWT HS256 (claims `sub`, `email`, `role`, `org_id`, `impersonating`, `iat`, `exp`), `\`JWT_EXPIRE_MINUTES\`=720` ; mot de passe bcrypt ([security.py](../../services/api/app/security.py), [config.py](../../services/api/app/config.py)). L'impersonation admin produit un JWT scopé `org_id`, expiration 60 min.
+- **Authentification** : `POST /api/auth/login` → JWT HS256 (claims `sub`, `email`, `role`, `org_id`, `impersonating`, `iat`, `exp`), expiration `JWT_EXPIRE_MINUTES` = 720 ; mot de passe bcrypt ([security.py](../../services/api/app/security.py), [config.py](../../services/api/app/config.py)). L'impersonation admin produit un JWT scopé `org_id`, expiration 60 min.
 - **Sélection compte/projet** : l'`org_id` du JWT borne toutes les lectures ; le frontend choisit une boîte parmi `GET /api/mail/accounts`. **Un seul backend possède la DB** (`PgRepo`, [db.py](../../services/api/app/db.py#L41)).
 - **Déploiement de ressources IA** : pas de « déploiement » applicatif exposé ; les sites statiques sont servis par Caddy et l'ajout de site se fait par le **MCP** `add_client_site` (écriture Caddyfile + reload) — **non branché**. Les ressources GEO (collecteur) alimentent `bot_hits`.
 - **Messagerie** : `réception` = Stalwart (dossier JMAP) → API `GET /api/mail/threads` ; `envoi` = `POST /api/mail/send` avec **idempotence** (`client_key` → `Message-ID` déterministe + verrou `pg_advisory_xact_lock`) ; **push** SSE relayé depuis Stalwart (`GET /api/mail/sync/events`).

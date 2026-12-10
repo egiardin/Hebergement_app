@@ -106,6 +106,14 @@ class FakeRepo:
             2: [],
         }
         self.grants: dict[int, set[int]] = {}
+        # --- Dashboard hôtelier V1 -----------------------------------------
+        # Un site rattaché à chaque organisation (clé publique -> domaine).
+        self.sites = {
+            "site-1": {"id": 1, "org_id": 1, "domain": ORG_HOTEL_A["domain"]},
+            "site-2": {"id": 2, "org_id": 2, "domain": ORG_RESTO_B["domain"]},
+        }
+        self.site_events: list[dict] = []
+        self.bot_rows: list[dict] = []
 
     # --- Injection de données ---------------------------------------------
     def add_user(self, user):
@@ -182,6 +190,64 @@ class FakeRepo:
             if doc["id"] == doc_id:
                 return dict(doc)
         return None
+
+    # --- Dashboard hôtelier V1 --------------------------------------------
+    def get_org_by_domain(self, domain):
+        for org in self.orgs.values():
+            if org["domain"] == domain:
+                return dict(org)
+        return None
+
+    def get_site_by_key(self, site_key):
+        site = self.sites.get(site_key)
+        return dict(site) if site else None
+
+    def insert_site_events(self, rows):
+        inserted = 0
+        for row in rows:
+            (domain, session_id, event_type, action, path, referer,
+             utm_source, utm_medium, utm_campaign, event_key, occurred_at) = row
+            if any(
+                event["domain"] == domain and event["event_key"] == event_key
+                for event in self.site_events
+            ):
+                continue  # réémission ignorée (même clé d'idempotence)
+            self.site_events.append(
+                {
+                    "id": len(self.site_events) + 1,
+                    "domain": domain,
+                    "session_id": session_id,
+                    "event_type": event_type,
+                    "action": action,
+                    "path": path,
+                    "referer": referer,
+                    "utm_source": utm_source,
+                    "utm_medium": utm_medium,
+                    "utm_campaign": utm_campaign,
+                    "event_key": event_key,
+                    "ts": occurred_at,
+                }
+            )
+            inserted += 1
+        return inserted
+
+    def site_events_first_ts(self, domain):
+        stamps = [event["ts"] for event in self.site_events if event["domain"] == domain]
+        return min(stamps) if stamps else None
+
+    def count_site_events_since(self, domain, since):
+        return 0  # pas de limitation de débit dans les tests
+
+    def list_site_events(self, domain, start, end):
+        rows = [
+            dict(event)
+            for event in self.site_events
+            if event["domain"] == domain and start <= event["ts"] < end
+        ]
+        return sorted(rows, key=lambda event: (event["ts"], event["id"]))
+
+    def list_bot_content_rows(self, domain, start, end):
+        return [dict(row) for row in self.bot_rows]
 
 
 def _public_document(doc):

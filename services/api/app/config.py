@@ -36,3 +36,13 @@ MAIL_MAX_ATTACHMENTS_BYTES = _int_env("MAIL_MAX_ATTACHMENTS_BYTES", 50_000_000)
 MAIL_RETENTION_DAYS = _int_env("MAIL_RETENTION_DAYS", 30)
 # Cadence de la tâche de fond qui réveille les fils « En attente » (T15).
 MAIL_SNOOZE_POLL_SECONDS = _int_env("MAIL_SNOOZE_POLL_SECONDS", 60)
+
+# Fuseau par défaut du projet (Dashboard hôtelier V1). Sert à calculer les bornes
+# de période « côté serveur » quand l'hôtel n'a pas de fuseau propre. Les messages
+# de période affichés au directeur sont ainsi stables quel que soit le poste.
+DEFAULT_TIMEZONE = os.environ.get("DEFAULT_TIMEZONE", "Europe/Paris")
+
+# Bornes de la collecte publique : taille maximale d'un lot d'événements et
+# nombre maximal d'événements acceptés par minute et par site (débit borné).
+DASHBOARD_MAX_BATCH = _int_env("DASHBOARD_MAX_BATCH", 50)
+DASHBOARD_RATE_PER_MINUTE = _int_env("DASHBOARD_RATE_PER_MINUTE", 600)

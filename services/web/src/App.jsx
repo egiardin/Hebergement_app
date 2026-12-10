@@ -3,6 +3,7 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import { useAuth } from "./auth/AuthProvider.jsx";
 import AppShell from "./shell/AppShell.jsx";
 import LoginPage from "./pages/LoginPage.jsx";
+import DashboardPage from "./pages/DashboardPage.jsx";
 import MailPage from "./pages/MailPage.jsx";
 import AdminPage from "./pages/AdminPage.jsx";
 
@@ -33,6 +34,9 @@ export default function App() {
         }
       >
         <Route index element={<Navigate to="/messagerie" replace />} />
+        {/* Brique Dashboard : route de premier niveau, sœur de la messagerie.
+            Elle vit sa propre vie (aucune dépendance à MailProvider). */}
+        <Route path="dashboard" element={<DashboardPage />} />
         {/* Une seule route à segments optionnels : MailProvider reste monté,
             donc les brouillons survivent aux changements d'URL. */}
         <Route path="messagerie/:mailboxId?/:folderId?" element={<MailPage />} />

@@ -1,0 +1,262 @@
+"""Section 6 — Dashboard hôtelier V1.
+
+Deux routes, volontairement séparées :
+
+- `GET /api/dashboard/summary` : lecture **protégée**. Le serveur calcule toutes
+  les métriques (via `app/dashboard.py`) et applique le périmètre de l'hôtel.
+- `POST /api/dashboard/collect` : collecte **publique**, appelée par le module de
+  mesure embarqué dans un site hôtel. Elle rattache le site à son hôtel **côté
+  serveur** (clé publique → organisation), valide les événements, borne le débit
+  et ignore les réémissions.
+
+Le Dashboard ne dépend **ni** de la messagerie, **ni** de Stalwart : cette section
+n'importe que la base et `app/dashboard.py`.
+"""
+from datetime import datetime, timedelta, timezone
+import logging
+from typing import Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, Field
+
+from .. import dashboard
+from ..config import DEFAULT_TIMEZONE, DASHBOARD_MAX_BATCH, DASHBOARD_RATE_PER_MINUTE
+from ..db import PgRepo
+from ..deps import get_current_user, get_repo
+from .analytics import resolve_domain
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+MAX_TEXT = 300  # borne défensive sur les champs texte collectés
+
+# Le module de mesure s'exécute sur le **domaine de l'hôtel**, donc à une origine
+# différente de l'API : on ouvre la seule route publique de collecte en CORS
+# (`*`, sans identifiants — la route ne lit aucune donnée authentifiée).
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "600",
+}
+
+
+def _card(builder) -> dict:
+    """Calcule une carte en isolant sa panne : une source en échec ne fait pas
+    tomber les autres cartes. Le client affiche « Indisponible » sur celle-ci."""
+    try:
+        return {"status": "ok", **builder()}
+    except Exception:  # noqa: BLE001 — panne partielle volontairement absorbée
+        logger.exception("Carte du Dashboard indisponible")
+        return {"status": "unavailable"}
+
+
+
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Ramène un horodatage de base en UTC (les colonnes TIMESTAMPTZ sont déjà
+    à fuseau, mais une valeur naïve est supposée UTC plutôt que de casser)."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Lecture protégée
+# ---------------------------------------------------------------------------
+@router.get("/summary")
+def summary(
+    period: str = "7d",
+    domain: str | None = None,
+    user: dict = Depends(get_current_user),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Résumé du Dashboard pour une période. Bornes calculées côté serveur."""
+    if period not in dashboard.PERIODS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Période invalide : valeurs acceptées « 7d », « 1m » ou « 3m ».",
+        )
+
+    target = resolve_domain(user, domain)
+    now = datetime.now(timezone.utc)
+    window = dashboard.resolve_period(period, now, DEFAULT_TIMEZONE)
+
+    events = repo.list_site_events(target, window["start"], window["end"])
+
+    # Couverture de la période, signalée honnêtement au directeur :
+    # - « none »    : aucune mesure n'a jamais été enregistrée (source à connecter) ;
+    # - « partial »  : la mesure a commencé **après** le début de la période ;
+    # - « full »     : toute la période est couverte.
+    first_ts = _as_utc(repo.site_events_first_ts(target))
+    if first_ts is None:
+        coverage = "none"
+    elif first_ts > window["start"]:
+        coverage = "partial"
+    else:
+        coverage = "full"
+    # Comparaison possible seulement si la fenêtre précédente est entièrement couverte.
+    compare = first_ts is not None and first_ts <= window["previous"]["start"]
+    prev_events = (
+        repo.list_site_events(target, window["previous"]["start"], window["previous"]["end"])
+        if compare
+        else None
+    )
+
+    # Chaque carte est calculée en isolation : si une source tombe (ex. table des
+    # bots indisponible), les cartes des autres sources restent lisibles.
+    cards = {
+        "visits": _card(lambda: dashboard.count_visits(events, prev_events)),
+        "actions": _card(lambda: dashboard.count_actions(events)),
+        # `own_host = target` : une navigation interne n'est pas une provenance.
+        "sources": _card(lambda: dashboard.count_sources(events, target)),
+        "ai": _card(
+            lambda: dashboard.count_ai(
+                repo.list_bot_content_rows(target, window["start"], window["end"])
+            )
+        ),
+    }
+
+    hotel = user.get("org_name")
+    if not hotel:
+        org = repo.get_org_by_domain(target)
+        hotel = (org or {}).get("name") or target
+
+    return {
+        "scope": {
+            "role": user.get("role"),
+            "org_id": user.get("org_id"),
+            "hotel": hotel,
+            "domain": target,
+            "impersonating": bool(user.get("impersonating")),
+        },
+        "period": {
+            "key": window["key"],
+            "label": window["label"],
+            "start": dashboard.iso(window["start"]),
+            "end": dashboard.iso(window["end"]),
+            "previous_start": dashboard.iso(window["previous"]["start"]),
+            "previous_end": dashboard.iso(window["previous"]["end"]),
+            "days": window["days"],
+            "timezone": window["timezone"],
+            "coverage": coverage,
+            "compare": compare,
+        },
+        "cards": cards,
+        "generated_at": dashboard.iso(now),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Collecte publique
+# ---------------------------------------------------------------------------
+class CollectEvent(BaseModel):
+    """Un événement de session envoyé par le module de mesure d'un site."""
+
+    site_key: str = Field(min_length=1, max_length=MAX_TEXT)
+    session_id: str = Field(min_length=1, max_length=MAX_TEXT)
+    event_type: Literal["pageview", "action"]
+    action: Optional[Literal["form", "call", "book"]] = None
+    path: str = Field(default="/", max_length=MAX_TEXT)
+    referer: str = Field(default="", max_length=MAX_TEXT)
+    utm_source: str = Field(default="", max_length=MAX_TEXT)
+    utm_medium: str = Field(default="", max_length=MAX_TEXT)
+    utm_campaign: str = Field(default="", max_length=MAX_TEXT)
+    event_key: Optional[str] = Field(default=None, max_length=MAX_TEXT)
+    occurred_at: Optional[datetime] = None
+
+
+class CollectPayload(BaseModel):
+    events: list[CollectEvent] = Field(min_length=1)
+
+
+def _event_key(event: CollectEvent) -> str:
+    """Clé d'idempotence : fournie par le site, sinon dérivée de l'événement."""
+    if event.event_key:
+        return event.event_key
+    stamp = event.occurred_at.isoformat() if event.occurred_at else ""
+    return "|".join(
+        [event.session_id, event.event_type, event.action or "", event.path, stamp]
+    )
+
+
+@router.options("/collect", status_code=status.HTTP_204_NO_CONTENT)
+def collect_preflight():
+    """Réponse au contrôle préalable CORS du module de mesure (origine de l'hôtel)."""
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=CORS_HEADERS)
+
+
+@router.post("/collect", status_code=status.HTTP_202_ACCEPTED)
+def collect(
+    payload: CollectPayload,
+    response: Response,
+    repo: PgRepo = Depends(get_repo),
+):
+    """Reçoit un lot d'événements d'un site hôtel (route publique)."""
+    response.headers.update(CORS_HEADERS)
+    if len(payload.events) > DASHBOARD_MAX_BATCH:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Lot trop volumineux : {DASHBOARD_MAX_BATCH} événements maximum.",
+        )
+
+    # Un lot ne concerne qu'**un seul** site : toutes les clés doivent être
+    # identiques. Sinon un client pourrait glisser l'événement d'un autre hôtel
+    # dans le lot et l'attribuer au site appelant — le rattachement est fait
+    # **côté serveur** à partir de la clé, jamais fourni par le client.
+    if len({event.site_key for event in payload.events}) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Un lot ne peut concerner qu'un seul site (clé de collecte hétérogène).",
+        )
+
+    site = repo.get_site_by_key(payload.events[0].site_key)
+    if site is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Site inconnu : clé de collecte invalide.",
+        )
+    domain = site["domain"]
+
+    # Débit borné, sur l'horodatage **serveur** (insensible à l'heure du client).
+    now = datetime.now(timezone.utc)
+    recent = repo.count_site_events_since(domain, now - timedelta(minutes=1))
+    if recent + len(payload.events) > DASHBOARD_RATE_PER_MINUTE:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Trop d'événements reçus ; réessaie plus tard.",
+        )
+
+    rows = []
+    for event in payload.events:
+        if event.event_type == "action" and event.action is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Une action doit préciser sa nature (form, call ou book).",
+            )
+        occurred = event.occurred_at
+        if occurred is None:
+            occurred = now
+        elif occurred.tzinfo is None:
+            occurred = occurred.replace(tzinfo=timezone.utc)
+        elif occurred > now:
+            occurred = now  # on refuse le futur (horloge client déréglée)
+        rows.append(
+            (
+                domain,
+                event.session_id,
+                event.event_type,
+                event.action if event.event_type == "action" else None,
+                event.path or "/",
+                event.referer or "",
+                event.utm_source or "",
+                event.utm_medium or "",
+                event.utm_campaign or "",
+                _event_key(event),
+                occurred,
+            )
+        )
+
+    inserted = repo.insert_site_events(rows)
+    return {"accepted": inserted, "received": len(rows)}
