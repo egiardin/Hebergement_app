@@ -14,12 +14,13 @@ export function safeInternalPath(value) {
 }
 
 export default function LoginPage() {
-  const { user, ready, login } = useAuth();
+  const { user, ready, login, landing } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  // Après connexion, on restaure la destination interne demandée (ex. `/dashboard`),
-  // sinon on retombe sur la messagerie.
-  const destination = safeInternalPath(location.state?.from) || "/messagerie";
+  // Après connexion : la destination **interne** demandée prime, sinon la
+  // première page autorisée renvoyée par le serveur (`landing`), sinon la messagerie.
+  const requested = safeInternalPath(location.state?.from);
+  const destination = requested || landing || "/messagerie";
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -32,8 +33,8 @@ export default function LoginPage() {
     setError("");
     setBusy(true);
     try {
-      await login(email.trim(), password);
-      navigate(destination, { replace: true });
+      const signedIn = await login(email.trim(), password);
+      navigate(requested || signedIn?.landing || "/messagerie", { replace: true });
     } catch (failure) {
       setError(failure?.detail || "Connexion impossible. Réessaie.");
     } finally {

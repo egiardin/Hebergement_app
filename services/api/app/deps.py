@@ -1,13 +1,23 @@
-"""Dépendances FastAPI : dépôt PostgreSQL, utilisateur courant, garde admin."""
+"""Dépendances FastAPI : dépôt PostgreSQL, session courante et contrôle des droits.
+
+Toute vérification d'accès est **centralisée ici** : chaque route protégée
+déclare la permission qu'elle exige, et la session (utilisateur, hôtel, droits)
+est reconstruite depuis la base à **chaque** requête — jamais depuis le jeton
+seul. Un droit retiré, un compte désactivé ou une session révoquée prennent donc
+effet immédiatement, y compris pour une session déjà ouverte.
+"""
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from . import access
 from .db import PgRepo, get_connection
-from .security import decode_token
+from .security import decode_token, session_epoch
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 PASSWORD_FIELDS = {"password_hash"}
+# Champs internes ajoutés à la session : jamais renvoyés par l'API.
+INTERNAL_FIELDS = {"impersonating", "permissions", "hotel_admin", "platform_admin"}
 
 
 def get_repo():
@@ -36,11 +46,25 @@ def get_token_payload(
         )
 
 
+def _granted_permissions(repo, user_id: int) -> list[str]:
+    """Droits explicites d'un membre. Un dépôt sans cette capacité (appels
+    techniques, anciens doubles de test) est traité comme « aucun droit stocké »."""
+    reader = getattr(repo, "list_user_permissions", None)
+    if reader is None:
+        return []
+    return list(reader(user_id) or [])
+
+
 def get_current_user(
     payload: dict = Depends(get_token_payload),
     repo: PgRepo = Depends(get_repo),
 ) -> dict:
-    """Reconstruit l'utilisateur depuis le JWT, en appliquant un éventuel scope d'impersonation."""
+    """Reconstruit la session depuis le JWT **et la base**.
+
+    Refuse un jeton dont la portée de session ne correspond plus (accès révoqué)
+    ou dont le compte a été désactivé : la vérification s'appuie sur un état lu
+    en base, pas sur le contenu du jeton.
+    """
     try:
         user_id = int(payload["sub"])
     except (KeyError, TypeError, ValueError):
@@ -50,31 +74,106 @@ def get_current_user(
     if user is None:
         raise HTTPException(status_code=401, detail="Utilisateur introuvable.")
 
-    user = {k: v for k, v in user.items() if k not in PASSWORD_FIELDS}
+    if (user.get("status") or access.STATUS_ACTIVE) != access.STATUS_ACTIVE:
+        raise HTTPException(status_code=401, detail="Ce compte a été désactivé.")
+
     impersonating = bool(payload.get("impersonating"))
+    # Une session d'assistance est un jeton de l'admin Pierre borné à un hôtel :
+    # la portée de session est celle de l'admin, pas celle d'un membre de l'hôtel.
+    if not impersonating and session_epoch(user) != int(payload.get("epoch") or 1):
+        raise HTTPException(status_code=401, detail="Session révoquée. Reconnecte-toi.")
+
+    user = {k: v for k, v in user.items() if k not in PASSWORD_FIELDS}
     scoped_org_id = payload.get("org_id")
 
     if scoped_org_id is not None:
         user["org_id"] = scoped_org_id
 
-    if impersonating and scoped_org_id is not None:
-        org = repo.get_org(scoped_org_id)
-        if org is not None:
-            user["org_name"] = org["name"]
-            user["domain"] = org["domain"]
-            user["plan"] = org["plan"]
+    if (impersonating or user.get("org_id") is not None) and scoped_org_id is not None:
+        if impersonating:
+            org = repo.get_org(scoped_org_id)
+            if org is not None:
+                user["org_name"] = org["name"]
+                user["domain"] = org["domain"]
+                user["plan"] = org["plan"]
 
     user["impersonating"] = impersonating
+    user["org_role"] = user.get("org_role") or access.ORG_ROLE_MEMBER
+    # Assumer le rôle d'admin d'hôtel sur le seul hôtel ouvert en assistance.
+    if impersonating:
+        user["org_role"] = access.ORG_ROLE_ADMIN
+    user["permissions"] = access.permissions_for(user, _granted_permissions(repo, user_id))
+    user["hotel_admin"] = access.can_manage_hotel(user)
+    user["platform_admin"] = access.is_platform_admin(user)
     return user
 
 
-def require_admin(user: dict = Depends(get_current_user)) -> dict:
-    if user.get("role") != "admin":
+def require_permission(permission: str):
+    """Garde paramétrée : la route déclare la permission qu'elle exige."""
+
+    def dependency(user: dict = Depends(get_current_user)) -> dict:
+        if not access.has_permission(user, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Ton accès ne couvre pas cette fonction.",
+            )
+        return user
+
+    return dependency
+
+
+def require_platform_admin(user: dict = Depends(get_current_user)) -> dict:
+    """Admin Pierre en session normale : refuse toute session d'assistance."""
+    if not access.is_platform_admin(user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Accès réservé à l'administrateur.",
+            detail="Accès réservé à l'administration Pierre.",
         )
     return user
+
+
+# Compatibilité : ancien nom de la garde d'administration globale.
+require_admin = require_platform_admin
+
+
+def require_hotel_manage(user: dict = Depends(get_current_user)) -> dict:
+    """« Gérer mon hôtel » : admin d'hôtel, admin Pierre ou assistance bornée."""
+    if not access.can_manage_hotel(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Gestion de l'hôtel réservée à son administrateur.",
+        )
+    return user
+
+
+def hotel_scope(user: dict, org_id: int | None) -> int:
+    """Hôtel sur lequel porte une action de gestion.
+
+    - admin d'hôtel / assistance : son seul hôtel (le paramètre, s'il est fourni,
+      doit correspondre — sinon 403) ;
+    - admin Pierre : l'hôtel doit être explicitement choisi.
+    """
+    if access.is_platform_admin(user):
+        if org_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Choisis l'hôtel à administrer (paramètre 'org_id').",
+            )
+        return org_id
+
+    own_org_id = user.get("org_id")
+    if own_org_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Aucun hôtel n'est rattaché à ta session.",
+        )
+    if org_id is not None and org_id != own_org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cette action est bornée à ton hôtel.",
+        )
+    return own_org_id
+
 
 def get_db():
     """Fournit une connexion PostgreSQL brute (cycle de vie par requête)."""

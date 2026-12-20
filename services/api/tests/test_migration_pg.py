@@ -1,0 +1,411 @@
+"""Tests — Section 5 : migration 003 et transactions sur **PostgreSQL 16 réel**.
+
+Deux familles de garanties, impossibles à établir avec le `FakeRepo` :
+
+1. **Migration des accès** (`003_hotel_accounts_permissions.sql`) : reprise des
+   accès effectifs d'avant bascule (règles 1 à 6), précontrôles bloquants,
+   idempotence — un rejeu **préserve** les révocations et modifications faites
+   après le premier passage (marqueur `users.access_migrated_at`).
+2. **Atomicité des écritures** : la création d'un compte **et** de ses droits
+   réussissent ou s'annulent ensemble ; une invitation n'est consommée qu'une fois.
+
+Isolation : chaque test crée un **schéma jetable** dans la base pointée et le
+supprime à la fin — aucun effet de bord, rejouable.
+
+Exécution (un serveur PostgreSQL 16 joignable) — conteneur jetable, sans toucher
+à `docker-compose.yml` :
+
+    docker run -d --rm --name pierre_pg_mig \\
+        -e POSTGRES_USER=admin -e POSTGRES_PASSWORD=supersecret_local \\
+        -e POSTGRES_DB=hebergeur_ia -p 55432:5432 postgres:16-alpine
+    TEST_DATABASE_URL=postgresql://admin:supersecret_local@localhost:55432/hebergeur_ia \\
+        pytest services/api/tests/test_migration_pg.py
+
+Si aucun serveur n'est joignable, le module est **ignoré** (suite verte hors
+infrastructure).
+"""
+import os
+import uuid
+
+import psycopg2
+import pytest
+
+from app.config import DATABASE_URL
+from app.db import PgRepo
+
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL") or DATABASE_URL
+MIGRATION_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "migrations", "003_hotel_accounts_permissions.sql"
+)
+
+CLIENT_PERMISSIONS = {
+    "dashboard.read",
+    "analytics.read",
+    "documents.read",
+    "mail.read",
+    "mail.send",
+    "mail.manage",
+}
+
+# Base gelée (`db/init.sql`) : uniquement les tables touchées par la migration et
+# les mesures de préservation (documents/analytics). On ne modifie pas le fichier.
+BASE_DDL = """
+CREATE TABLE organizations (
+    id     SERIAL PRIMARY KEY,
+    name   TEXT NOT NULL,
+    domain TEXT UNIQUE NOT NULL,
+    plan   TEXT NOT NULL DEFAULT 'analyse' CHECK (plan IN ('heberge', 'analyse')),
+    stripe_customer_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE users (
+    id            SERIAL PRIMARY KEY,
+    org_id        INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+    email         TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    full_name     TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'client' CHECK (role IN ('client', 'admin')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE mailboxes (
+    id                    SERIAL PRIMARY KEY,
+    org_id                INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    address               TEXT UNIQUE NOT NULL,
+    display_name          TEXT NOT NULL,
+    color_tag             TEXT NOT NULL DEFAULT '#18181b',
+    signature_html        TEXT NOT NULL DEFAULT '',
+    stalwart_principal    TEXT NOT NULL,
+    credentials_encrypted TEXT NOT NULL,
+    is_default            BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE user_mailboxes (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, mailbox_id)
+);
+CREATE TABLE documents (
+    id           SERIAL PRIMARY KEY,
+    org_id       INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    doc_type     TEXT NOT NULL CHECK (doc_type IN ('weekly_report', 'invoice')),
+    title        TEXT NOT NULL,
+    period_start DATE,
+    period_end   DATE,
+    file_path    TEXT NOT NULL,
+    amount_cents INTEGER,
+    status       TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready', 'paid', 'pending')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE bot_hits (
+    id           BIGSERIAL PRIMARY KEY,
+    domain       TEXT NOT NULL,
+    ts           TIMESTAMPTZ NOT NULL,
+    path         TEXT NOT NULL,
+    bot_name     TEXT NOT NULL,
+    bot_category TEXT NOT NULL,
+    hit_type     TEXT NOT NULL DEFAULT 'crawl',
+    referer      TEXT NOT NULL DEFAULT '',
+    bytes_sent   INTEGER NOT NULL DEFAULT 0,
+    status       SMALLINT NOT NULL,
+    latency_ms   REAL NOT NULL
+);
+"""
+
+
+def _migration_sql() -> str:
+    with open(MIGRATION_PATH, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _apply_migration(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(_migration_sql())
+
+
+@pytest.fixture()
+def pg():
+    """Connexion à un schéma jetable isolé (tables de base créées)."""
+    try:
+        conn = psycopg2.connect(TEST_DATABASE_URL, connect_timeout=3)
+    except psycopg2.OperationalError:
+        pytest.skip("PostgreSQL 16 injoignable : test de migration ignoré.")
+
+    conn.autocommit = True
+    schema = f"acct_mig_{uuid.uuid4().hex[:10]}"
+    with conn.cursor() as cur:
+        cur.execute(f'CREATE SCHEMA "{schema}"')
+        cur.execute(f'SET search_path TO "{schema}"')
+        cur.execute(BASE_DDL)
+    try:
+        yield conn
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(f'DROP SCHEMA "{schema}" CASCADE')
+        conn.close()
+
+
+def _seed(conn) -> None:
+    """Copie représentative : hôtel avec boîtes, hôtel sans boîte, compte sans
+    rattachement (ancien « propriétaire »), compte mono-boîte, admin Pierre."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO organizations (id, name, domain, plan) VALUES "
+            "(1, 'Hôtel A', 'hotel-a.localhost', 'heberge'),"
+            "(2, 'Resto B', 'resto-b.localhost', 'analyse')"
+        )
+        cur.execute(
+            "INSERT INTO mailboxes (id, org_id, address, display_name, stalwart_principal,"
+            " credentials_encrypted) VALUES "
+            "(1, 1, 'contact@hotel-a.localhost', 'Réception', 'contact@hotel-a.localhost', 'x'),"
+            "(2, 1, 'resa@hotel-a.localhost', 'Réservations', 'resa@hotel-a.localhost', 'x'),"
+            "(3, 1, 'direction@hotel-a.localhost', 'Direction', 'direction@hotel-a.localhost', 'x')"
+        )
+        cur.execute(
+            "INSERT INTO users (id, org_id, email, password_hash, full_name, role) VALUES "
+            "(1, NULL, 'admin@pierre-ai.fr', 'hash-admin', 'Enzo', 'admin'),"
+            "(2, 1, 'proprietaire@hotel-a.localhost', 'hash-2', 'Propriétaire', 'client'),"
+            "(3, 1, 'reception@hotel-a.localhost', 'hash-3', 'Réception', 'client'),"
+            "(4, 2, 'resto@resto-b.localhost', 'hash-4', 'Resto', 'client')"
+        )
+        # Compte 3 : déjà limité à une boîte (rattachement explicite).
+        cur.execute("INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (3, 1)")
+        cur.execute(
+            "INSERT INTO documents (org_id, doc_type, title, file_path)"
+            " VALUES (1, 'invoice', 'Facture', '/tmp/f.pdf')"
+        )
+        cur.execute(
+            "INSERT INTO bot_hits (domain, ts, path, bot_name, bot_category, status, latency_ms)"
+            " VALUES ('hotel-a.localhost', NOW(), '/', 'OpenAI', 'search_bot', 200, 1.0)"
+        )
+
+
+def _visible_before(conn, user_id: int, org_id) -> set:
+    """Accès **effectif d'avant bascule** : rattachements s'ils existent, sinon
+    toutes les boîtes de l'hôtel (ancien « propriétaire »)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT mailbox_id FROM user_mailboxes WHERE user_id = %s", (user_id,))
+        links = {row[0] for row in cur.fetchall()}
+        if links:
+            return links
+        if org_id is None:
+            return set()
+        cur.execute("SELECT id FROM mailboxes WHERE org_id = %s", (org_id,))
+        return {row[0] for row in cur.fetchall()}
+
+
+def _links(conn, user_id: int) -> set:
+    with conn.cursor() as cur:
+        cur.execute("SELECT mailbox_id FROM user_mailboxes WHERE user_id = %s", (user_id,))
+        return {row[0] for row in cur.fetchall()}
+
+
+def _permissions(conn, user_id: int) -> set:
+    with conn.cursor() as cur:
+        cur.execute("SELECT permission FROM user_permissions WHERE user_id = %s", (user_id,))
+        return {row[0] for row in cur.fetchall()}
+
+
+# --- 1. Base neuve ----------------------------------------------------------
+
+def test_migration_applies_to_a_fresh_database(pg):
+    _apply_migration(pg)
+
+    with pg.cursor() as cur:
+        for table in ("user_permissions", "access_audit", "invitations", "mail_outbox"):
+            cur.execute("SELECT to_regclass(%s)", (table,))
+            assert cur.fetchone()[0] == table, table
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'users'"
+        )
+        columns = {row[0] for row in cur.fetchall()}
+    assert {"org_role", "status", "session_epoch", "access_migrated_at"} <= columns
+
+
+# --- 2. Copie peuplée : comparaison avant/après ----------------------------
+
+def test_migration_preserves_effective_access(pg):
+    _seed(pg)
+    before = {
+        2: _visible_before(pg, 2, 1),
+        3: _visible_before(pg, 3, 1),
+        4: _visible_before(pg, 4, 2),
+    }
+    assert before == {2: {1, 2, 3}, 3: {1}, 4: set()}
+
+    with pg.cursor() as cur:
+        cur.execute("SELECT id, password_hash FROM users ORDER BY id")
+        passwords = dict(cur.fetchall())
+
+    _apply_migration(pg)
+
+    # Aucun compte ne perd un accès qu'il avait : rattachements explicites égaux.
+    after = {2: _links(pg, 2), 3: _links(pg, 3), 4: _links(pg, 4)}
+    assert after == before
+
+    # Droits effectifs repris pour les clients ; admin Pierre : aucun droit stocké.
+    assert _permissions(pg, 2) == CLIENT_PERMISSIONS
+    assert _permissions(pg, 3) == CLIENT_PERMISSIONS
+    assert _permissions(pg, 4) == CLIENT_PERMISSIONS
+    assert _permissions(pg, 1) == set()
+
+    # Identifiants, mots de passe hachés et données de module préservés.
+    with pg.cursor() as cur:
+        cur.execute("SELECT id, password_hash FROM users ORDER BY id")
+        assert dict(cur.fetchall()) == passwords
+        cur.execute("SELECT COUNT(*) FROM documents")
+        assert cur.fetchone()[0] == 1
+        cur.execute("SELECT COUNT(*) FROM bot_hits")
+        assert cur.fetchone()[0] == 1
+        # Tous les comptes traités sont marqués (rejeu idempotent).
+        cur.execute("SELECT COUNT(*) FROM users WHERE access_migrated_at IS NULL")
+        assert cur.fetchone()[0] == 0
+
+
+# --- 3. Rejeu : révocations et modifications préservées --------------------
+
+def test_replay_keeps_revocations_and_new_mailboxes(pg):
+    _seed(pg)
+    _apply_migration(pg)
+
+    # Après la bascule : révocation d'un droit et retrait d'une boîte, puis
+    # création d'une nouvelle boîte dans l'hôtel.
+    with pg.cursor() as cur:
+        cur.execute(
+            "DELETE FROM user_permissions WHERE user_id = 2 AND permission = 'mail.send'"
+        )
+        cur.execute("DELETE FROM user_mailboxes WHERE user_id = 2 AND mailbox_id = 3")
+        cur.execute(
+            "INSERT INTO mailboxes (id, org_id, address, display_name, stalwart_principal,"
+            " credentials_encrypted) VALUES (4, 1, 'nouvelle@hotel-a.localhost',"
+            " 'Nouvelle', 'nouvelle@hotel-a.localhost', 'x')"
+        )
+
+    _apply_migration(pg)  # rejeu
+
+    # La révocation tient ; la nouvelle boîte n'est **pas** ré-attribuée.
+    assert _permissions(pg, 2) == CLIENT_PERMISSIONS - {"mail.send"}
+    assert _links(pg, 2) == {1, 2}
+    # Les comptes déjà migrés ne sont pas retraités.
+    assert _links(pg, 3) == {1}
+
+
+# --- 4. Précontrôles bloquants ---------------------------------------------
+
+def test_precheck_blocks_client_without_hotel(pg):
+    _seed(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO users (id, org_id, email, password_hash, full_name, role)"
+            " VALUES (5, NULL, 'orphelin@nowhere.localhost', 'hash-5', 'Orphelin', 'client')"
+        )
+
+    with pytest.raises(psycopg2.Error):
+        _apply_migration(pg)
+
+    # Transaction annulée : rien n'a été écrit (pas même les colonnes ajoutées).
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.columns"
+            " WHERE table_name = 'users' AND column_name = 'org_role'"
+        )
+        assert cur.fetchone()[0] == 0
+
+
+def test_precheck_blocks_incoherent_mailbox_link(pg):
+    _seed(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO mailboxes (id, org_id, address, display_name, stalwart_principal,"
+            " credentials_encrypted) VALUES (9, 2, 'b@resto-b.localhost', 'B',"
+            " 'b@resto-b.localhost', 'x')"
+        )
+        # Boîte de l'hôtel 2 rattachée à un compte de l'hôtel 1 : incohérent.
+        cur.execute("INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (2, 9)")
+
+    with pytest.raises(psycopg2.Error):
+        _apply_migration(pg)
+
+
+# --- 5. Atomicité des écritures --------------------------------------------
+
+def test_create_user_with_access_rolls_back_on_failure(pg):
+    _apply_migration(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO organizations (id, name, domain) VALUES (1, 'Hôtel A', 'hotel-a.localhost')"
+        )
+    repo = PgRepo(pg)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("écriture des droits impossible")
+
+    # On capture le **descripteur** (`staticmethod`), jamais la fonction liée :
+    # le restaurer tel quel préserve le contrat pour les tests suivants.
+    original = PgRepo.__dict__["_write_access"]
+    PgRepo._write_access = staticmethod(boom)
+    try:
+        with pytest.raises(RuntimeError):
+            repo.create_user_with_access(
+                org_id=1,
+                email="atomique@hotel-a.localhost",
+                password_hash="hash-x",
+                full_name="Atomique",
+                role="client",
+                permissions=["dashboard.read"],
+                mailbox_ids=[1],
+            )
+    finally:
+        PgRepo._write_access = original
+
+    with pg.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM users WHERE email = 'atomique@hotel-a.localhost'")
+        assert cur.fetchone()[0] == 0  # aucun compte actif
+        cur.execute(
+            "SELECT COUNT(*) FROM user_permissions p JOIN users u ON u.id = p.user_id"
+            " WHERE u.email = 'atomique@hotel-a.localhost'"
+        )
+        assert cur.fetchone()[0] == 0  # aucun droit partiel
+
+
+def test_invitation_acceptance_is_single_use(pg):
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO organizations (id, name, domain) VALUES (1, 'Hôtel A', 'hotel-a.localhost')")
+        cur.execute(
+            "INSERT INTO mailboxes (id, org_id, address, display_name, stalwart_principal,"
+            " credentials_encrypted) VALUES (1, 1, 'contact@hotel-a.localhost', 'Réception',"
+            " 'contact@hotel-a.localhost', 'x')"
+        )
+        cur.execute(
+            "INSERT INTO invitations (org_id, email, token_hash, permissions, mailbox_ids,"
+            " expires_at) VALUES (1, 'collab@hotel-a.localhost', 'hash-token',"
+            " ARRAY['dashboard.read'], ARRAY[1], NOW() + INTERVAL '1 day')"
+        )
+
+    created = repo.accept_invitation(
+        token_hash="hash-token",
+        email="collab@hotel-a.localhost",
+        password_hash="hash-new",
+        full_name="Collab",
+        mailbox_ids=[1],
+    )
+    assert created is not None
+    assert created["permissions"] == ["dashboard.read"]
+    assert created["mailbox_ids"] == [1]
+
+    # Seconde validation : jeton déjà consommé → aucun second compte.
+    again = repo.accept_invitation(
+        token_hash="hash-token",
+        email="collab@hotel-a.localhost",
+        password_hash="hash-new",
+        full_name="Collab",
+        mailbox_ids=[1],
+    )
+    assert again is None
+
+    with pg.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM users WHERE email = 'collab@hotel-a.localhost'")
+        assert cur.fetchone()[0] == 1

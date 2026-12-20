@@ -3,6 +3,7 @@
 Le routeur ne parle jamais directement à psycopg2 : il appelle les méthodes de
 `PgRepo`. Les tests injectent un faux dépôt via `app.dependency_overrides`.
 """
+import json
 from datetime import date, datetime, timezone
 from typing import Optional
 
@@ -59,6 +60,7 @@ class PgRepo:
         return self._one(
             """
             SELECT u.id, u.email, u.password_hash, u.full_name, u.role, u.org_id,
+                   u.org_role, u.status, u.session_epoch,
                    o.name AS org_name, o.domain AS domain, o.plan AS plan
             FROM users u
             LEFT JOIN organizations o ON o.id = u.org_id
@@ -71,6 +73,7 @@ class PgRepo:
         return self._one(
             """
             SELECT u.id, u.email, u.password_hash, u.full_name, u.role, u.org_id,
+                   u.org_role, u.status, u.session_epoch,
                    o.name AS org_name, o.domain AS domain, o.plan AS plan
             FROM users u
             LEFT JOIN organizations o ON o.id = u.org_id
@@ -81,13 +84,18 @@ class PgRepo:
 
     # --- Utilisateurs & droits d'accès (Lot 8) ----------------------------
     def list_org_users(self, org_id: int) -> list[dict]:
-        """Logins d'une organisation et les boîtes qui leur sont rattachées."""
+        """Logins d'une organisation : rôle d'hôtel, état, droits et boîtes rattachées."""
         return self._query(
             """
             SELECT u.id, u.email, u.full_name, u.role,
+                   u.org_role, u.status,
                    COALESCE(array_agg(um.mailbox_id ORDER BY um.mailbox_id)
                             FILTER (WHERE um.mailbox_id IS NOT NULL),
-                            ARRAY[]::int[]) AS mailbox_ids
+                            ARRAY[]::int[]) AS mailbox_ids,
+                   COALESCE((SELECT array_agg(up.permission ORDER BY up.permission)
+                               FROM user_permissions up
+                              WHERE up.user_id = u.id),
+                            ARRAY[]::text[]) AS permissions
               FROM users u
               LEFT JOIN user_mailboxes um ON um.user_id = u.id
              WHERE u.org_id = %s
@@ -380,6 +388,452 @@ class PgRepo:
             ORDER BY requests DESC
             """,
             (domain, start, end),
+        )
+
+    # --- Comptes, rôles et invitations d'hôtel ----------------------------
+    # (lot « Comptes et permissions hôtel »). Les opérations qui touchent à la
+    # fois le compte, ses droits et ses boîtes sont **transactionnelles** : elles
+    # réussissent ensemble ou sont annulées ensemble.
+
+    def list_user_permissions(self, user_id: int) -> list[str]:
+        return [
+            row["permission"]
+            for row in self._query(
+                "SELECT permission FROM user_permissions WHERE user_id = %s ORDER BY permission",
+                (user_id,),
+            )
+        ]
+
+    @staticmethod
+    def _write_access(cur, user_id: int, permissions, mailbox_ids, actor_user_id) -> None:
+        """Écrit droits et boîtes d'un login (**mêmes curseur et transaction**)."""
+        cur.execute("DELETE FROM user_permissions WHERE user_id = %s", (user_id,))
+        if permissions:
+            cur.executemany(
+                """
+                INSERT INTO user_permissions (user_id, permission, granted_by)
+                VALUES (%s, %s, %s)
+                """,
+                [(user_id, permission, actor_user_id) for permission in permissions],
+            )
+        cur.execute("DELETE FROM user_mailboxes WHERE user_id = %s", (user_id,))
+        if mailbox_ids:
+            cur.executemany(
+                "INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)",
+                [(user_id, mailbox_id) for mailbox_id in mailbox_ids],
+            )
+
+    def create_user_with_access(
+        self,
+        org_id: int,
+        email: str,
+        password_hash: str,
+        full_name: str,
+        role: str,
+        permissions: list[str],
+        mailbox_ids: list[int],
+        org_role: str = "member",
+        actor_user_id: Optional[int] = None,
+    ) -> dict:
+        """Crée (ou active) un compte **et** ses droits dans une seule transaction.
+
+        L'ancien code écrivait le compte puis les boîtes en deux transactions : un
+        échec au second écrit laissait un compte actif sans droit. Ici, toute
+        erreur annule l'ensemble.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                INSERT INTO users (org_id, email, password_hash, full_name, role, org_role)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id, email, full_name, role, org_role, status
+                """,
+                (org_id, email, password_hash, full_name, role, org_role),
+            )
+            row = cur.fetchone()
+            created = dict(row)
+            self._write_access(cur, created["id"], permissions, mailbox_ids, actor_user_id)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, %s, 'account_created', %s, %s::jsonb)
+                """,
+                (org_id, actor_user_id, created["id"], "{}"),
+            )
+            created["permissions"] = list(permissions)
+            created["mailbox_ids"] = list(mailbox_ids)
+            return created
+
+    def set_user_access(
+        self,
+        user_id: int,
+        permissions: list[str],
+        mailbox_ids: list[int],
+        actor_user_id: Optional[int] = None,
+        action: str = "access_updated",
+    ) -> dict:
+        """Remplace droits et boîtes d'un login, en une seule transaction."""
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute("SELECT org_id FROM users WHERE id = %s", (user_id,))
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(user_id)
+            org_id = row[0]
+            self._write_access(cur, user_id, permissions, mailbox_ids, actor_user_id)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, %s, %s, %s, '{}'::jsonb)
+                """,
+                (org_id, actor_user_id, action, user_id),
+            )
+        return {"id": user_id, "permissions": list(permissions), "mailbox_ids": list(mailbox_ids)}
+
+    def set_user_status(self, user_id: int, status: str, actor_user_id: Optional[int] = None) -> dict:
+        """Active/désactive un compte. Une désactivation **révoque ses sessions**
+        (incrément de `session_epoch`) tout en conservant le compte, ses boîtes et
+        ses historiques."""
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                UPDATE users
+                   SET status = %s,
+                       session_epoch = session_epoch + CASE WHEN %s = 'disabled' THEN 1 ELSE 0 END
+                 WHERE id = %s
+                RETURNING id, email, org_id, status, org_role, session_epoch
+                """,
+                (status, status, user_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(user_id)
+            result = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                """,
+                (
+                    result["org_id"],
+                    actor_user_id,
+                    "account_disabled" if status == "disabled" else "account_enabled",
+                    user_id,
+                    "{}",
+                ),
+            )
+            return result
+
+    def bump_session_epoch(self, user_id: int) -> int:
+        """Révoque les sessions ouvertes d'un compte en cours de validité."""
+        row = self._one(
+            """
+            UPDATE users SET session_epoch = session_epoch + 1
+             WHERE id = %s
+            RETURNING session_epoch
+            """,
+            (user_id,),
+        )
+        return int((row or {}).get("session_epoch") or 1)
+
+    def set_org_role(self, user_id: int, org_role: str, actor_user_id: Optional[int] = None) -> dict:
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                UPDATE users SET org_role = %s
+                 WHERE id = %s
+                RETURNING id, email, org_id, org_role, status
+                """,
+                (org_role, user_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(user_id)
+            result = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                """,
+                (
+                    result["org_id"],
+                    actor_user_id,
+                    "hotel_admin_granted" if org_role == "admin" else "hotel_admin_revoked",
+                    user_id,
+                    "{}",
+                ),
+            )
+            return result
+
+    def count_org_admins(self, org_id: int) -> int:
+        row = self._one(
+            """
+            SELECT COUNT(*) AS n FROM users
+             WHERE org_id = %s AND role = 'client' AND org_role = 'admin' AND status = 'active'
+            """,
+            (org_id,),
+        )
+        return int((row or {}).get("n") or 0)
+
+    def log_access_event(
+        self,
+        org_id: Optional[int],
+        actor_user_id: Optional[int],
+        action: str,
+        target_user_id: Optional[int] = None,
+        details: Optional[dict] = None,
+    ) -> None:
+        """Journalise une modification d'accès (qui, quoi, pour quel hôtel, quand).
+        Aucun jeton ni secret n'y est écrit."""
+        payload = json.dumps(details or {})
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                """,
+                (org_id, actor_user_id, action, target_user_id, payload),
+            )
+
+    def list_access_events(self, org_id: int, limit: int = 50) -> list[dict]:
+        return self._query(
+            """
+            SELECT e.id, e.action, e.target_user_id, e.actor_user_id,
+                   a.email AS actor_email, t.email AS target_email, e.created_at
+              FROM access_audit e
+              LEFT JOIN users a ON a.id = e.actor_user_id
+              LEFT JOIN users t ON t.id = e.target_user_id
+             WHERE e.org_id = %s
+             ORDER BY e.id DESC
+             LIMIT %s
+            """,
+            (org_id, limit),
+        )
+
+    # --- Invitations -------------------------------------------------------
+    def create_invitation(
+        self,
+        org_id: int,
+        email: str,
+        token_hash: str,
+        permissions: list[str],
+        mailbox_ids: list[int],
+        expires_at: datetime,
+        invited_by: Optional[int] = None,
+        full_name: str = "",
+    ) -> dict:
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                INSERT INTO invitations
+                    (org_id, email, full_name, token_hash, permissions, mailbox_ids,
+                     expires_at, invited_by)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, org_id, email, full_name, permissions, mailbox_ids,
+                          expires_at, consumed_at, revoked_at, delivery_status
+                """,
+                (
+                    org_id,
+                    email,
+                    full_name,
+                    token_hash,
+                    list(permissions),
+                    list(mailbox_ids),
+                    expires_at,
+                    invited_by,
+                ),
+            )
+            row = dict(cur.fetchone())
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, %s, 'invitation_created', NULL, %s::jsonb)
+                """,
+                (org_id, invited_by, json.dumps({"email": email})),
+            )
+            return row
+
+    def list_org_invitations(self, org_id: int) -> list[dict]:
+        return self._query(
+            """
+            SELECT i.id, i.email, i.full_name, i.permissions, i.mailbox_ids,
+                   i.expires_at, i.consumed_at, i.revoked_at, i.created_at,
+                   i.delivery_status, i.delivery_error, u.email AS invited_by_email
+              FROM invitations i
+              LEFT JOIN users u ON u.id = i.invited_by
+             WHERE i.org_id = %s
+             ORDER BY i.id DESC
+            """,
+            (org_id,),
+        )
+
+    def get_invitation_by_token_hash(self, token_hash: str) -> Optional[dict]:
+        return self._one(
+            """
+            SELECT id, org_id, email, full_name, permissions, mailbox_ids,
+                   expires_at, consumed_at, revoked_at, invited_by
+              FROM invitations
+             WHERE token_hash = %s
+            """,
+            (token_hash,),
+        )
+
+    def get_invitation(self, invitation_id: int, org_id: int) -> Optional[dict]:
+        return self._one(
+            """
+            SELECT id, org_id, email, full_name, permissions, mailbox_ids,
+                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error
+              FROM invitations
+             WHERE id = %s AND org_id = %s
+            """,
+            (invitation_id, org_id),
+        )
+
+    def revoke_invitation(self, invitation_id: int, org_id: int, actor_user_id: Optional[int] = None) -> bool:
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE invitations SET revoked_at = NOW()
+                 WHERE id = %s AND org_id = %s
+                   AND consumed_at IS NULL AND revoked_at IS NULL
+                """,
+                (invitation_id, org_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                SELECT %s, %s, 'invitation_revoked', NULL, jsonb_build_object('invitation_id', id)
+                  FROM invitations WHERE id = %s
+                """,
+                (org_id, actor_user_id, invitation_id),
+            )
+            return True
+
+    def rotate_invitation_token(self, invitation_id: int, token_hash: str, expires_at: datetime) -> None:
+        """Relance : un seul jeton reste valide (l'ancien cesse de fonctionner)."""
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE invitations
+                   SET token_hash = %s, expires_at = %s,
+                       delivery_status = 'pending', delivery_error = NULL
+                 WHERE id = %s
+                """,
+                (token_hash, expires_at, invitation_id),
+            )
+
+    def mark_invitation_delivery(self, invitation_id: int, status: str, error: Optional[str] = None) -> None:
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE invitations
+                   SET delivery_status = %s, delivery_error = %s, last_sent_at = NOW()
+                 WHERE id = %s
+                """,
+                (status, error, invitation_id),
+            )
+
+    def accept_invitation(
+        self,
+        token_hash: str,
+        email: str,
+        password_hash: str,
+        full_name: str,
+        mailbox_ids: list[int],
+    ) -> Optional[dict]:
+        """Consomme le jeton **et** crée le compte avec ses droits, en une transaction.
+
+        Le jeton est consommé par un `UPDATE ... WHERE consumed_at IS NULL` : deux
+        validations concurrentes ne peuvent pas produire deux comptes (la seconde
+        ne trouve plus de ligne). Toute erreur (e-mail déjà pris, attribution
+        invalide) annule la consommation du jeton.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                UPDATE invitations
+                   SET consumed_at = NOW()
+                 WHERE token_hash = %s
+                   AND consumed_at IS NULL
+                   AND revoked_at IS NULL
+                   AND expires_at > NOW()
+                RETURNING id, org_id, email, full_name, permissions, mailbox_ids
+                """,
+                (token_hash,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            invitation = dict(row)
+            cur.execute(
+                """
+                INSERT INTO users (org_id, email, password_hash, full_name, role, org_role)
+                VALUES (%s, %s, %s, %s, 'client', 'member')
+                RETURNING id, email, full_name, role, org_role, status
+                """,
+                (
+                    invitation["org_id"],
+                    email,
+                    password_hash,
+                    full_name or invitation["full_name"] or email,
+                ),
+            )
+            created = dict(cur.fetchone())
+            permissions = [value for value in (invitation["permissions"] or [])]
+            cur.execute(
+                """
+                SELECT id FROM mailboxes
+                 WHERE org_id = %s AND id = ANY(%s)
+                """,
+                (invitation["org_id"], list(mailbox_ids or [])),
+            )
+            allowed = [row["id"] for row in cur.fetchall()]
+            self._write_access(cur, created["id"], permissions, allowed, None)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                VALUES (%s, NULL, 'invitation_accepted', %s, %s::jsonb)
+                """,
+                (invitation["org_id"], created["id"], json.dumps({"invitation_id": invitation["id"]})),
+            )
+            created["org_id"] = invitation["org_id"]
+            created["permissions"] = permissions
+            created["mailbox_ids"] = allowed
+            return created
+
+    # --- Canal d'envoi des invitations (boîte de capture) ------------------
+    def insert_outbox_message(self, to_address: str, subject: str, body: str) -> dict:
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                INSERT INTO mail_outbox (to_address, subject, body)
+                VALUES (%s, %s, %s)
+                RETURNING id, to_address, subject, body, created_at
+                """,
+                (to_address, subject, body),
+            )
+            return dict(cur.fetchone())
+
+    def list_outbox_messages(self, limit: int = 20) -> list[dict]:
+        return self._query(
+            """
+            SELECT id, to_address, subject, body, created_at, error
+              FROM mail_outbox ORDER BY id DESC LIMIT %s
+            """,
+            (limit,),
         )
 
     # --- Documents ---------------------------------------------------------

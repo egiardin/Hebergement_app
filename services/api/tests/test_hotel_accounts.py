@@ -1,0 +1,469 @@
+"""Tests — Section 5 : comptes et permissions hôtel (HTTP, faux dépôt).
+
+Ces tests exercent les routes réelles (contrôle d'accès centralisé dans
+`deps.get_current_user` / `require_permission` / `require_hotel_manage`) sur le
+`FakeRepo` en mémoire : isolation entre deux hôtels, délégation bornée, garde du
+dernier administrateur, invitations et révocation. Aucune base PostgreSQL n'est
+requise ; les tests sur base réelle (migration, transaction) sont ailleurs.
+"""
+from app import mailer
+from app.main import app as fastapi_app
+from app.routers import mail as mail_router
+from app.security import create_access_token, hash_password
+
+
+def _header(user: dict) -> dict:
+    return {"Authorization": f"Bearer {create_access_token(user)}"}
+
+
+def _member(
+    repo,
+    user_id: int,
+    org_id: int,
+    *,
+    org_role: str = "member",
+    permissions=(),
+    mailbox_ids=(),
+    email: str | None = None,
+    status: str = "active",
+) -> dict:
+    """Ajoute un collaborateur au faux dépôt et renvoie son enregistrement.
+
+    Comme `PgRepo.get_user_by_id`, l'hôtel est joint : `domain`/`org_name`/`plan`
+    sont portés par la session (le résumé Analytics/Dashboard est scopé au domaine).
+    """
+    org = repo.get_org(org_id) or {}
+    user = {
+        "id": user_id,
+        "email": email or f"user{user_id}@hotel.localhost",
+        "full_name": f"Collaborateur {user_id}",
+        "role": "client",
+        "org_role": org_role,
+        "status": status,
+        "session_epoch": 1,
+        "org_id": org_id,
+        "org_name": org.get("name"),
+        "domain": org.get("domain"),
+        "plan": org.get("plan"),
+        "password_hash": hash_password("motdepasse"),
+    }
+    repo.add_user(user)
+    repo.grants[user_id] = set(mailbox_ids)
+    repo.user_permissions[user_id] = set(permissions)
+    return user
+
+
+def _token(url: str) -> str:
+    return url.rsplit("/", 1)[-1]
+
+
+# --- Isolation entre deux hôtels -------------------------------------------
+
+def test_hotel_admin_overview_is_bounded_to_its_hotel(client, fake_repo):
+    admin_b = _member(fake_repo, 10, 2, org_role="admin", email="direction@resto-b.localhost")
+
+    own = client.get("/api/hotel", headers=_header(admin_b))
+    assert own.status_code == 200
+    assert own.json()["organization"]["id"] == 2
+
+    # Demander explicitement un autre hôtel est refusé (portée bornée).
+    foreign = client.get("/api/hotel?org_id=1", headers=_header(admin_b))
+    assert foreign.status_code == 403
+
+
+def test_hotel_admin_cannot_touch_member_of_other_hotel(client, fake_repo):
+    admin_b = _member(fake_repo, 10, 2, org_role="admin")
+    _member(fake_repo, 11, 1)  # membre de l'hôtel A
+
+    resp = client.put(
+        "/api/hotel/members/11/access",
+        headers=_header(admin_b),
+        json={"permissions": ["dashboard.read"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 404
+
+
+def test_invitation_rejects_mailbox_of_other_hotel(client, fake_repo):
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"email": "nouveau@hotel-a.localhost", "mailbox_ids": [9]},
+    )
+    assert resp.status_code == 422
+
+
+def test_impersonation_of_hotel_a_cannot_administer_hotel_b(client, admin_user):
+    token = create_access_token(admin_user, org_id=1, impersonating=True)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    own = client.get("/api/hotel", headers=headers)
+    assert own.status_code == 200
+    assert own.json()["organization"]["id"] == 1
+
+    foreign = client.get("/api/hotel?org_id=2", headers=headers)
+    assert foreign.status_code == 403
+
+
+def test_platform_admin_must_choose_the_hotel(client, admin_user):
+    assert client.get("/api/hotel", headers=_header(admin_user)).status_code == 400
+
+    chosen = client.get("/api/hotel?org_id=1", headers=_header(admin_user))
+    assert chosen.status_code == 200
+    assert chosen.json()["organization"]["id"] == 1
+    assert chosen.json()["actor"]["platform_admin"] is True
+
+
+# --- Délégation bornée & garde du dernier administrateur -------------------
+
+def test_hotel_admin_cannot_delegate_a_permission_it_does_not_hold(client, fake_repo):
+    _member(fake_repo, 11, 1)
+    # `hotel.manage` n'est pas délégable : l'administration d'hôtel se désigne.
+    resp = client.put(
+        "/api/hotel/members/11/access",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"permissions": ["hotel.manage"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 403
+
+
+def test_hotel_admin_cannot_modify_own_access(client, fake_repo):
+    resp = client.put(
+        "/api/hotel/members/2/access",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"permissions": ["mail.read"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 409
+
+
+def test_cannot_modify_another_hotel_admin(client, fake_repo):
+    _member(fake_repo, 12, 1, org_role="admin")
+    resp = client.put(
+        "/api/hotel/members/12/access",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"permissions": [], "mailbox_ids": []},
+    )
+    assert resp.status_code == 403
+
+
+def test_cannot_demote_the_last_hotel_admin(client, admin_user, fake_repo):
+    # Le client (id 2) est le seul administrateur de l'hôtel 1.
+    resp = client.put(
+        "/api/admin/users/2/org-role",
+        headers=_header(admin_user),
+        json={"org_role": "member"},
+    )
+    assert resp.status_code == 409
+
+
+def test_demoting_an_admin_is_allowed_when_another_remains(client, admin_user, fake_repo):
+    _member(fake_repo, 12, 1, org_role="admin")
+    resp = client.put(
+        "/api/admin/users/2/org-role",
+        headers=_header(admin_user),
+        json={"org_role": "member"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["org_role"] == "member"
+
+
+# --- Remplacement des droits d'un membre -----------------------------------
+
+def test_member_access_empty_mailboxes_means_zero(client, fake_repo):
+    _member(fake_repo, 11, 1, permissions=["mail.read"], mailbox_ids=[1, 2])
+    resp = client.put(
+        "/api/hotel/members/11/access",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"permissions": ["mail.read"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mailbox_ids"] == []
+    assert body["effective_now"] is True
+    assert fake_repo.grants[11] == set()
+
+
+def test_member_access_takes_effect_on_the_next_request(client, fake_repo):
+    member = _member(fake_repo, 11, 1, permissions=[], mailbox_ids=[])
+    headers = _header(member)
+
+    # Aucun droit : le module Dashboard est refusé.
+    assert client.get("/api/dashboard/summary", headers=headers).status_code == 403
+
+    client.put(
+        "/api/hotel/members/11/access",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"permissions": ["dashboard.read"], "mailbox_ids": []},
+    )
+    # Droits relus en base : le droit prend effet sans reconnexion.
+    assert client.get("/api/dashboard/summary", headers=headers).status_code == 200
+
+
+# --- Permissions réelles ----------------------------------------------------
+
+def test_dashboard_only_member_cannot_reach_mail_or_documents(client, fake_repo):
+    member = _member(fake_repo, 11, 1, permissions=["dashboard.read"], mailbox_ids=[1])
+    headers = _header(member)
+
+    assert client.get("/api/dashboard/summary", headers=headers).status_code == 200
+    assert client.get("/api/documents", headers=headers).status_code == 403
+    assert client.get("/api/documents/1/download", headers=headers).status_code == 403
+
+    fastapi_app.dependency_overrides[mail_router.get_db] = lambda: object()
+    try:
+        assert client.get("/api/mail/accounts", headers=headers).status_code == 403
+    finally:
+        fastapi_app.dependency_overrides.pop(mail_router.get_db, None)
+
+
+def test_read_only_member_cannot_send(client, fake_repo):
+    member = _member(fake_repo, 11, 1, permissions=["mail.read"], mailbox_ids=[1])
+
+    fastapi_app.dependency_overrides[mail_router.get_db] = lambda: object()
+    try:
+        resp = client.post(
+            "/api/mail/send",
+            headers=_header(member),
+            json={"mailbox_id": 1},
+        )
+    finally:
+        fastapi_app.dependency_overrides.pop(mail_router.get_db, None)
+    assert resp.status_code == 403
+
+
+def test_mail_repository_shows_only_granted_boxes():
+    """Un login rattaché à `contact@` ne voit que cette boîte (vue unifiée)."""
+    db = _MailboxDb(
+        rows=[
+            {"id": 1, "org_id": 1, "address": "contact@hotel-a.localhost"},
+            {"id": 2, "org_id": 1, "address": "reservations@hotel-a.localhost"},
+        ],
+        grants={5: {1}},
+    )
+    visible = mail_router.MailRepository(db, 1, user_id=5).list()
+    assert [row["id"] for row in visible] == [1]
+
+
+def test_mail_repository_without_grant_sees_nothing():
+    """Nouveau sens (migration 003) : zéro rattachement = zéro boîte."""
+    db = _MailboxDb(
+        rows=[{"id": 1, "org_id": 1, "address": "contact@hotel-a.localhost"}],
+        grants={},
+    )
+    assert mail_router.MailRepository(db, 1, user_id=5).list() == []
+
+
+# --- Invitations ------------------------------------------------------------
+
+def test_invitation_stores_only_a_hashed_token_and_captures_the_mail(client, fake_repo):
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={
+            "email": "Nouveau@hotel-a.localhost",
+            "full_name": "Nouveau",
+            "permissions": ["dashboard.read"],
+            "mailbox_ids": [1],
+        },
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["email"] == "nouveau@hotel-a.localhost"  # normalisée
+    assert body["delivery"]["status"] == "captured"
+
+    token = _token(body["invitation_url"])
+    invitation = next(iter(fake_repo.invitations.values()))
+    # Seule l'empreinte est stockée : la base ne permet pas de reconstruire le lien.
+    assert invitation["token_hash"] == mailer.hash_token(token)
+    assert invitation["token_hash"] != token
+    assert fake_repo.outbox[0]["to_address"] == "nouveau@hotel-a.localhost"
+
+
+def test_duplicate_pending_invitation_is_refused(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    payload = {"email": "collab@hotel-a.localhost", "permissions": ["mail.read"]}
+
+    assert client.post("/api/hotel/invitations", headers=admin, json=payload).status_code == 201
+    again = client.post("/api/hotel/invitations", headers=admin, json=payload)
+    assert again.status_code == 409
+
+
+def test_invitation_refuses_an_existing_account(client, fake_repo):
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json={"email": "direction@hotel-a.localhost"},
+    )
+    assert resp.status_code == 409
+
+
+def test_invitation_acceptance_creates_an_account_with_rights(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "email": "collab@hotel-a.localhost",
+            "full_name": "Collab",
+            "permissions": ["dashboard.read"],
+            "mailbox_ids": [1],
+        },
+    ).json()
+    token = _token(created["invitation_url"])
+
+    opened = client.get(f"/api/invitations/{token}")
+    assert opened.status_code == 200
+    assert opened.json()["email"] == "collab@hotel-a.localhost"
+
+    accepted = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Collab"},
+    )
+    assert accepted.status_code == 201
+    user = accepted.json()["user"]
+    assert user["email"] == "collab@hotel-a.localhost"
+    assert user["org_role"] == "member"
+    assert user["permissions"] == ["dashboard.read"]
+    # Page d'arrivée = première page autorisée (dashboard seul).
+    assert user["landing"] == "/dashboard"
+    assert [module["key"] for module in user["modules"]] == ["dashboard"]
+
+    # Le jeton est à usage unique : la seconde ouverture est refusée.
+    assert client.get(f"/api/invitations/{token}").status_code == 410
+    replay = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Collab"},
+    )
+    assert replay.status_code == 410
+
+
+def test_resend_rotates_the_token_and_invalidates_the_old_link(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost"},
+    ).json()
+    old_token = _token(created["invitation_url"])
+
+    resent = client.post(
+        f"/api/hotel/invitations/{created['id']}/resend", headers=admin
+    ).json()
+    new_token = _token(resent["invitation_url"])
+
+    assert new_token != old_token
+    assert client.get(f"/api/invitations/{old_token}").status_code == 404
+    assert client.get(f"/api/invitations/{new_token}").status_code == 200
+
+
+def test_revoked_invitation_is_refused(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost"},
+    ).json()
+    token = _token(created["invitation_url"])
+
+    revoked = client.post(f"/api/hotel/invitations/{created['id']}/revoke", headers=admin)
+    assert revoked.status_code == 200
+    assert client.get(f"/api/invitations/{token}").status_code == 410
+
+
+def test_delivery_failure_is_reported_and_resend_recovers(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    fake_repo.outbox_failure = True
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost"},
+    ).json()
+    assert created["delivery"]["status"] == "failed"
+    assert created["delivery"]["error"]
+
+    fake_repo.outbox_failure = False
+    resent = client.post(
+        f"/api/hotel/invitations/{created['id']}/resend", headers=admin
+    ).json()
+    assert resent["delivery"]["status"] == "captured"
+
+
+def test_acceptance_refused_when_the_inviter_lost_its_rights(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost"},
+    ).json()
+    token = _token(created["invitation_url"])
+
+    # L'invitant perd son administration d'hôtel avant l'activation.
+    fake_repo.users_by_id[2]["org_role"] = "member"
+
+    resp = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Collab"},
+    )
+    assert resp.status_code == 403
+
+
+# --- Révocation d'accès -----------------------------------------------------
+
+def test_disabling_a_member_revokes_its_open_session(client, fake_repo):
+    member = _member(fake_repo, 11, 1, permissions=["dashboard.read"], mailbox_ids=[1])
+    headers = _header(member)
+    assert client.get("/api/dashboard/summary", headers=headers).status_code == 200
+
+    disabled = client.post(
+        "/api/hotel/members/11/disable", headers=_header(fake_repo.get_user_by_id(2))
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["session_revoked"] is True
+
+    # Le jeton déjà émis est refusé : la portée de session a changé.
+    assert client.get("/api/dashboard/summary", headers=headers).status_code == 401
+
+
+# --- Petite connexion simulée pour `MailRepository` ------------------------
+
+class _MailboxDb:
+    """Connexion simulée : ne sert qu'à `MailRepository.list()`/`granted_mailbox_ids`."""
+
+    def __init__(self, rows, grants):
+        self._rows = rows
+        self._grants = grants
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self, **_kwargs):
+        return _MailboxCursor(self)
+
+
+class _MailboxCursor:
+    def __init__(self, database: _MailboxDb):
+        self._database = database
+        self._rows: list = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        statement = " ".join(sql.split())
+        if "FROM user_mailboxes" in statement:
+            self._rows = [
+                (mailbox_id,)
+                for mailbox_id in sorted(self._database._grants.get(params[0], set()))
+            ]
+        elif "FROM mailboxes" in statement:
+            self._rows = [row for row in self._database._rows if row["org_id"] == params[0]]
+        else:
+            raise AssertionError(f"Requête non simulée : {statement}")
+
+    def fetchall(self):
+        return list(self._rows)

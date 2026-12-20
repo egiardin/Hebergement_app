@@ -6,9 +6,11 @@ permissions sans base PostgreSQL ni Docker.
 """
 import os
 import sys
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+import psycopg2
 import pytest
 from fastapi.testclient import TestClient
 
@@ -106,6 +108,16 @@ class FakeRepo:
             2: [],
         }
         self.grants: dict[int, set[int]] = {}
+        # Droits explicites par membre (`user_permissions`) : un membre n'a que
+        # ceux-ci (l'admin d'hôtel, lui, les dérive de son rôle).
+        self.user_permissions: dict[int, set[str]] = {}
+        # Journal des modifications d'accès (qui, quoi, pour quel hôtel).
+        self.access_events: list[dict] = []
+        # Invitations et boîte de capture des envois (canal `outbox`).
+        self.invitations: dict[int, dict] = {}
+        self.outbox: list[dict] = []
+        self.outbox_failure = False
+        self._next_invitation_id = 1
         # --- Dashboard hôtelier V1 -----------------------------------------
         # Un site rattaché à chaque organisation (clé publique -> domaine).
         self.sites = {
@@ -135,12 +147,21 @@ class FakeRepo:
                 "email": user["email"],
                 "full_name": user["full_name"],
                 "role": user["role"],
+                "org_role": user.get("org_role", "member"),
+                "status": user.get("status", "active"),
                 "mailbox_ids": sorted(self.grants.get(user["id"], set())),
+                "permissions": sorted(self.user_permissions.get(user["id"], set())),
             }
             for user in self.users_by_id.values()
             if user.get("org_id") == org_id
         ]
         return sorted(users, key=lambda item: item["id"])
+
+    def list_user_permissions(self, user_id):
+        return sorted(self.user_permissions.get(user_id, set()))
+
+    def set_user_permissions(self, user_id, permissions):
+        self.user_permissions[user_id] = set(permissions)
 
     def list_org_mailboxes(self, org_id):
         return [dict(mailbox) for mailbox in self.org_mailboxes.get(org_id, [])]
@@ -161,6 +182,271 @@ class FakeRepo:
 
     def set_user_mailboxes(self, user_id, mailbox_ids):
         self.grants[user_id] = set(mailbox_ids)
+
+    # --- Comptes, rôles et invitations d'hôtel (migration 003) -------------
+    def create_user_with_access(
+        self,
+        org_id,
+        email,
+        password_hash,
+        full_name,
+        role,
+        permissions,
+        mailbox_ids,
+        org_role="member",
+        actor_user_id=None,
+    ):
+        user_id = max(self.users_by_id, default=0) + 1
+        user = {
+            "id": user_id,
+            "email": email,
+            "password_hash": password_hash,
+            "full_name": full_name,
+            "role": role,
+            "org_id": org_id,
+            "org_role": org_role,
+            "status": "active",
+            "session_epoch": 1,
+        }
+        self.add_user(user)
+        self.grants[user_id] = set(mailbox_ids)
+        self.user_permissions[user_id] = set(permissions or [])
+        return {
+            "id": user_id,
+            "email": email,
+            "full_name": full_name,
+            "role": role,
+            "org_role": org_role,
+            "permissions": list(permissions or []),
+            "mailbox_ids": list(mailbox_ids),
+        }
+
+    def set_user_access(
+        self, user_id, permissions, mailbox_ids, actor_user_id=None, action="access_updated"
+    ):
+        self.grants[user_id] = set(mailbox_ids)
+        self.user_permissions[user_id] = set(permissions or [])
+        return {
+            "id": user_id,
+            "permissions": list(permissions or []),
+            "mailbox_ids": list(mailbox_ids),
+        }
+
+    def set_org_role(self, user_id, org_role, actor_user_id=None):
+        user = self.users_by_id[user_id]
+        user["org_role"] = org_role
+        return {
+            "id": user_id,
+            "email": user["email"],
+            "org_id": user.get("org_id"),
+            "org_role": org_role,
+            "status": user.get("status", "active"),
+        }
+
+    def set_user_status(self, user_id, status, actor_user_id=None):
+        user = self.users_by_id[user_id]
+        user["status"] = status
+        # Comme `PgRepo.set_user_status` : une désactivation **révoque les sessions
+        # ouvertes** en incrémentant `session_epoch` (les jetons déjà émis caduc).
+        if status == "disabled":
+            user["session_epoch"] = int(user.get("session_epoch") or 1) + 1
+        return {
+            "id": user_id,
+            "email": user["email"],
+            "org_id": user.get("org_id"),
+            "status": status,
+            "org_role": user.get("org_role", "member"),
+            "session_epoch": user.get("session_epoch", 1),
+        }
+
+    def bump_session_epoch(self, user_id):
+        user = self.users_by_id[user_id]
+        user["session_epoch"] = int(user.get("session_epoch") or 1) + 1
+        return user["session_epoch"]
+
+    def count_org_admins(self, org_id):
+        return sum(
+            1
+            for user in self.users_by_id.values()
+            if user.get("org_id") == org_id
+            and user.get("role") == "client"
+            and user.get("org_role") == "admin"
+            and user.get("status", "active") == "active"
+        )
+
+    def log_access_event(
+        self, org_id, actor_user_id, action, target_user_id=None, details=None
+    ):
+        self.access_events.append(
+            {
+                "org_id": org_id,
+                "actor_user_id": actor_user_id,
+                "action": action,
+                "target_user_id": target_user_id,
+                "details": dict(details or {}),
+            }
+        )
+
+    def list_access_events(self, org_id, limit=50):
+        return [event for event in self.access_events if event["org_id"] == org_id][-limit:]
+
+    # --- Invitations & boîte de capture (migration 003) -------------------
+    def create_invitation(
+        self,
+        org_id,
+        email,
+        token_hash,
+        permissions,
+        mailbox_ids,
+        expires_at,
+        invited_by=None,
+        full_name="",
+    ):
+        invitation_id = self._next_invitation_id
+        self._next_invitation_id += 1
+        invitation = {
+            "id": invitation_id,
+            "org_id": org_id,
+            "email": email,
+            "full_name": full_name,
+            "token_hash": token_hash,
+            "permissions": list(permissions),
+            "mailbox_ids": list(mailbox_ids),
+            "expires_at": expires_at,
+            "consumed_at": None,
+            "revoked_at": None,
+            "delivery_status": "pending",
+            "delivery_error": None,
+            "invited_by": invited_by,
+        }
+        self.invitations[invitation_id] = invitation
+        self.log_access_event(org_id, invited_by, "invitation_created", None, {"email": email})
+        return dict(invitation)
+
+    def _invitation_public(self, invitation):
+        actor = self.users_by_id.get(invitation.get("invited_by") or 0)
+        return {
+            "id": invitation["id"],
+            "email": invitation["email"],
+            "full_name": invitation["full_name"],
+            "permissions": list(invitation["permissions"]),
+            "mailbox_ids": list(invitation["mailbox_ids"]),
+            "expires_at": invitation["expires_at"],
+            "consumed_at": invitation["consumed_at"],
+            "revoked_at": invitation["revoked_at"],
+            "created_at": invitation.get("created_at"),
+            "delivery_status": invitation["delivery_status"],
+            "delivery_error": invitation["delivery_error"],
+            "invited_by_email": actor["email"] if actor else None,
+        }
+
+    def list_org_invitations(self, org_id):
+        return [
+            self._invitation_public(invitation)
+            for invitation in self.invitations.values()
+            if invitation["org_id"] == org_id
+        ][::-1]
+
+    def get_invitation_by_token_hash(self, token_hash):
+        for invitation in self.invitations.values():
+            if invitation["token_hash"] == token_hash:
+                return dict(invitation)
+        return None
+
+    def get_invitation(self, invitation_id, org_id):
+        invitation = self.invitations.get(invitation_id)
+        if invitation is None or invitation["org_id"] != org_id:
+            return None
+        return {
+            **{k: invitation[k] for k in (
+                "id", "org_id", "email", "full_name", "permissions", "mailbox_ids",
+                "expires_at", "consumed_at", "revoked_at", "delivery_status", "delivery_error",
+            )},
+        }
+
+    def revoke_invitation(self, invitation_id, org_id, actor_user_id=None):
+        invitation = self.invitations.get(invitation_id)
+        if (
+            invitation is None
+            or invitation["org_id"] != org_id
+            or invitation["consumed_at"] is not None
+            or invitation["revoked_at"] is not None
+        ):
+            return False
+        invitation["revoked_at"] = datetime.now(timezone.utc)
+        self.log_access_event(
+            org_id, actor_user_id, "invitation_revoked", None, {"invitation_id": invitation_id}
+        )
+        return True
+
+    def rotate_invitation_token(self, invitation_id, token_hash, expires_at):
+        invitation = self.invitations[invitation_id]
+        invitation["token_hash"] = token_hash
+        invitation["expires_at"] = expires_at
+        invitation["delivery_status"] = "pending"
+        invitation["delivery_error"] = None
+
+    def mark_invitation_delivery(self, invitation_id, status, error=None):
+        invitation = self.invitations[invitation_id]
+        invitation["delivery_status"] = status
+        invitation["delivery_error"] = error
+
+    def accept_invitation(self, token_hash, email, password_hash, full_name, mailbox_ids):
+        invitation = None
+        for candidate in self.invitations.values():
+            if candidate["token_hash"] == token_hash:
+                invitation = candidate
+                break
+        # Jeton inexistant, déjà consommé, révoqué ou expiré : aucun compte créé.
+        if (
+            invitation is None
+            or invitation["consumed_at"] is not None
+            or invitation["revoked_at"] is not None
+            or invitation["expires_at"] <= datetime.now(timezone.utc)
+        ):
+            return None
+        if email in self.users_by_email:
+            # Équivalent d'une violation d'unicité (adresse déjà rattachée à un compte).
+            raise psycopg2.errors.UniqueViolation(email)
+        invitation["consumed_at"] = datetime.now(timezone.utc)
+        allowed = [
+            mailbox_id
+            for mailbox_id in mailbox_ids
+            if any(
+                mailbox["id"] == mailbox_id
+                for mailbox in self.org_mailboxes.get(invitation["org_id"], [])
+            )
+        ]
+        created = self.create_user_with_access(
+            org_id=invitation["org_id"],
+            email=email,
+            password_hash=password_hash,
+            full_name=full_name or invitation["full_name"] or email,
+            role="client",
+            permissions=list(invitation["permissions"]),
+            mailbox_ids=allowed,
+            org_role="member",
+        )
+        created["org_id"] = invitation["org_id"]
+        return created
+
+    # --- Canal d'envoi (boîte de capture) ---------------------------------
+    def insert_outbox_message(self, to_address, subject, body):
+        if self.outbox_failure:
+            raise RuntimeError("outbox indisponible")
+        message = {
+            "id": len(self.outbox) + 1,
+            "to_address": to_address,
+            "subject": subject,
+            "body": body,
+            "created_at": datetime.now(timezone.utc),
+            "error": None,
+        }
+        self.outbox.append(message)
+        return dict(message)
+
+    def list_outbox_messages(self, limit=20):
+        return [dict(message) for message in self.outbox[-limit:]]
 
     def get_org(self, org_id):
         return self.orgs.get(org_id)
@@ -288,6 +574,10 @@ def client_user():
         "email": "direction@hotel-a.localhost",
         "full_name": "Direction Hôtel A",
         "role": "client",
+        # Administratrice de l'hôtel : ses droits dérivent du rôle (toutes les
+        # permissions de son organisation), pas d'une liste stockée.
+        "org_role": "admin",
+        "status": "active",
         "org_id": ORG_HOTEL_A["id"],
         "org_name": ORG_HOTEL_A["name"],
         "domain": ORG_HOTEL_A["domain"],

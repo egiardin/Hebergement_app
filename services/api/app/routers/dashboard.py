@@ -20,10 +20,10 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
-from .. import dashboard
+from .. import access, dashboard
 from ..config import DEFAULT_TIMEZONE, DASHBOARD_MAX_BATCH, DASHBOARD_RATE_PER_MINUTE
 from ..db import PgRepo
-from ..deps import get_current_user, get_repo
+from ..deps import get_repo, require_permission
 from .analytics import resolve_domain
 
 router = APIRouter()
@@ -118,7 +118,7 @@ def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
 def summary(
     period: str = "7d",
     domain: str | None = None,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_permission(access.DASHBOARD_READ)),
     repo: PgRepo = Depends(get_repo),
 ):
     """Résumé du Dashboard pour une période. Bornes calculées côté serveur."""

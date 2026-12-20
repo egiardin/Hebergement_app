@@ -27,6 +27,14 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 
+def session_epoch(user: dict) -> int:
+    """Portée de session d'un utilisateur (1 par défaut : base non encore migrée)."""
+    try:
+        return int(user.get("session_epoch") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 def create_access_token(
     user: dict,
     org_id: Optional[int] = None,
@@ -42,6 +50,9 @@ def create_access_token(
         "role": user.get("role", "client"),
         "org_id": org_id if org_id is not None else user.get("org_id"),
         "impersonating": bool(impersonating),
+        # Portée de session : un jeton émis pour une personne (`session_epoch`)
+        # devient caduc dès que l'accès est révoqué (voir `deps.get_current_user`).
+        "epoch": session_epoch(user),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=minutes)).timestamp()),
     }

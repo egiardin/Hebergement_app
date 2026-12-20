@@ -92,6 +92,16 @@ class FakeMailRepository:
     def __init__(self, mailboxes):
         self._mailboxes = mailboxes
         self.updated = None
+        # Dépôt technique : aucun droit résolu (le contrôle d'accès n'est pas
+        # exercé ici — il l'est par les tests dédiés aux permissions).
+        self.permissions = None
+        self.privileged = False
+
+    def require(self, permission):
+        return None
+
+    def has_permission(self, permission):
+        return True
 
     def list(self):
         return self._mailboxes
@@ -1050,10 +1060,12 @@ def test_repository_list_filters_by_grants():
     assert [row["id"] for row in mail_router.MailRepository(database, 1, user_id=5).list()] == [1]
 
 
-def test_repository_list_owner_without_grants_sees_everything():
-    """Sans rattachement, le login est propriétaire : toutes les boîtes de l'organisation."""
+def test_repository_list_without_grants_is_empty():
+    """Nouveau sens (migration 003) : une liste de rattachements **vide vaut zéro
+    boîte**. L'ancien « propriétaire voit toutes les boîtes de l'organisation »
+    n'existe plus : l'accès se donne par attribution explicite."""
     database = FakeDatabase(TWO_ORGANIZATIONS, grants={})
-    assert [row["id"] for row in mail_router.MailRepository(database, 1, user_id=5).list()] == [1, 2]
+    assert mail_router.MailRepository(database, 1, user_id=5).list() == []
 
 
 def test_repository_update_settings_hidden_mailbox_is_not_found():
@@ -1119,7 +1131,8 @@ def test_tampered_attachment_reference_is_rejected(mail_app):
 def test_routes_bind_the_repository_to_the_token_organization(monkeypatch):
     """Bout en bout HTTP : le dépôt réel est construit depuis l'organisation du jeton."""
     monkeypatch.setenv("MAIL_CREDENTIALS_KEY", FERNET_KEY.decode("ascii"))
-    database = FakeDatabase(TWO_ORGANIZATIONS)
+    # Les boîtes sont attribuées explicitement au login (liste vide = zéro boîte).
+    database = FakeDatabase(TWO_ORGANIZATIONS, grants={1: {1, 2}})
     fastapi_app.dependency_overrides[mail_router.get_current_user] = (
         lambda: {"id": 1, "org_id": 1}
     )
