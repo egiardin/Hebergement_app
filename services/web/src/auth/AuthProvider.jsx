@@ -70,12 +70,29 @@ export function AuthProvider({ children }) {
 
   const logout = useCallback(() => dropSession(), [dropSession]);
 
+  /**
+   * Relit le profil `/auth/me` : les droits (modules, arrivée, permissions)
+   * peuvent changer **en cours de session** (un onglet retiré, un rattachement
+   * ajouté). On n'écrase jamais une session déjà fermée (déconnexion
+   * concurrente) et on conserve l'objet courant si le profil est identique, pour
+   * ne pas relancer les rendus inutilement lors des relectures périodiques.
+   */
+  const refreshUser = useCallback(async () => {
+    const profile = await api.get("/auth/me");
+    setUser((current) => {
+      if (!current) return current;
+      return JSON.stringify(current) === JSON.stringify(profile) ? current : profile;
+    });
+    return profile;
+  }, []);
+
   const value = useMemo(
     () => ({
       user,
       ready,
       login,
       logout,
+      refreshUser,
       // Le menu et les gardes de route lisent ces droits **renvoyés par le serveur**.
       modules: user?.modules ?? null,
       landing: user?.landing ?? null,
@@ -83,7 +100,7 @@ export function AuthProvider({ children }) {
       isAdmin: Boolean(user?.platform_admin ?? user?.role === "admin"),
       hotelAdmin: Boolean(user?.hotel_admin),
     }),
-    [user, ready, login, logout]
+    [user, ready, login, logout, refreshUser]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

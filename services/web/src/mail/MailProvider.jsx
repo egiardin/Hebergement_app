@@ -212,7 +212,7 @@ export function MailProvider({ children }) {
 
   // Préférences personnelles (T16) : stockage local **par utilisateur** — deux
   // membres d'une même organisation sur ce poste gardent des réglages distincts.
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const userId = user?.id ?? null;
   const [prefs, setPrefs] = useState(() => loadPrefs(userId));
   // Modèles de réponse personnels (T17) : stockage local **par utilisateur**,
@@ -300,17 +300,30 @@ export function MailProvider({ children }) {
   );
 
   // --- Chargement initial des comptes --------------------------------------
-  /** Relit les boîtes accessibles (droits relus côté serveur). */
+  /**
+   * Relit les **boîtes accessibles** (droits relus côté serveur).
+   *
+   * Appelée par la synchronisation (réveil réseau, retour au premier plan,
+   * sondage), cette relecture fait vivre les droits côté client : une **boîte
+   * retirée** disparaît de la liste (ce qui ferme ses fenêtres de rédaction et
+   * purge ses brouillons locaux), et la **perte du droit de lire la messagerie**
+   * (`403`) relit le profil pour que les gardes de route redirigent vers un
+   * onglet encore autorisé. On ne remplace l'état que si la liste a changé.
+   */
   const refreshAccounts = useCallback(async () => {
     try {
       const list = await api.get("/mail/accounts");
-      setAccounts(list);
+      setAccounts((current) =>
+        JSON.stringify(current) === JSON.stringify(list) ? current : list
+      );
       setAccountsLoaded(true);
       return list;
-    } catch {
+    } catch (failure) {
+      // 403 : l'onglet Messagerie entier a été retiré de la session ouverte.
+      if (failure?.status === 403) await refreshUser().catch(() => {});
       return null;
     }
-  }, []);
+  }, [refreshUser]);
 
   useEffect(() => {
     if (accountsRequested.current) return undefined;
@@ -939,6 +952,10 @@ export function MailProvider({ children }) {
     const wake = () => {
       if (document.visibilityState === "hidden") return;
       reconcileScope();
+      // Relecture des droits branchée sur la synchronisation : une boîte — ou
+      // l'onglet Messagerie entier — retiré pendant la session est détecté au
+      // prochain réveil, sans recharger la page.
+      refreshAccounts();
       replayQueue();
     };
     window.addEventListener("focus", wake);
@@ -952,7 +969,7 @@ export function MailProvider({ children }) {
       document.removeEventListener("visibilitychange", wake);
       window.clearInterval(timer);
     };
-  }, [activeMailboxId, activeFolderId, reconcileScope, replayQueue]);
+  }, [activeMailboxId, activeFolderId, reconcileScope, replayQueue, refreshAccounts]);
 
   // Créer, renommer, imbriquer et supprimer un libellé n'ont de sens que sur une
   // adresse précise : en vue unifiée, l'édition est désactivée côté interface.
