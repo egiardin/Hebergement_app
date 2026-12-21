@@ -239,21 +239,24 @@ def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool =
     )
 
 
-def is_hotel_admin(cur, user_id: int) -> bool:
-    """Le compte est-il **déjà** un admin d'hôtel provisionné (marqueur posé) ?
+def is_provisioned(cur, user_id: int) -> bool:
+    """Le compte a-t-il **déjà** été provisionné (marqueur posé) ?
 
-    Sert au **rejeu** du pilote : `grant_hotel_admin` ne doit pas réattribuer les
-    boîtes à un compte déjà en service, sous peine de **rétablir** une boîte que
-    l'opérateur a retirée depuis Pierre. Le marqueur `access_migrated_at` est posé
-    à la **première** attribution : sa présence signe un compte déjà provisionné.
+    Sert au **rejeu** du pilote : `grant_hotel_admin` ne doit **ni** reposer le
+    rôle, **ni** réattribuer les boîtes d'un compte déjà provisionné — sans quoi un
+    rejeu **rétablirait** un rôle ou une boîte que l'opérateur a retirés depuis
+    Pierre. Le marqueur `access_migrated_at` est posé à la **première** attribution
+    (et par la migration 003 pour les comptes historiques) : sa **seule présence**
+    signe un compte déjà provisionné.
+
+    Le **rôle courant** n'entre **pas** dans la décision : une direction
+    volontairement repassée « membre » depuis Pierre reste un compte provisionné,
+    et un rejeu doit **la laisser membre** — sa promotion éventuelle est une action
+    **explicite** dans Admin Pierre, jamais un effet de bord du provisionnement.
     """
-    cur.execute(
-        "SELECT org_role, access_migrated_at FROM users WHERE id = %s", (user_id,)
-    )
+    cur.execute("SELECT access_migrated_at FROM users WHERE id = %s", (user_id,))
     row = cur.fetchone()
-    if row is None:
-        return False
-    return row[0] == access.ORG_ROLE_ADMIN and row[1] is not None
+    return row is not None and row[0] is not None
 
 
 def grant_hotel_admin(cur, user_id: int, mailbox_ids: list[int]) -> None:

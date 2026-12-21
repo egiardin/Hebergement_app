@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -455,7 +456,7 @@ def test_pilot_provision_preserves_existing_passwords(pilot_env):
     # site (aucun site existant, slug libre), puis les deux boîtes (propriétaire
     # absent + identifiant), puis l'état de la direction (neuve).
     cur = RecordingCursor(
-        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None, None)]
+        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None,)]
     )
     connection = FakeConnection(cur)
     admin = FakeAdmin()
@@ -498,10 +499,10 @@ def test_pilot_provision_preserves_existing_passwords(pilot_env):
 
 
 def test_pilot_replay_preserves_direction_grants(pilot_env):
-    # Direction **déjà** admin provisionnée : le rejeu ne réattribue aucune boîte
-    # (les droits retirés depuis Pierre restent retirés).
+    # Direction **déjà** provisionnée (marqueur posé) : le rejeu ne réattribue
+    # aucune boîte ni aucun rôle (les droits retirés depuis Pierre restent retirés).
     cur = RecordingCursor(
-        rows=[(1,), (5,), (6,), ("site-deja-la",), None, (10,), None, (11,), ("admin", "2026-01-01")]
+        rows=[(1,), (5,), (6,), ("site-deja-la",), None, (10,), None, (11,), ("2026-01-01",)]
     )
     connection = FakeConnection(cur)
     admin = FakeAdmin()
@@ -522,7 +523,7 @@ def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
     monkeypatch.setattr(settings, "RELAY_USER", "pierre")
     cur = RecordingCursor(
-        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None, None)]
+        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None,)]
     )
     admin = FakeAdmin()
     journal: list[str] = []
@@ -530,7 +531,66 @@ def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     asyncio.run(pilot.provision(FakeConnection(cur), admin, log=journal.append))
 
     assert admin.relays and admin.relays[0]["host"] == "smtp.relay.test"
-    assert any("Relais sortant" in line for line in journal)
+    # La route référence le **nom** de la variable, jamais une valeur de secret.
+    assert admin.relays[0]["password_variable"] == "PIERRE_RELAY_PASSWORD"
+    relay_log = next(line for line in journal if "Relais sortant" in line)
+    assert "présent" in relay_log
+    assert "PIERRE_RELAY_PASSWORD" in relay_log  # le nom, pas la valeur
+
+
+# --- Configuration du relais (relay_env) -------------------------------------------
+
+def test_relay_env_none_without_host(monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "")
+    assert settings.relay_env() is None
+
+
+def test_relay_env_requires_credentials_when_host_set(monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
+    monkeypatch.setattr(settings, "RELAY_USER", "")
+    monkeypatch.setattr(settings, "RELAY_PASSWORD_VAR", "")
+    with pytest.raises(SystemExit) as exception:
+        settings.relay_env()
+    message = str(exception.value)
+    # L'arrêt nomme précisément ce qui manque : identifiant et **nom** du secret.
+    assert "PREPROD_RELAY_USER" in message
+    assert "PREPROD_RELAY_PASSWORD_VAR" in message
+
+
+def test_relay_env_returns_aligned_config(monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
+    monkeypatch.setattr(settings, "RELAY_PORT", 465)
+    monkeypatch.setattr(settings, "RELAY_USER", "pierre")
+    monkeypatch.setattr(settings, "RELAY_PASSWORD_VAR", "PIERRE_RELAY_PASSWORD")
+    monkeypatch.setattr(settings, "RELAY_NAME", "smarthost")
+    monkeypatch.setattr(settings, "RELAY_IMPLICIT_TLS", True)
+    assert settings.relay_env() == {
+        "host": "smtp.relay.test",
+        "port": 465,
+        "user": "pierre",
+        "password_var": "PIERRE_RELAY_PASSWORD",
+        "name": "smarthost",
+        "implicit_tls": True,
+    }
+
+
+def test_relay_secret_name_matches_preprod_injection(monkeypatch):
+    """Le nom du secret référencé par la route == le nom injecté dans Stalwart.
+
+    Sans surcharge d'environnement, la route référencée par le provisionnement
+    (`settings.RELAY_PASSWORD_VAR`) est **exactement** la variable que
+    `docker-compose.preprod.yml` injecte dans le service Stalwart, et elle est
+    alimentée par `PREPROD_RELAY_PASSWORD` (valeur **hors Git**).
+    """
+    monkeypatch.delenv("PREPROD_RELAY_PASSWORD_VAR", raising=False)
+    referenced = settings.RELAY_PASSWORD_VAR  # défaut, sans surcharge
+    assert referenced == "PIERRE_RELAY_PASSWORD"
+
+    root = Path(__file__).resolve().parents[3]
+    compose = (root / "docker-compose.preprod.yml").read_text(encoding="utf-8")
+    stalwart = compose.split("stalwart:", 1)[1]
+    # La variable est présente sous **ce** nom, alimentée par le secret hors Git.
+    assert f"{referenced}: ${{PREPROD_RELAY_PASSWORD" in stalwart
 
 
 def _admin_with(objects_by_type, record=None):
@@ -702,13 +762,21 @@ def test_mailboxes_provision_adds_without_granting(pilot_env):
     assert connection.commits == 1
 
 
-def test_hotel_admin_state_detects_replay():
-    fresh = RecordingCursor(rows=[(None, None)])
-    assert dataset.is_hotel_admin(fresh, 6) is False
-    provisioned = RecordingCursor(rows=[("admin", "2026-01-01")])
-    assert dataset.is_hotel_admin(provisioned, 6) is True
-    member = RecordingCursor(rows=[("member", "2026-01-01")])
-    assert dataset.is_hotel_admin(member, 6) is False
+def test_is_provisioned_uses_marker_only():
+    """Le marqueur `access_migrated_at` **seul** signe un compte déjà provisionné.
+
+    Le **rôle courant** ne doit **plus** entrer dans la décision : une direction
+    repassée « membre » depuis Pierre reste un compte provisionné — un rejeu ne
+    doit donc ni lui rendre le rôle admin, ni lui réattribuer ses boîtes.
+    """
+    fresh = RecordingCursor(rows=[(None,)])
+    assert dataset.is_provisioned(fresh, 6) is False
+
+    provisioned = RecordingCursor(rows=[("2026-01-01",)])
+    assert dataset.is_provisioned(provisioned, 6) is True
+    # La seule colonne lue est le marqueur : le rôle n'est **jamais** consulté.
+    assert "access_migrated_at" in provisioned.queries[-1][0]
+    assert "org_role" not in provisioned.queries[-1][0]
 
 
 # --- Route sortante vers le prestataire SMTP ---------------------------------------

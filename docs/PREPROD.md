@@ -673,29 +673,41 @@ nc -zv "$IP_PUBLIQUE" 587     # refusé / expiré — attendu (587 reste interne
 
 `ORG_ID` est l'identifiant de l'hôtel fictif journalisé au provisionnement
 (`🏨 Hôtel Pilote prêt (id=…)`) ; `PILOT_ADMIN_PASSWORD` vient du `.env` (§2).
+Ces commandes suivent la checklist **A → E** (§7.5) : le **jeton Admin Pierre**
+sélectionne l'hôtel, on y **retrouve l'ID de `reservation@`**, puis on crée
+l'invitation vers une **adresse externe** fournie par le demandeur.
 
 ```bash
 BASE=https://app-test.pierre-ai.fr
 
-# Jeton admin Pierre (identifiants du pilote, jamais affichés).
+# Jeton Admin Pierre (identifiants du pilote, jamais affichés).
 TOKEN=$(curl -fsS -X POST "$BASE/api/auth/login" \
   -H 'Content-Type: application/json' \
   -d '{"email":"admin@pierre-ai.fr","password":"'"$PILOT_ADMIN_PASSWORD"'"}' \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 
-# Vue de l'hôtel : boîtes et membres (récupérer l'id de contact@ et ORG_ID).
+# Vue de l'hôtel : boîtes et membres (récupérer ORG_ID et l'id de reservation@).
 curl -fsS "$BASE/api/hotel?org_id=$ORG_ID" -H "Authorization: Bearer $TOKEN" \
   | python3 -m json.tool
+
+# ID de la boîte de l'hôtel qui reçoit l'invitation (reservation@…).
+RESERVATION_ID=$(curl -fsS "$BASE/api/hotel?org_id=$ORG_ID" \
+  -H "Authorization: Bearer $TOKEN" \
+  | python3 -c 'import sys,json
+boxes=json.load(sys.stdin)["mailboxes"]
+print(next(b["id"] for b in boxes if b["address"].startswith("reservation@")))')
 ```
 
 Invitation envoyée vers une adresse **hors `pierre-ai.fr`** (le sous-domaine de
-recette n'écrit **que** vers le relais sortant, jamais vers sa propre boîte) :
+recette n'écrit **que** vers le relais sortant, jamais vers sa propre boîte) ;
+l'invité ne reçoit **que `reservation@`**, avec `mail.read` + `mail.send` :
 
 ```bash
+EXTERNAL=recette-externe@…   # adresse externe fournie par le demandeur
 curl -fsS -X POST "$BASE/api/hotel/invitations?org_id=$ORG_ID" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"email":"recette-externe@gmail.com","full_name":"Recette externe",
-       "permissions":["mail.read","mail.send"],"mailbox_ids":[<id contact@>]}' \
+  -d '{"email":"'"$EXTERNAL"'","full_name":"Recette externe",
+       "permissions":["mail.read","mail.send"],"mailbox_ids":['"$RESERVATION_ID"']}' \
   | python3 -m json.tool
 ```
 
@@ -706,15 +718,18 @@ capture locale, `failed` = échec relayé dans `delivery.error`) :
 ```json
 {
   "id": 7,
-  "email": "recette-externe@gmail.com",
+  "email": "recette-externe@…",
   "state": "pending",
   "delivery_status": "sent",
   "delivery_error": null,
   "delivery": { "channel": "smtp", "status": "sent",
-                "recipient": "recette-externe@gmail.com", "error": null },
-  "invitation_url": "https://app-test.pierre-ai.fr/invitation/<jeton>"
+                "recipient": "recette-externe@…", "error": null },
+  "invitation_url": "https://app-test.pierre-ai.fr/invitation/<jeton masqué>"
 }
 ```
+
+> Le **lien d'invitation** et le **jeton** ne sont **jamais restitués en clair** :
+> ils s'obtiennent depuis la **boîte externe** qui reçoit le message.
 
 **Identité d'invitation (trajet Pierre → Stalwart).** L'envoi est **authentifié sur
 le relais interne** par `SMTP_USER` (compte du relais, §2) et expédie avec
@@ -736,30 +751,68 @@ Return-Path: <invitations@hotel-pilote.pierre-ai.fr>
 Authentication-Results: mx.…; spf=pass …; dkim=pass …; dmarc=pass …
 ```
 
-### 7.3 Preuve 2 — aller-retour externe ↔ boîte de l'hôtel
+### 7.3 Preuve 2 — lire et répondre **depuis `reservation@`** (membre)
+
+**Activation + jeton de membre distinct.** Le lien reçu ouvre
+`app-test.pierre-ai.fr/invitation/<jeton>` ; l'activation
+(`POST /api/invitations/<jeton>/accept`) **consomme le jeton** et **renvoie un
+`access_token` propre au membre** — **distinct** du jeton Admin Pierre. Toute la
+suite (§7.3) se joue avec **ce jeton de membre**, **jamais** avec le jeton admin.
+
+```bash
+# Activation : choisir le mot de passe du membre, récupérer son jeton.
+# (Le jeton d'invitation et le lien complet ne sont jamais restitués.)
+INVITE_TOKEN=<jeton de l'invitation, hors restitution>
+MEMBER_TOKEN=$(curl -fsS -X POST "$BASE/api/invitations/$INVITE_TOKEN/accept" \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"'"$RECETTE_MEMBER_PASSWORD"'","full_name":"Recette externe"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# Le membre ne voit QUE la boîte qui lui est attribuée : reservation@.
+curl -fsS "$BASE/api/mail/accounts" -H "Authorization: Bearer $MEMBER_TOKEN" \
+  | python3 -m json.tool
+# → une seule adresse : reservation@hotel-pilote.pierre-ai.fr
+```
 
 **Entrant** : depuis la boîte externe, écrire à
 `reservation@hotel-pilote.pierre-ai.fr` (nom dans l'objet : `Recette externe`), puis
-vérifier la réception côté hôtel.
+vérifier la réception côté hôtel **avec le jeton du membre**.
 
 ```bash
-MAILBOX_ID=<id de reservation@hotel-pilote.pierre-ai.fr>
+MAILBOX_ID=$RESERVATION_ID   # id de reservation@hotel-pilote.pierre-ai.fr
 
 curl -fsS "$BASE/api/mail/threads?mailbox_id=$MAILBOX_ID&q=Recette%20externe" \
-  -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
-# → {"total": 1, "items": [{"from": {"email": "recette-externe@gmail.com"}, "subject": "Recette externe", …}], "unavailable": []}
+  -H "Authorization: Bearer $MEMBER_TOKEN" | python3 -m json.tool
+# → {"total": 1, "items": [{"from": {"email": "<adresse externe>"}, "subject": "Recette externe", …}], "unavailable": []}
 ```
 
-**Sortant** : réponse depuis la boîte de l'hôtel vers la boîte externe
-(`client_key` = clé d'idempotence, obligatoire).
+**Sortant** — réponse **depuis `reservation@`** vers la boîte externe avec le
+**jeton du membre** (`client_key` = clé d'idempotence, obligatoire) :
 
 ```bash
 curl -fsS -X POST "$BASE/api/mail/send" \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"mailbox_id":'"$MAILBOX_ID"',"to":["recette-externe@gmail.com"],
+  -H "Authorization: Bearer $MEMBER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"mailbox_id":'"$MAILBOX_ID"',"to":["'"$EXTERNAL"'"],
        "subject":"Re: Recette externe","html_body":"<p>Retour pilote</p>",
        "client_key":"'"$(uuidgen)"'"}' | python3 -m json.tool
 # → 201 {"message_id": "m2", "status": "accepted"}
+```
+
+**Cloisonnement — `direction@` refusée au membre.** Le membre n'a que
+`reservation@` : toute boîte **non rattachée** à l'appelant renvoie **404**
+(jamais 403, aucune fuite d'existence) :
+
+```bash
+DIRECTION_ID=$(curl -fsS "$BASE/api/hotel?org_id=$ORG_ID" \
+  -H "Authorization: Bearer $TOKEN" \
+  | python3 -c 'import sys,json
+boxes=json.load(sys.stdin)["mailboxes"]
+print(next(b["id"] for b in boxes if b["address"].startswith("direction@")))')
+
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  "$BASE/api/mail/threads?mailbox_id=$DIRECTION_ID" \
+  -H "Authorization: Bearer $MEMBER_TOKEN"
+# → 404  (réservation : le membre ne voit que reservation@)
 ```
 
 > `status: accepted` est un **contrôle intermédiaire** : il prouve que Stalwart a
@@ -769,7 +822,7 @@ curl -fsS -X POST "$BASE/api/mail/send" \
 **Réception côté boîte externe** : la réponse arrive depuis
 `reservation@hotel-pilote.pierre-ai.fr`. L'aller-retour est alors établi dans les
 deux sens sur le sous-domaine de recette — l'entrant par la **réception 25**
-(§7.1), le sortant par le **relais sortant** vers le prestataire SMPT (§7.4).
+(§7.1), le sortant par le **relais sortant** vers le prestataire SMTP (§7.4).
 
 ### 7.4 Relais sortant Stalwart → prestataire SMTP — champs à renseigner
 
@@ -797,6 +850,49 @@ Deux secrets **côté serveur** (jamais dans le dépôt) :
    Stalwart la lit à l'usage (`SecretKey: EnvironmentVariable`) ; le mot de passe
    **ne transite ni par le provisionnement ni par les journaux**.
 
+**Commande Compose effective — transmettre le secret à Stalwart.** Le **nom**
+référencé par la route (variable 1) est **exactement** le **nom injecté** dans le
+service **Stalwart** (`PIERRE_RELAY_PASSWORD` par défaut) : les deux viennent du
+**même réglage** (`PREPROD_RELAY_PASSWORD_VAR`). La **valeur** vit dans
+`PATH_TO_ENV` (hors dépôt) ; le **provisionnement** transmet la **référence** au
+nom du secret, Compose injecte la **valeur** sous ce nom :
+
+```bash
+# PATH_TO_ENV = fichier d'environnement de la préproduction (hors dépôt).
+# 1) valeur du mot de passe du relais sortant (jamais affichée) :
+export PREPROD_RELAY_PASSWORD='…'
+# 2) (facultatif) nom du secret référencé par la route — aligné sur l'injection :
+export PREPROD_RELAY_PASSWORD_VAR=PIERRE_RELAY_PASSWORD
+
+# 3) Démarrage qui transmet EFFECTIVEMENT le secret au conteneur Stalwart :
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  up -d --build
+
+# 4) Preuve de PRÉSENCE, sans sa valeur :
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  exec -T stalwart sh -lc 'test -n "$PIERRE_RELAY_PASSWORD" && echo "PIERRE_RELAY_PASSWORD: présent"'
+# → PIERRE_RELAY_PASSWORD: présent
+```
+
+Compose **exige** la variable : sans `PREPROD_RELAY_PASSWORD`, le démarrage du
+**profil pilote** s'arrête sur
+`Définir PREPROD_RELAY_PASSWORD (secret du relais sortant) pour la préproduction`.
+Le **provisionnement** complète ce garde-fou : un relais configuré
+(`PREPROD_RELAY_HOST` non vide) mais un identifiant manquant (`PREPROD_RELAY_USER`
+ou le nom du secret) s'arrête **avant toute écriture** —
+`Relais sortant configuré (…) mais identifiants manquants — manquants : …` — : la
+route n'est **jamais** déclarée utilisable à tort. Un relais **non** configuré
+(`PREPROD_RELAY_HOST` vide, recette **locale** sans relais) laisse la route MX par
+défaut **intacte**.
+
+**Trois trajets distincts** — à ne pas confondre :
+
+1. **25 entrant** : Internet → Stalwart (courrier du sous-domaine, §7.1) ;
+2. **587 interne** : Pierre → Stalwart (soumission STARTTLS des invitations) ;
+3. **Stalwart → prestataire externe** : la route `Relay` ci-dessus, authentifiée.
+
 Le prestataire doit **autoriser** : les **expéditeurs d'invitation**
 (`invitations@hotel-pilote.pierre-ai.fr`) **et** les **adresses des boîtes du
 pilote** (`reservation@`, `direction@`, …) en `From`/`Return-Path`. Une fois le
@@ -813,19 +909,22 @@ lien d'invitation en clair dans la restitution).
   (`PILOT_MAILBOXES="reservation:Réception,direction:Direction"`). **Contrôle** : se
   connecter avec le compte **direction** — il voit le **Dashboard** et **les boîtes
   qui lui sont attribuées** (`GET /api/mail/accounts` → `reservation@`, `direction@`).
-- **B. Invitation vers une boîte externe** — avec le **compte Admin Pierre**,
+- **B. Invitation vers une boîte externe** — avec le **jeton Admin Pierre**,
   `POST /api/hotel/invitations?org_id=…` pour une adresse **externe** fournie, en
   attribuant **uniquement `reservation@`** avec `mail.read` + `mail.send`.
   **Contrôle** : l'invitation est **reçue** dans la boîte externe, le **lien**
   ouvre `app-test.pierre-ai.fr/invitation/<jeton>` et **active** le compte
-  (`POST` d'acceptation → `201`). *(Liens d'invitation : jamais restitués en clair.)*
+  (`POST` d'acceptation → `201`, qui **renvoie un jeton de membre distinct**).
+  *(Liens d'invitation : jamais restitués en clair.)*
 - **C. Entrant vers `reservation@`** — depuis la boîte externe, envoyer un message
   à **objet unique** vers `reservation@hotel-pilote.pierre-ai.fr`. **Contrôle** :
-  le message est **reçu** et lisible dans Pierre avec le compte **qui vient d'être
-  activé** (`GET /api/mail/threads?mailbox_id=…&q=<objet unique>`).
-- **D. Sortant avec le bon expéditeur** — avec ce **même compte**, répondre depuis
-  `reservation@` vers la boîte externe. **Preuve finale** : le message est **reçu**
-  dans la boîte externe avec `From: reservation@hotel-pilote.pierre-ai.fr`.
+  le message est **reçu** et lisible dans Pierre avec le **jeton du membre** *distinct*
+  (obtenu à l'activation) — jamais avec le jeton admin
+  (`GET /api/mail/threads?mailbox_id=…&q=<objet unique>`), et **`direction@` est
+  refusée** au membre (**404**, cf. §7.3).
+- **D. Sortant avec le bon expéditeur** — avec ce **même jeton de membre**, répondre
+  depuis `reservation@` vers la boîte externe. **Preuve finale** : le message est
+  **reçu** dans la boîte externe avec `From: reservation@hotel-pilote.pierre-ai.fr`.
   *(Le `status: accepted` renvoyé par l'API est un contrôle intermédiaire.)*
 - **E. Ajouter `seminaires@` puis rejouer** — `fixtures mailboxes --domain
   hotel-pilote.pierre-ai.fr --mailboxes "seminaires:Séminaires"`, **rejouer** la
@@ -852,12 +951,21 @@ Un message **laissé en file** signale le plus souvent : prestataire **injoignab
 de passe absente de l'environnement Stalwart), ou **expéditeur non autorisé** par
 le prestataire (From/Return-Path à faire whitelister).
 
-> **Contrôles restant à rejouer sur le domaine public** (hors périmètre rejouable
-> en local) :
-> - **DNS** : publication **manuelle** des A/AAAA (§3) ; `dig +short
->   app-test.pierre-ai.fr` / `hotel-pilote.pierre-ai.fr` = `IP_PUBLIQUE`.
+> **Contrôles restant à rejouer sur la VM Azure** (hors périmètre rejouable en
+> local — DNS publié **manuellement** sur les sous-domaines de recette, §3) :
+> - **DNS** : A/AAAA publiés (§3) ; `dig +short app-test.pierre-ai.fr` /
+>   `hotel-pilote.pierre-ai.fr` = `IP_PUBLIQUE` ; MX du sous-domaine → l'hôte.
 > - **Certificats** : Let's Encrypt ; `curl -I` renvoie `200` sur les deux adresses.
+> - **Ports publiés** (§7.1) : `docker compose ps` = Caddy `80/443` (+ UDP), Stalwart
+>   `25` **seuls** ; 587 interne, admin Stalwart, PostgreSQL et API directe **non
+>   publiés**.
+> - **Secret du relais** : présence dans Stalwart **sans sa valeur** (§7.4, étape 4)
+>   ; `PREPROD_RELAY_PASSWORD_VAR` **égal au** nom injecté.
+> - **Identité SMTP** : `SMTP_FROM` (`invitations@…`) et les boîtes (`reservation@`,
+>   `direction@`) **autorisées** en `From`/`Return-Path` par le prestataire (§7.4).
+> - **Preuve de bout en bout** (§7.5, A → E) : invitation **reçue** dans la boîte
+>   externe, puis réponse **depuis `reservation@`** **reçue dans cette même boîte**.
 > - **Navigateur** : parcours complet au clic (liens directs `/dashboard`,
->   `/messagerie`, `/invitation/:token` après connexion) — le clic mesuré a été
+>   `/messagerie`, `/invitation/<jeton>` après connexion) — le clic mesuré a été
 >   validé localement (§1) ; le pilotage navigateur reste manuel (aucun outil
 >   d'automatisation navigateur dans le projet).
