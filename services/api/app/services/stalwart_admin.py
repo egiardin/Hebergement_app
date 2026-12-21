@@ -21,6 +21,12 @@ STALWART = "urn:stalwart:jmap"
 
 DOMAIN = "Domain"
 ACCOUNT = "Account"
+LISTENER = "NetworkListener"
+
+# Relais sortant (soumission + STARTTLS) attendu par l'application. Stalwart ne
+# définit par défaut qu'un écouteur `submissions` sur 465 (TLS implicite) : 587
+# n'existe pas tant qu'il n'est pas créé explicitement.
+SUBMISSION_PORT = 587
 
 
 class StalwartAdmin(JMAPClient):
@@ -125,6 +131,36 @@ class StalwartAdmin(JMAPClient):
             f"x:{ACCOUNT}/set",
             update={account_id: {"credentials/0/secret": password}},
         )
+
+    async def ensure_submission_listener(self, port: int = SUBMISSION_PORT) -> bool:
+        """Garantit un écouteur SMTP de **soumission** (STARTTLS) sur `port`.
+
+        Stalwart n'ouvre par défaut que `submissions` sur 465 (TLS implicite) ; le
+        port 587 attendu par le relais sortant de l'application n'existe pas. On
+        l'ajoute ici, de façon **idempotente** : rien n'est créé si un écouteur lie
+        déjà ce port. Renvoie `True` si un écouteur a été créé.
+
+        Stalwart **lie ses écouteurs au démarrage** : un redémarrage du service est
+        nécessaire pour que le port soit réellement ouvert après création.
+        """
+        bind = f"[::]:{port}"
+        for listener in await self._objects(LISTENER):
+            if bind in (listener.get("bind") or {}):
+                return False
+        await self.admin_call(
+            f"x:{LISTENER}/set",
+            create={
+                "new": {
+                    "@type": LISTENER,
+                    "name": "submission",
+                    "bind": {bind: True},
+                    "protocol": "smtp",
+                    "useTls": True,
+                    "implicitTls": False,
+                }
+            },
+        )
+        return True
 
     async def remove_account(self, address: str) -> bool:
         account = (await self.accounts()).get(address)

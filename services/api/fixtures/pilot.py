@@ -102,6 +102,19 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
     except Exception:
         conn.rollback()
         raise
+
+    # Relais **sortant** de l'application : Stalwart n'ouvre par défaut que 465
+    # (TLS implicite) ; l'envoi réel d'invitations passe par la soumission
+    # `stalwart:587` (STARTTLS). On garantit cet écouteur (idempotent) — sa prise
+    # en compte exige un redémarrage de Stalwart (les écouteurs sont liés au
+    # démarrage) :
+    if await admin.ensure_submission_listener():
+        log(
+            "📮 Écouteur de soumission (587, STARTTLS) créé — "
+            "redémarrer Stalwart (`docker compose restart stalwart`) pour l'ouvrir"
+        )
+    else:
+        log("📮 Écouteur de soumission (587, STARTTLS) déjà en place")
     log("✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés")
 
 

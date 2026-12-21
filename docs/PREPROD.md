@@ -122,8 +122,9 @@ docker compose -p pierre-pilote \
 `docker compose … config` confirme les valeurs effectives : `PIERRE_APP_ADDRESS:
 app-test.pierre-ai.fr`, `PIERRE_HOTEL_ADDRESS: hotel-pilote.pierre-ai.fr`,
 `PIERRE_SITE_KEY: site-hotel-pilote-pierre-ai-fr`, `SMTP_PORT: "587"`,
-`STALWART_ADMIN_URL: http://stalwart:8080/jmap/session`, seules les publications
-**80/443** subsistent, volumes `pierre-pilote_*`.
+`STALWART_ADMIN_URL: http://stalwart:8080/jmap/session` ; seules les publications
+**80/443** (Caddy) et **25** (réception SMTP du sous-domaine de recette) restent,
+volumes `pierre-pilote_*`.
 
 | Étape | Preuve observée |
 | --- | --- |
@@ -139,10 +140,17 @@ docker compose -p pierre-pilote \
   -f docker-compose.yml -f docker-compose.preprod.yml \
   run --rm -T --env-from-file .env api python -m fixtures pilot
 # → 🔌 Provisionnement du pilote (PostgreSQL : postgresql://pilot:***@postgres:5432/hebergeur_ia)
+# → 📮 Écouteur de soumission (587, STARTTLS) créé — redémarrer Stalwart …
 # → ✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés
+
+# Le relais sortant est lié au **démarrage** : on redémarre Stalwart **une fois**
+# pour ouvrir 587 (voir §2 — relais sortant).
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  restart stalwart
 ```
 
-Trois garanties vérifiées sur cette même pile :
+Quatre garanties vérifiées sur cette même pile :
 
 - **Refus des identifiants manquants** — sans les variables `PILOT_*` :
   `Provisionnement du pilote : identifiants propres au pilote requis (aucun mot de
@@ -156,6 +164,12 @@ Trois garanties vérifiées sur cette même pile :
 - **Chaîne PostgreSQL masquée** — toutes les traces affichent
   `postgresql://pilot:***@postgres:5432/hebergeur_ia` (`fixtures.settings.mask_dsn`),
   jamais le mot de passe.
+- **Relais sortant garanti (587)** — le provisionnement crée, si absent,
+  l'écouteur SMTP de **soumission** sur 587 (STARTTLS) via l'API d'administration
+  Stalwart (`ensure_submission_listener`, **idempotent** : un second passage ne
+  recrée rien). Sur une pile réelle : `créé => True` puis `rejeu => False` ; après
+  redémarrage, `587` **écoute** et une soumission authentifiée
+  (`smtplib` + `starttls` + `login`) est **acceptée** (`OK`).
 
 La pile jetable a ensuite été retirée proprement (`docker compose -p pierre-pilote
 … down -v`).
@@ -225,12 +239,14 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
   - `PIERRE_SITE_KEY` (défaut `site-hotel-pilote-pierre-ai-fr`)
   - `PIERRE_COLLECT_ENDPOINT` (défaut `https://app-test.pierre-ai.fr/api/dashboard/collect`)
 - **Profil public — API, PostgreSQL et administration Stalwart sur le réseau
-  interne.** L'API (`8001`) et Stalwart (`8090`) sont **retirés** de la
-  publication (`ports: !override []`) ; PostgreSQL n'est **jamais** publié. Seul
-  Caddy publie **80 et 443** (TCP + UDP/QUIC). L'API est jointe via `/api/*`,
-  Stalwart et l'administration (`STALWART_ADMIN_URL: http://stalwart:8080`) restent
-  **internes** au réseau Compose — le provisionnement du pilote passe par
-  `docker compose … run` (§1), jamais par un port ouvert.
+  interne.** L'API (`8001`) et l'administration Stalwart (`8090`) sont **retirés**
+  de la publication (`ports: !override []`) ; PostgreSQL n'est **jamais** publié.
+  Caddy publie **80 et 443** (TCP + UDP/QUIC) ; le courrier publie la **réception
+  SMTP** `25` du sous-domaine de recette (`ports: !override ["25:25"]`). Le
+  **relais sortant 587** et l'**administration Stalwart 8080** restent **internes**
+  au réseau Compose — l'API joint le relais par `stalwart:587`, et le
+  provisionnement du pilote passe par `docker compose … run` (§1), jamais par un
+  port ouvert.
 - **Invitations publiques — envoi réel par le relais sortant.** `INVITE_BASE_URL`
   (défaut `https://app-test.pierre-ai.fr`) fait ouvrir les liens d'invitation sur
   l'application publique ; `INVITE_MAIL_MODE=smtp` active l'**envoi réel** (au lieu
@@ -239,15 +255,22 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
   `SMTP_FROM=invitations@hotel-pilote.pierre-ai.fr`, `SMTP_USER` /
   `SMTP_PASSWORD` **requis**. Le relais écoute sur **587 (submission + STARTTLS)**
   à l'intérieur du réseau Compose : **aucun port 587 n'est publié sur l'hôte**.
+  L'écouteur 587 est **créé par le provisionnement du pilote** (§1) — Stalwart ne
+  l'ouvre pas par défaut — puis activé par un **redémarrage** de Stalwart.
 - Caddy obtient et **renouvelle automatiquement** les certificats Let's Encrypt
   dès que le DNS public pointe vers la machine et que 80/443 sont joignables.
 
-> **Le relais 587 est à confirmer sur la pile.** Une sonde des ports de Stalwart
-> (pile de développement) ouvre **25, 465, 993, 995, 4190, 8080** et **refuse**
-> **110, 143 et 587**. Avant la recette Azure, vérifier que Stalwart expose bien un
-> *listener* **submission** sur 587 ; à défaut, l'aligner sur la configuration
-> Stalwart (et le documenter ici). Tant que 587 n'est pas ouvert, l'envoi réel
-> d'invitations reste **dépendant du serveur/relais** (§7).
+> **Le relais sortant 587 — état réel et correctif.** Une sonde des ports de
+> Stalwart (pile réelle, `/proc/net/tcp`) ouvre **25, 443, 465, 993, 995, 4190,
+> 8080** et **refuse 110, 143 et 587** : la configuration par défaut de Stalwart
+> n'expose **pas** de *listener* **submission** sur 587 — elle ne fournit que
+> `submissions` sur **465** (TLS implicite), que `smtplib` (`SMTP`+`starttls`) ne
+> sait pas utiliser tel quel. Le provisionnement du pilote **crée donc l'écouteur
+> 587** (`StalwartAdmin.ensure_submission_listener`, STARTTLS, **idempotent**),
+> puis **un redémarrage de Stalwart** le rend actif (les écouteurs sont liés au
+> démarrage, pas à chaud). Après redémarrage, `587` **écoute** et une soumission
+> authentifiée (`contact@…` → `boite@…`) est **acceptée**. Le port reste **interne**
+> au réseau Compose (aucune règle NSG, §3).
 
 Les adresses restent surchargeables au lancement, sans toucher aux fichiers
 protégés :
@@ -494,10 +517,12 @@ dérive la clé de collecte du domaine (`SITE_KEY`, défaut
   recette** `hotel-pilote.pierre-ai.fr` (§3) — courrier **existant** de
   `pierre-ai.fr` **préservé** — puis test mail entrant/sortant depuis/vers une
   adresse externe.
-- **Relais sortant 587** : confirmer que Stalwart écoute bien en **submission +
-  STARTTLS** sur 587 et que l'envoi réel d'invitations fonctionne (`INVITE_MAIL_MODE=smtp`) ;
-  ce contrôle reste **dépendant du serveur/relais** tant que 587 n'est pas
-  ouvert (§2).
+- **Relais sortant 587** : l'écouteur **submission + STARTTLS** sur 587 est
+  désormais **créé par le provisionnement** (§1) puis activé par un redémarrage de
+  Stalwart ; la soumission authentifiée a été **acceptée** en pile réelle (§2).
+  Reste à confirmer, **sur le domaine public**, une **invitation réelle** reçue par
+  une adresse externe (`INVITE_MAIL_MODE=smtp`, `SMTP_HOST=stalwart`,
+  `SMTP_PORT=587`, `SMTP_USER`/`SMTP_PASSWORD` du pilote).
 - **Navigateur** : parcours complet au clic (lien direct `/dashboard`,
   `/messagerie`, `/invitation/:token` après connexion) — le clic mesuré a déjà été
   validé localement au navigateur (§1) ; le pilotage navigateur reste manuel (pas
