@@ -11,8 +11,10 @@ import base64
 import json
 
 import httpx
+import pytest
+from cryptography.fernet import Fernet
 
-from fixtures import assets, corpus, dataset
+from fixtures import assets, corpus, dataset, pilot, settings
 
 SESSION_URL = "http://jmap.test/jmap/session"
 CORE = "urn:ietf:params:jmap:core"
@@ -257,3 +259,199 @@ def test_bulk_seed_groups_creations():
     assert report.created_total == 12 + 250
     # Scénarios + paquets de `BULK_BATCH` : très en deçà des 250 appels d'un envoi unitaire.
     assert server.email_set_creates <= 25
+
+
+# --- Provisionnement du pilote public ----------------------------------------------
+
+class RecordingCursor:
+    """Curseur factice qui retient les requêtes ; `rows` pilote les `fetchone`."""
+
+    def __init__(self, row=(1,), rows=None) -> None:
+        self.queries: list[tuple[str, object]] = []
+        self._row = row
+        self._rows = list(rows) if rows is not None else None
+
+    def execute(self, sql, params=None):
+        self.queries.append((" ".join(sql.split()), params))
+
+    def fetchone(self):
+        if self._rows is None:
+            return self._row
+        return self._rows.pop(0) if self._rows else None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeConnection:
+    def __init__(self, cursor: RecordingCursor) -> None:
+        self._cursor = cursor
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return self._cursor
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class FakeAdmin:
+    """Administration Stalwart factice : retient les comptes et l'option de mot de passe."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, bool]] = []
+
+    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+        self.calls.append((address, password, reset_password))
+        return f"id-{address}"
+
+
+@pytest.fixture()
+def pilot_env(monkeypatch):
+    """Identifiants de pilote explicites, sur un domaine public de recette."""
+    for name in settings.PILOT_REQUIRED:
+        monkeypatch.setenv(name, f"valeur-{name}")
+    monkeypatch.setenv("MAIL_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "PILOT_DOMAIN", "hotel-pilote.pierre-ai.fr")
+    monkeypatch.setattr(settings, "PILOT_HOTEL_NAME", "Hôtel Pilote")
+
+
+def test_mask_dsn_hides_password():
+    masked = settings.mask_dsn(
+        "postgresql://admin:supersecret_local@postgres:5432/hebergeur_ia"
+    )
+    assert masked == "postgresql://admin:***@postgres:5432/hebergeur_ia"
+    assert "supersecret_local" not in masked
+
+
+def test_mask_dsn_without_credentials_is_unchanged():
+    assert settings.mask_dsn("postgresql://postgres:5432/hebergeur_ia") == (
+        "postgresql://postgres:5432/hebergeur_ia"
+    )
+
+
+def test_pilot_env_refuses_missing_credentials(monkeypatch):
+    for name in settings.PILOT_REQUIRED:
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(SystemExit) as exception:
+        settings.pilot_env()
+    message = str(exception.value)
+    # L'arrêt nomme précisément ce qui manque, et ne retombe sur aucun défaut.
+    assert "PILOT_ADMIN_EMAIL" in message
+    assert "PILOT_MAILBOX_PASSWORD" in message
+
+
+def test_pilot_env_reads_credentials(pilot_env):
+    values = settings.pilot_env()
+    assert values["PILOT_ADMIN_EMAIL"] == "valeur-PILOT_ADMIN_EMAIL"
+    assert set(values) == set(settings.PILOT_REQUIRED)
+
+
+def test_pilot_dataset_uses_public_domain(pilot_env):
+    pilote = pilot.load()
+    assert pilote.domain == "hotel-pilote.pierre-ai.fr"
+    assert pilote.hotel_name == "Hôtel Pilote"
+    assert pilote.admin_email == "valeur-PILOT_ADMIN_EMAIL"
+    assert pilote.org_admin_email == "valeur-PILOT_CLIENT_EMAIL"
+    assert [mailbox.address for mailbox in pilote.mailboxes] == [
+        "contact@hotel-pilote.pierre-ai.fr",
+        "reservations@hotel-pilote.pierre-ai.fr",
+        "direction@hotel-pilote.pierre-ai.fr",
+    ]
+    assert sum(mailbox.is_default for mailbox in pilote.mailboxes) == 1
+
+
+def test_replay_does_not_rewrite_user_password():
+    cur = RecordingCursor()
+    dataset.upsert_user(cur, 1, "a@b.fr", "secret", "A", "client", preserve_password=True)
+    sql = cur.queries[-1][0]
+    assert "password_hash = EXCLUDED.password_hash" not in sql
+    assert "full_name = EXCLUDED.full_name" in sql
+
+
+def test_default_upsert_rewrites_user_password():
+    cur = RecordingCursor()
+    dataset.upsert_user(cur, 1, "a@b.fr", "secret", "A", "client")
+    assert "password_hash = EXCLUDED.password_hash" in cur.queries[-1][0]
+
+
+def test_credentials_written_only_when_missing():
+    cur = RecordingCursor()
+    dataset.set_credentials(cur, 5, "jeton", only_if_missing=True)
+    sql, params = cur.queries[-1]
+    assert "credentials_encrypted IS NULL" in sql
+    assert params == ("jeton", 5)
+
+
+def test_credentials_rewritten_by_default():
+    cur = RecordingCursor()
+    dataset.set_credentials(cur, 5, "jeton")
+    assert "IS NULL" not in cur.queries[-1][0]
+
+
+def test_site_key_matches_migration_rule():
+    # Même dérivation que la migration 002 (domaine en slug, préfixé `site-`).
+    assert dataset.site_key("hotel-pilote.pierre-ai.fr") == "site-hotel-pilote-pierre-ai-fr"
+    assert dataset.site_key("Hotel.A.Localhost") == "site-hotel-a-localhost"
+
+
+def test_ensure_site_attaches_derived_key():
+    cur = RecordingCursor(rows=[None, None])
+    key = dataset.ensure_site(cur, 5, "hotel-pilote.pierre-ai.fr")
+    assert key == "site-hotel-pilote-pierre-ai-fr"
+    assert cur.queries[-1] == (
+        "INSERT INTO sites (org_id, domain, site_key) VALUES (%s, %s, %s)",
+        (5, "hotel-pilote.pierre-ai.fr", "site-hotel-pilote-pierre-ai-fr"),
+    )
+
+
+def test_ensure_site_is_idempotent():
+    cur = RecordingCursor(rows=[("site-deja-la",)])
+    assert dataset.ensure_site(cur, 5, "hotel-pilote.pierre-ai.fr") == "site-deja-la"
+    assert all("INSERT INTO sites" not in sql for sql, _ in cur.queries)
+
+
+def test_ensure_site_suffixes_collision():
+    cur = RecordingCursor(rows=[None, (1,), None])
+    key = dataset.ensure_site(cur, 5, "hotel.a.localhost")
+    assert key == "site-hotel-a-localhost-2"
+
+
+def test_pilot_provision_preserves_existing_passwords(pilot_env):
+    # fetchone successifs : admin, organisation, direction, puis le rattachement du
+    # site (aucun site existant, slug libre), puis les trois boîtes.
+    cur = RecordingCursor(rows=[(1,), (5,), (6,), None, None, (10,), (11,), (12,)])
+    connection = FakeConnection(cur)
+    admin = FakeAdmin()
+    journal: list[str] = []
+
+    asyncio.run(pilot.provision(connection, admin, log=journal.append))
+
+    # Les trois boîtes du site existent, sans jamais rejouer leur mot de passe.
+    assert [call[0] for call in admin.calls] == [
+        "contact@hotel-pilote.pierre-ai.fr",
+        "reservations@hotel-pilote.pierre-ai.fr",
+        "direction@hotel-pilote.pierre-ai.fr",
+    ]
+    assert all(call[2] is False for call in admin.calls)
+    # Le site de collecte est rattaché avec la clé dérivée du domaine public.
+    assert (
+        "INSERT INTO sites (org_id, domain, site_key) VALUES (%s, %s, %s)",
+        (5, "hotel-pilote.pierre-ai.fr", "site-hotel-pilote-pierre-ai-fr"),
+    ) in cur.queries
+    # Aucun mot de passe utilisateur n'est réécrit (super-admin et direction inclus).
+    assert all(
+        "password_hash = EXCLUDED.password_hash" not in sql for sql, _ in cur.queries
+    )
+    assert all(
+        "IS NULL" in sql for sql, _ in cur.queries if sql.startswith("UPDATE mailboxes")
+    )
+    assert connection.commits == 1
+    assert journal[-1].startswith("✅")
