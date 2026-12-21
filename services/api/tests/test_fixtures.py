@@ -9,10 +9,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from pathlib import Path
 
 import httpx
+import pytest
+from cryptography.fernet import Fernet
 
-from fixtures import assets, corpus, dataset
+from fixtures import assets, corpus, dataset, mailboxes, pilot, settings
 
 SESSION_URL = "http://jmap.test/jmap/session"
 CORE = "urn:ietf:params:jmap:core"
@@ -257,3 +260,603 @@ def test_bulk_seed_groups_creations():
     assert report.created_total == 12 + 250
     # Scénarios + paquets de `BULK_BATCH` : très en deçà des 250 appels d'un envoi unitaire.
     assert server.email_set_creates <= 25
+
+
+# --- Provisionnement du pilote public ----------------------------------------------
+
+class RecordingCursor:
+    """Curseur factice qui retient les requêtes ; `rows` pilote les `fetchone`."""
+
+    def __init__(self, row=(1,), rows=None) -> None:
+        self.queries: list[tuple[str, object]] = []
+        self._row = row
+        self._rows = list(rows) if rows is not None else None
+
+    def execute(self, sql, params=None):
+        self.queries.append((" ".join(sql.split()), params))
+
+    def executemany(self, sql, params_seq):
+        # Enregistré ligne par ligne, comme `execute` : les assertions restent
+        # lisibles (`ON CONFLICT DO NOTHING` par boîte rattachée).
+        for params in params_seq:
+            self.execute(sql, params)
+
+    def fetchone(self):
+        if self._rows is None:
+            return self._row
+        return self._rows.pop(0) if self._rows else None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeConnection:
+    def __init__(self, cursor: RecordingCursor) -> None:
+        self._cursor = cursor
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return self._cursor
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class FakeAdmin:
+    """Administration Stalwart factice : retient les comptes et l'option de mot de passe."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, bool]] = []
+        self.listeners: list[int] = []
+        self.relays: list[dict] = []
+
+    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+        self.calls.append((address, password, reset_password))
+        return f"id-{address}"
+
+    async def ensure_submission_listener(self, port=587):
+        self.listeners.append(port)
+        return True
+
+    async def ensure_outbound_relay(self, **options):
+        self.relays.append(options)
+        return True
+
+
+@pytest.fixture()
+def pilot_env(monkeypatch):
+    """Identifiants de pilote explicites, sur un domaine public de recette."""
+    for name in settings.PILOT_REQUIRED:
+        monkeypatch.setenv(name, f"valeur-{name}")
+    monkeypatch.setenv("MAIL_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "PILOT_DOMAIN", "hotel-pilote.pierre-ai.fr")
+    monkeypatch.setattr(settings, "PILOT_HOTEL_NAME", "Hôtel Pilote")
+    monkeypatch.setattr(
+        settings, "PILOT_MAILBOXES", "reservation:Réception,direction:Direction"
+    )
+    monkeypatch.setattr(settings, "RELAY_HOST", "")
+
+
+def test_mask_dsn_hides_password():
+    masked = settings.mask_dsn(
+        "postgresql://admin:supersecret_local@postgres:5432/hebergeur_ia"
+    )
+    assert masked == "postgresql://admin:***@postgres:5432/hebergeur_ia"
+    assert "supersecret_local" not in masked
+
+
+def test_mask_dsn_without_credentials_is_unchanged():
+    assert settings.mask_dsn("postgresql://postgres:5432/hebergeur_ia") == (
+        "postgresql://postgres:5432/hebergeur_ia"
+    )
+
+
+def test_pilot_env_refuses_missing_credentials(monkeypatch):
+    for name in settings.PILOT_REQUIRED:
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(SystemExit) as exception:
+        settings.pilot_env()
+    message = str(exception.value)
+    # L'arrêt nomme précisément ce qui manque, et ne retombe sur aucun défaut.
+    assert "PILOT_ADMIN_EMAIL" in message
+    assert "PILOT_MAILBOX_PASSWORD" in message
+
+
+def test_pilot_env_reads_credentials(pilot_env):
+    values = settings.pilot_env()
+    assert values["PILOT_ADMIN_EMAIL"] == "valeur-PILOT_ADMIN_EMAIL"
+    assert set(values) == set(settings.PILOT_REQUIRED)
+
+
+def test_pilot_dataset_uses_public_domain(pilot_env):
+    pilote = pilot.load()
+    assert pilote.domain == "hotel-pilote.pierre-ai.fr"
+    assert pilote.hotel_name == "Hôtel Pilote"
+    assert pilote.admin_email == "valeur-PILOT_ADMIN_EMAIL"
+    assert pilote.org_admin_email == "valeur-PILOT_CLIENT_EMAIL"
+    # La liste est **configurable** : la recette démarre sur `reservation@` et
+    # `direction@`, sans `contact@`.
+    assert [mailbox.address for mailbox in pilote.mailboxes] == [
+        "reservation@hotel-pilote.pierre-ai.fr",
+        "direction@hotel-pilote.pierre-ai.fr",
+    ]
+    assert [mailbox.display_name for mailbox in pilote.mailboxes] == [
+        "Réception",
+        "Direction",
+    ]
+    assert pilote.mailboxes[0].is_default is True
+    assert sum(mailbox.is_default for mailbox in pilote.mailboxes) == 1
+
+
+def test_replay_does_not_rewrite_user_password():
+    cur = RecordingCursor()
+    dataset.upsert_user(cur, 1, "a@b.fr", "secret", "A", "client", preserve_password=True)
+    sql = cur.queries[-1][0]
+    assert "password_hash = EXCLUDED.password_hash" not in sql
+    assert "full_name = EXCLUDED.full_name" in sql
+
+
+def test_default_upsert_rewrites_user_password():
+    cur = RecordingCursor()
+    dataset.upsert_user(cur, 1, "a@b.fr", "secret", "A", "client")
+    assert "password_hash = EXCLUDED.password_hash" in cur.queries[-1][0]
+
+
+def test_credentials_written_only_when_missing():
+    cur = RecordingCursor()
+    dataset.set_credentials(cur, 5, "jeton", only_if_missing=True)
+    sql, params = cur.queries[-1]
+    assert "credentials_encrypted IS NULL" in sql
+    assert params == ("jeton", 5)
+
+
+def test_credentials_rewritten_by_default():
+    cur = RecordingCursor()
+    dataset.set_credentials(cur, 5, "jeton")
+    assert "IS NULL" not in cur.queries[-1][0]
+
+
+def test_site_key_matches_migration_rule():
+    # Même dérivation que la migration 002 (domaine en slug, préfixé `site-`).
+    assert dataset.site_key("hotel-pilote.pierre-ai.fr") == "site-hotel-pilote-pierre-ai-fr"
+    assert dataset.site_key("Hotel.A.Localhost") == "site-hotel-a-localhost"
+
+
+def test_ensure_site_attaches_derived_key():
+    cur = RecordingCursor(rows=[None, None])
+    key = dataset.ensure_site(cur, 5, "hotel-pilote.pierre-ai.fr")
+    assert key == "site-hotel-pilote-pierre-ai-fr"
+    assert cur.queries[-1] == (
+        "INSERT INTO sites (org_id, domain, site_key) VALUES (%s, %s, %s)",
+        (5, "hotel-pilote.pierre-ai.fr", "site-hotel-pilote-pierre-ai-fr"),
+    )
+
+
+def test_ensure_site_is_idempotent():
+    cur = RecordingCursor(rows=[("site-deja-la",)])
+    assert dataset.ensure_site(cur, 5, "hotel-pilote.pierre-ai.fr") == "site-deja-la"
+    assert all("INSERT INTO sites" not in sql for sql, _ in cur.queries)
+
+
+def test_ensure_site_suffixes_collision():
+    cur = RecordingCursor(rows=[None, (1,), None])
+    key = dataset.ensure_site(cur, 5, "hotel.a.localhost")
+    assert key == "site-hotel-a-localhost-2"
+
+
+def test_pilot_provision_preserves_existing_passwords(pilot_env):
+    # fetchone successifs : admin, organisation, direction, puis le rattachement du
+    # site (aucun site existant, slug libre), puis les deux boîtes (propriétaire
+    # absent + identifiant), puis l'état de la direction (neuve).
+    cur = RecordingCursor(
+        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None,)]
+    )
+    connection = FakeConnection(cur)
+    admin = FakeAdmin()
+    journal: list[str] = []
+
+    asyncio.run(pilot.provision(connection, admin, log=journal.append))
+
+    # Les deux boîtes du site existent, sans jamais rejouer leur mot de passe.
+    assert [call[0] for call in admin.calls] == [
+        "reservation@hotel-pilote.pierre-ai.fr",
+        "direction@hotel-pilote.pierre-ai.fr",
+    ]
+    assert all(call[2] is False for call in admin.calls)
+    # Le site de collecte est rattaché avec la clé dérivée du domaine public.
+    assert (
+        "INSERT INTO sites (org_id, domain, site_key) VALUES (%s, %s, %s)",
+        (5, "hotel-pilote.pierre-ai.fr", "site-hotel-pilote-pierre-ai-fr"),
+    ) in cur.queries
+    # Aucun mot de passe utilisateur n'est réécrit (super-admin et direction inclus).
+    assert all(
+        "password_hash = EXCLUDED.password_hash" not in sql for sql, _ in cur.queries
+    )
+    assert all(
+        "IS NULL" in sql for sql, _ in cur.queries if sql.startswith("UPDATE mailboxes")
+    )
+    # La direction est admin de son hôtel et ses deux boîtes lui sont rattachées.
+    assert (
+        "UPDATE users SET org_role = %s, access_migrated_at ="
+        " COALESCE(access_migrated_at, NOW()) WHERE id = %s",
+        ("admin", 6),
+    ) in cur.queries
+    assert [
+        params for sql, params in cur.queries
+        if sql.startswith("INSERT INTO user_mailboxes")
+    ] == [(6, 10), (6, 11)]
+    assert connection.commits == 1
+    # Le relais sortant (587, STARTTLS) est garanti à chaque provisionnement.
+    assert admin.listeners == [587]
+    assert journal[-1].startswith("✅")
+
+
+def test_pilot_replay_preserves_direction_grants(pilot_env):
+    # Direction **déjà** provisionnée (marqueur posé) : le rejeu ne réattribue
+    # aucune boîte ni aucun rôle (les droits retirés depuis Pierre restent retirés).
+    cur = RecordingCursor(
+        rows=[(1,), (5,), (6,), ("site-deja-la",), None, (10,), None, (11,), ("2026-01-01",)]
+    )
+    connection = FakeConnection(cur)
+    admin = FakeAdmin()
+    journal: list[str] = []
+
+    asyncio.run(pilot.provision(connection, admin, log=journal.append))
+
+    assert all(
+        "INSERT INTO user_mailboxes" not in sql for sql, _ in cur.queries
+    )
+    assert all(
+        "UPDATE users SET org_role" not in sql for sql, _ in cur.queries
+    )
+    assert any("préservés" in line for line in journal)
+
+
+def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
+    monkeypatch.setattr(settings, "RELAY_USER", "pierre")
+    cur = RecordingCursor(
+        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None,)]
+    )
+    admin = FakeAdmin()
+    journal: list[str] = []
+
+    asyncio.run(pilot.provision(FakeConnection(cur), admin, log=journal.append))
+
+    assert admin.relays and admin.relays[0]["host"] == "smtp.relay.test"
+    # La route référence le **nom** de la variable, jamais une valeur de secret.
+    assert admin.relays[0]["password_variable"] == "PIERRE_RELAY_PASSWORD"
+    relay_log = next(line for line in journal if "Relais sortant" in line)
+    assert "présent" in relay_log
+    assert "PIERRE_RELAY_PASSWORD" in relay_log  # le nom, pas la valeur
+
+
+# --- Configuration du relais (relay_env) -------------------------------------------
+
+def test_relay_env_none_without_host(monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "")
+    assert settings.relay_env() is None
+
+
+def test_relay_env_requires_credentials_when_host_set(monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
+    monkeypatch.setattr(settings, "RELAY_USER", "")
+    monkeypatch.setattr(settings, "RELAY_PASSWORD_VAR", "")
+    with pytest.raises(SystemExit) as exception:
+        settings.relay_env()
+    message = str(exception.value)
+    # L'arrêt nomme précisément ce qui manque : identifiant et **nom** du secret.
+    assert "PREPROD_RELAY_USER" in message
+    assert "PREPROD_RELAY_PASSWORD_VAR" in message
+
+
+def test_relay_env_returns_aligned_config(monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
+    monkeypatch.setattr(settings, "RELAY_PORT", 465)
+    monkeypatch.setattr(settings, "RELAY_USER", "pierre")
+    monkeypatch.setattr(settings, "RELAY_PASSWORD_VAR", "PIERRE_RELAY_PASSWORD")
+    monkeypatch.setattr(settings, "RELAY_NAME", "smarthost")
+    monkeypatch.setattr(settings, "RELAY_IMPLICIT_TLS", True)
+    assert settings.relay_env() == {
+        "host": "smtp.relay.test",
+        "port": 465,
+        "user": "pierre",
+        "password_var": "PIERRE_RELAY_PASSWORD",
+        "name": "smarthost",
+        "implicit_tls": True,
+    }
+
+
+def test_relay_secret_name_matches_preprod_injection(monkeypatch):
+    """Le nom du secret référencé par la route == le nom injecté dans Stalwart.
+
+    Sans surcharge d'environnement, la route référencée par le provisionnement
+    (`settings.RELAY_PASSWORD_VAR`) est **exactement** la variable que
+    `docker-compose.preprod.yml` injecte dans le service Stalwart, et elle est
+    alimentée par `PREPROD_RELAY_PASSWORD` (valeur **hors Git**).
+    """
+    monkeypatch.delenv("PREPROD_RELAY_PASSWORD_VAR", raising=False)
+    referenced = settings.RELAY_PASSWORD_VAR  # défaut, sans surcharge
+    assert referenced == "PIERRE_RELAY_PASSWORD"
+
+    root = Path(__file__).resolve().parents[3]
+    compose = (root / "docker-compose.preprod.yml").read_text(encoding="utf-8")
+    stalwart = compose.split("stalwart:", 1)[1]
+    # La variable est présente sous **ce** nom, alimentée par le secret hors Git.
+    assert f"{referenced}: ${{PREPROD_RELAY_PASSWORD" in stalwart
+
+
+def _admin_with(objects_by_type, record=None):
+    """`StalwartAdmin` dont l'API de gestion est remplacée par des doublures.
+
+    `objects_by_type` associe un type d'objet JMAP (`NetworkListener`, `MtaRoute`,
+    `MtaOutboundStrategy`…) à la liste d'objets rendue par `_objects`. `record`
+    retient les appels `x:<Type>/set`.
+    """
+    from app.services.stalwart_admin import StalwartAdmin
+
+    admin = StalwartAdmin(httpx.AsyncClient(), "recovery", "secret", SESSION_URL)
+    record = record if record is not None else []
+
+    async def fake_objects(object_type):
+        return objects_by_type.get(object_type, [])
+
+    async def fake_call(method, **arguments):
+        record.append((method, arguments))
+        return {}
+
+    admin._objects = fake_objects
+    admin.admin_call = fake_call
+    return admin
+
+
+def test_ensure_submission_listener_creates_on_587():
+    record: list = []
+    admin = _admin_with(
+        {"NetworkListener": [{"bind": {"[::]:465": True}}, {"bind": {"[::]:25": True}}]},
+        record,
+    )
+    assert asyncio.run(admin.ensure_submission_listener()) is True
+    method, arguments = record[-1]
+    assert method == "x:NetworkListener/set"
+    created = arguments["create"]["new"]
+    assert created["bind"] == {"[::]:587": True}
+    assert created["protocol"] == "smtp"
+    assert created["useTls"] is True
+    assert created["implicitTls"] is False
+
+
+def test_ensure_submission_listener_is_idempotent():
+    record: list = []
+    admin = _admin_with({"NetworkListener": [{"bind": {"[::]:587": True}}]}, record)
+    assert asyncio.run(admin.ensure_submission_listener()) is False
+    assert all(method != "x:NetworkListener/set" for method, _ in record)
+
+
+# --- Liste configurable des boîtes -------------------------------------------------
+
+def test_parse_mailboxes_applies_domain_and_names():
+    parsed = dataset.parse_mailboxes("reservation:Réception, direction", "hotel-pilote.pierre-ai.fr")
+    assert [m.address for m in parsed] == [
+        "reservation@hotel-pilote.pierre-ai.fr",
+        "direction@hotel-pilote.pierre-ai.fr",
+    ]
+    assert [m.display_name for m in parsed] == ["Réception", "Direction"]
+    assert parsed[0].is_default is True
+    assert parsed[1].is_default is False
+
+
+def test_parse_mailboxes_keeps_explicit_domain_and_normalizes():
+    parsed = dataset.parse_mailboxes("Seminaires@Exemple.FR", "hotel-pilote.pierre-ai.fr")
+    assert parsed[0].address == "seminaires@exemple.fr"
+    # Nom affiché par défaut : la partie locale capitalisée.
+    assert parsed[0].display_name == "Seminaires"
+
+
+def test_parse_mailboxes_rejects_duplicates():
+    with pytest.raises(SystemExit):
+        dataset.parse_mailboxes("direction, direction", "hotel-pilote.pierre-ai.fr")
+
+
+def test_parse_mailboxes_rejects_invalid_address():
+    with pytest.raises(SystemExit):
+        dataset.parse_mailboxes("pas-une-adresse@", "hotel-pilote.pierre-ai.fr")
+
+
+def test_parse_mailboxes_requires_at_least_one():
+    with pytest.raises(SystemExit):
+        dataset.parse_mailboxes("  ,  ", "hotel-pilote.pierre-ai.fr")
+
+
+# --- Boîtes d'un hôtel : création, ajout, rejeu, cross-hôtel ------------------------
+
+class FakeMailboxAdmin:
+    """Retient les comptes créés et distingue création / remise à zéro."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool]] = []
+
+    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+        self.calls.append((address, reset_password))
+        return f"id-{address}"
+
+
+def _mailboxes(name: str, domain: str):
+    return dataset.parse_mailboxes(name, domain)
+
+
+def test_ensure_hotel_mailboxes_creates_without_touching_passwords():
+    # owner absent + identifiant, pour chacune des deux boîtes.
+    cur = RecordingCursor(rows=[None, (10,), None, (11,)])
+    admin = FakeMailboxAdmin()
+    ids = asyncio.run(
+        mailboxes.ensure_hotel_mailboxes(
+            cur,
+            admin,
+            org_id=5,
+            domain="hotel-pilote.pierre-ai.fr",
+            mailboxes=_mailboxes("reservation:Réception,direction", "hotel-pilote.pierre-ai.fr"),
+            password="secret",
+            token="jeton",
+            log=lambda *_: None,
+        )
+    )
+    assert ids == [10, 11]
+    # Les mots de passe d'une boîte en service ne sont jamais réécrits.
+    assert all(reset is False for _, reset in admin.calls)
+    # Les identifiants chiffrés ne sont posés que s'ils manquent (rejeu non destructif).
+    assert all(
+        "IS NULL" in sql for sql, _ in cur.queries if sql.startswith("UPDATE mailboxes")
+    )
+
+
+def test_ensure_hotel_mailboxes_refuses_foreign_mailbox():
+    # La première boîte appartient déjà à un **autre** hôtel (org 9).
+    cur = RecordingCursor(rows=[(9,)])
+    admin = FakeMailboxAdmin()
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(
+            mailboxes.ensure_hotel_mailboxes(
+                cur,
+                admin,
+                org_id=5,
+                domain="hotel-pilote.pierre-ai.fr",
+                mailboxes=_mailboxes("reservation", "hotel-pilote.pierre-ai.fr"),
+                password="secret",
+                token="jeton",
+                log=lambda *_: None,
+            )
+        )
+    assert "autre hôtel" in str(excinfo.value)
+    # Aucun compte n'a été créé pour la boîte refusée.
+    assert admin.calls == []
+
+
+def test_mailboxes_provision_adds_without_granting(pilot_env):
+    # resolve_org_id → org 5 ; puis owner absent + identifiant pour `seminaires`.
+    cur = RecordingCursor(rows=[(5,), None, (12,)])
+    connection = FakeConnection(cur)
+    admin = FakeMailboxAdmin()
+    ids = asyncio.run(
+        mailboxes.provision(
+            connection,
+            admin,
+            domain="hotel-pilote.pierre-ai.fr",
+            spec="seminaires:Séminaires",
+            log=lambda *_: None,
+        )
+    )
+    assert ids == [12]
+    assert [address for address, _ in admin.calls] == ["seminaires@hotel-pilote.pierre-ai.fr"]
+    # Aucun droit n'est ouvert : la commande d'ajout ne touche pas `user_mailboxes`
+    # ni `users` — la boîte reste à attribuer depuis Pierre.
+    assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
+    assert all("UPDATE users" not in sql for sql, _ in cur.queries)
+    assert connection.commits == 1
+
+
+def test_is_provisioned_uses_marker_only():
+    """Le marqueur `access_migrated_at` **seul** signe un compte déjà provisionné.
+
+    Le **rôle courant** ne doit **plus** entrer dans la décision : une direction
+    repassée « membre » depuis Pierre reste un compte provisionné — un rejeu ne
+    doit donc ni lui rendre le rôle admin, ni lui réattribuer ses boîtes.
+    """
+    fresh = RecordingCursor(rows=[(None,)])
+    assert dataset.is_provisioned(fresh, 6) is False
+
+    provisioned = RecordingCursor(rows=[("2026-01-01",)])
+    assert dataset.is_provisioned(provisioned, 6) is True
+    # La seule colonne lue est le marqueur : le rôle n'est **jamais** consulté.
+    assert "access_migrated_at" in provisioned.queries[-1][0]
+    assert "org_role" not in provisioned.queries[-1][0]
+
+
+# --- Route sortante vers le prestataire SMTP ---------------------------------------
+
+def test_ensure_outbound_relay_creates_route_and_selects_it():
+    record: list = []
+    admin = _admin_with(
+        {
+            "MtaRoute": [],
+            "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+        },
+        record,
+    )
+    created = asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp.relay.test",
+            port=587,
+            username="pierre",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+        )
+    )
+    assert created is True
+
+    route_call = next(args for method, args in record if method == "x:MtaRoute/set")
+    fields = route_call["create"]["new"]
+    assert fields["@type"] == "Relay"
+    assert fields["host"] == "smtp.relay.test"
+    assert fields["port"] == 587
+    assert fields["protocol"] == "smtp"
+    assert fields["implicitTls"] is False
+    # Le secret n'est pas une valeur : Stalwart lit SA variable d'environnement.
+    assert fields["auth"] == {
+        "@type": "Basic",
+        "username": "pierre",
+        "secret": {"@type": "EnvironmentVariable", "variableName": "PIERRE_RELAY_PASSWORD"},
+    }
+
+    strategy_call = next(
+        args for method, args in record if method == "x:MtaOutboundStrategy/set"
+    )
+    expression = strategy_call["update"]["singleton"]["route"]
+    assert expression["else"] == "'smarthost'"
+    assert expression["match"]["0"] == {
+        "if": "is_local_domain(rcpt_domain)",
+        "then": "'local'",
+    }
+
+
+def test_ensure_outbound_relay_updates_existing_route():
+    record: list = []
+    admin = _admin_with(
+        {
+            "MtaRoute": [{"id": "r1", "name": "smarthost", "host": "ancien.test"}],
+            "MtaOutboundStrategy": [{"id": "singleton"}],
+        },
+        record,
+    )
+    created = asyncio.run(
+        admin.ensure_outbound_relay(
+            host="nouveau.test",
+            username="",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+        )
+    )
+    assert created is False
+    route_call = next(args for method, args in record if method == "x:MtaRoute/set")
+    assert route_call["update"]["r1"]["host"] == "nouveau.test"
+    # Sans identifiant, l'authentification est explicitement `None`.
+    assert route_call["update"]["r1"]["auth"] == {"@type": "None"}
+
+
+def test_ensure_outbound_relay_requires_host_and_name():
+    admin = _admin_with({"MtaRoute": [], "MtaOutboundStrategy": []})
+    with pytest.raises(ValueError):
+        asyncio.run(
+            admin.ensure_outbound_relay(host="", password_variable="X", name="smarthost")
+        )
+    with pytest.raises(ValueError):
+        asyncio.run(
+            admin.ensure_outbound_relay(host="h.test", password_variable="X", name="")
+        )

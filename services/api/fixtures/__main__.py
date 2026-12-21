@@ -7,9 +7,19 @@ Depuis `services/api` :
     python -m fixtures corpus            # purge puis remplit le corpus de test
     python -m fixtures corpus --bulk 200 # ajoute un lot volumineux à la demande
     python -m fixtures reset             # prepare --reset puis corpus
+    python -m fixtures pilot             # provisionne le pilote public (hôtel fictif)
+    python -m fixtures mailboxes --domain hotel-pilote.pierre-ai.fr \
+        --mailboxes "seminaires:Séminaires"   # ajoute des boîtes à un hôtel existant
+
+`prepare`/`corpus`/`reset` alimentent le **jeu de démonstration local** ;
+`pilot` provisionne la **pile publique** (hôtel fictif + super-admin Pierre) avec
+des identifiants propres au pilote exigés (voir `fixtures.settings.pilot_env`) et
+sans jamais réécrire un mot de passe existant. `mailboxes` **ajoute** des boîtes à
+un hôtel déjà préparé (rejouable, sans doublon, **sans ouvrir de droit**) : une
+boîte ajoutée devient disponible pour attribution depuis Pierre.
 
 Les identifiants sont lus dans l'environnement (voir `fixtures.settings`) : aucun secret
-n'est codé en dur.
+n'est codé en dur, et la chaîne de connexion PostgreSQL est **masquée** dans les traces.
 """
 
 from __future__ import annotations
@@ -22,7 +32,7 @@ import psycopg2
 
 from app.services.stalwart_admin import StalwartAdmin
 
-from . import corpus, dataset, settings
+from . import corpus, dataset, mailboxes, pilot, settings
 
 DESCRIPTION = "Jeu de données reproductible de la messagerie Pierre Workspace (T02)."
 
@@ -42,6 +52,24 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     subparsers.add_parser("reset", help="Réinitialise tout puis remplit le corpus.")
+    subparsers.add_parser(
+        "pilot", help="Provisionne le pilote public (hôtel fictif) — identifiants requis."
+    )
+
+    add_mailboxes = subparsers.add_parser(
+        "mailboxes",
+        help="Ajoute des boîtes (idempotent) à un hôtel déjà préparé — sans ouvrir de droit.",
+    )
+    add_mailboxes.add_argument(
+        "--domain",
+        required=True,
+        help="Domaine de l'hôtel déjà préparé (ex. hotel-pilote.pierre-ai.fr).",
+    )
+    add_mailboxes.add_argument(
+        "--mailboxes",
+        required=True,
+        help="Liste « adresse[:Nom affiché], ... » (le domaine de l'hôtel est appliqué).",
+    )
     return parser
 
 
@@ -60,11 +88,28 @@ async def _run(args: argparse.Namespace) -> None:
         connection.autocommit = False
         try:
             if args.command in {"prepare", "reset"}:
-                print(f"🔌 Provisionnement (PostgreSQL : {settings.DATABASE_URL})")
+                print(f"🔌 Provisionnement (PostgreSQL : {settings.mask_dsn(settings.DATABASE_URL)})")
                 await dataset.prepare(
                     connection,
                     _admin(http),
                     reset=args.command == "reset" or getattr(args, "reset", False),
+                )
+            if args.command == "pilot":
+                print(
+                    "🔌 Provisionnement du pilote "
+                    f"(PostgreSQL : {settings.mask_dsn(settings.DATABASE_URL)})"
+                )
+                await pilot.provision(connection, _admin(http))
+            if args.command == "mailboxes":
+                print(
+                    "📬 Ajout de boîtes à un hôtel existant "
+                    f"(PostgreSQL : {settings.mask_dsn(settings.DATABASE_URL)})"
+                )
+                await mailboxes.provision(
+                    connection,
+                    _admin(http),
+                    domain=args.domain,
+                    spec=args.mailboxes,
                 )
             if args.command in {"corpus", "reset"}:
                 print("✉️  Remplissage du corpus")

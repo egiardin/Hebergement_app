@@ -1,4 +1,37 @@
-http://hotel-a.localhost {
+# Pierre Workspace — reverse proxy & sites.
+#
+# Les adresses de l'application et du site hôtel sont **paramétrables** par
+# variables d'environnement (substitution native Caddy `{$VAR:défaut}`). La même
+# configuration sert donc :
+#   * la **recette locale** — défauts `*.localhost`, en HTTP (docker-compose.yml) ;
+#   * la **préproduction** — adresses HTTPS publiques, injectées par
+#     `docker-compose.preprod.yml`.
+# Aucun fichier protégé (`docker-compose.yml`, `.env`, `db/init.sql`) n'est modifié.
+
+# 1. Application Pierre — build React (SPA) + API FastAPI.
+{$PIERRE_APP_ADDRESS:http://app.localhost} {
+    encode zstd gzip
+
+    # L'API garde ses propres réponses : ce bloc est évalué **avant** le repli
+    # SPA, donc une erreur d'API (401/403/404/422/500) est renvoyée telle quelle
+    # et n'est jamais servie comme une page HTML.
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+
+    # Build React : les fichiers réels (JS/CSS/images) sont servis tels quels ;
+    # toute autre route — lien direct `/dashboard`, `/messagerie`,
+    # `/invitation/:token`… — reçoit `index.html` et laisse le routeur React
+    # afficher la bonne page (y compris après connexion).
+    handle {
+        root * /srv/app
+        try_files {path} /index.html
+        file_server
+    }
+}
+
+# 2. Site de l'hôtel pilote (mesure du clic mesuré).
+{$PIERRE_HOTEL_ADDRESS:http://hotel-a.localhost} {
     @bad_bots {
         header User-Agent *Bytespider*
         header User-Agent *CCBot*
@@ -15,8 +48,14 @@ http://hotel-a.localhost {
 
     root * /srv/sites/hotel-a
     encode zstd gzip
+    # `templates` injecte la clé de collecte et l'endpoint **propres à l'hôte**
+    # dans `index.html` (`{{env "PIERRE_SITE_KEY"}}` / `{{env "PIERRE_COLLECT_ENDPOINT"}}`),
+    # sans dupliquer le site. Les fichiers non-HTML (dont `pierre-measure.js`)
+    # passent inchangés.
+    templates
     file_server
 }
+
 http://resto-b.localhost {
     @bad_bots {
         header User-Agent *Bytespider*
@@ -40,10 +79,4 @@ http://resto-b.localhost {
 https://localhost:8443 {
     tls internal
     reverse_proxy stalwart:8080
-}
-
-http://app.localhost {
-    handle /api/* {
-        reverse_proxy api:8000
-    }
 }

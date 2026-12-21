@@ -1,0 +1,33 @@
+# Recette locale reproductible : Caddy sert le **build React**, **sans modifier
+# `docker-compose.yml`** (protégé par AGENTS.md).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --build
+#
+# Le service `web-build` construit le front (Vite) dans une image dédiée puis
+# publie son `dist/` dans le volume `web_dist`, monté en lecture seule par Caddy
+# sur `/srv/app`. Rien à installer sur l'hôte : `up --build` suffit depuis un
+# clone propre.
+#
+# La clé de collecte et l'endpoint du site hôtel sont injectés dans `index.html`
+# par Caddy (`templates`) : ici, valeurs de la recette locale (`hotel-a.localhost`
+# → clé `site-hotel-a-localhost`, endpoint `app.localhost:8080`).
+services:
+  web-build:
+    build: ./services/web
+    image: pierre-web-build
+    command: sh -c "rm -rf /srv/app/* && cp -a /app/dist/. /srv/app/ && echo '✔ build React publié dans le volume web_dist'"
+    volumes:
+      - web_dist:/srv/app
+
+  caddy:
+    environment:
+      PIERRE_SITE_KEY: ${PIERRE_SITE_KEY:-site-hotel-a-localhost}
+      PIERRE_COLLECT_ENDPOINT: ${PIERRE_COLLECT_ENDPOINT:-http://app.localhost:8080/api/dashboard/collect}
+    volumes:
+      - web_dist:/srv/app:ro
+    depends_on:
+      web-build:
+        condition: service_completed_successfully
+
+volumes:
+  web_dist:

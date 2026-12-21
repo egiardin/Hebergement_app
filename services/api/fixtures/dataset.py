@@ -9,12 +9,18 @@ l'authentification du courrier.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
+from app import access, validation
 from app.security import hash_password
 from app.services.stalwart_admin import StalwartAdmin
 
 from . import settings
+
+# Palette des étiquettes de couleur : la **première** boîte (celle par défaut)
+# reçoit la première teinte, les suivantes tournent dans l'ordre.
+DEFAULT_MAILBOX_COLORS = ("#18181b", "#0f766e", "#7c3aed", "#b45309", "#0369a1", "#be123c")
 
 
 @dataclass(frozen=True)
@@ -39,29 +45,37 @@ class Organization:
 ADMIN_EMAIL = "admin@pierre-ai.fr"
 ADMIN_PASSWORD = "admin1234"
 
+# Domaine de chaque hôtel, surchargeable (« rattache le domaine réel du site à
+# l'hôtel pilote ») : en préproduction, `FIXTURE_HOTEL_A_DOMAIN=hotel-pilote.pierre-ai.fr`
+# fait dériver la clé de collecte `site-hotel-pilote-pierre-ai-fr` et les boîtes
+# `…@hotel-pilote.pierre-ai.fr`. Les valeurs par défaut (`*.localhost`) gardent la
+# recette locale inchangée.
+HOTEL_A_DOMAIN = settings.HOTEL_A_DOMAIN
+HOTEL_B_DOMAIN = settings.HOTEL_B_DOMAIN
+
 HOTEL_A = Organization(
     name="Hôtel A",
-    domain="hotel-a.localhost",
+    domain=HOTEL_A_DOMAIN,
     plan="heberge",
-    client_email="direction@hotel-a.localhost",
+    client_email=f"direction@{HOTEL_A_DOMAIN}",
     client_password="hotel1234",
     client_name="Direction Hôtel A",
     mailboxes=(
-        Mailbox("contact@hotel-a.localhost", "Réception", "#18181b", True),
-        Mailbox("reservations@hotel-a.localhost", "Réservations", "#0f766e"),
-        Mailbox("direction@hotel-a.localhost", "Direction", "#7c3aed"),
+        Mailbox(f"contact@{HOTEL_A_DOMAIN}", "Réception", "#18181b", True),
+        Mailbox(f"reservations@{HOTEL_A_DOMAIN}", "Réservations", "#0f766e"),
+        Mailbox(f"direction@{HOTEL_A_DOMAIN}", "Direction", "#7c3aed"),
     ),
 )
 
 HOTEL_B = Organization(
     name="Hôtel B",
-    domain="hotel-b.localhost",
+    domain=HOTEL_B_DOMAIN,
     plan="analyse",
-    client_email="direction@hotel-b.localhost",
+    client_email=f"direction@{HOTEL_B_DOMAIN}",
     client_password="hotelB1234",
     client_name="Direction Hôtel B",
     mailboxes=(
-        Mailbox("direction@hotel-b.localhost", "Direction", "#b45309", True),
+        Mailbox(f"direction@{HOTEL_B_DOMAIN}", "Direction", "#b45309", True),
     ),
 )
 
@@ -74,6 +88,54 @@ CAPTURE_DESCRIPTION = "Boîte de capture des envois de test"
 
 def mailbox_addresses() -> list[str]:
     return [mailbox.address for org in ORGANIZATIONS for mailbox in org.mailboxes]
+
+
+def parse_mailboxes(spec: str, domain: str) -> tuple[Mailbox, ...]:
+    """Analyse une liste de boîtes « adresse[:Nom affiché], ... » pour un domaine.
+
+    Le format, volontairement court, est celui d'une commande opérateur :
+
+    * `reservation` ou `reservation@hotel-pilote.pierre-ai.fr` →
+      `reservation@<domain>` (le domaine de l'hôtel est appliqué s'il manque) ;
+    * le **nom affiché** suit `:` (défaut : la partie locale capitalisée) ;
+    * l'adresse est **validée par `app.validation`** (même règle que l'API :
+      invitations, comptes) et normalisée en minuscules ; un **doublon** est
+      refusé ;
+    * la **première** boîte de la liste est la boîte **par défaut**.
+
+    Toute anomalie arrête l'opérateur avec un message précis (`SystemExit`),
+    comme `settings.pilot_env()` : rien n'est créé tant que la liste n'est pas
+    valide.
+    """
+    entries = [chunk.strip() for chunk in (spec or "").split(",")]
+    entries = [chunk for chunk in entries if chunk]
+    if not entries:
+        raise SystemExit("Aucune boîte demandée : renseigne au moins une adresse.")
+
+    mailboxes: list[Mailbox] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(entries):
+        local, _, name = entry.partition(":")
+        address = local.strip()
+        if "@" not in address:
+            address = f"{address}@{domain}"
+        address = validation.normalize_email(address)
+        error = validation.email_error(address)
+        if error:
+            raise SystemExit(f"Boîte invalide « {entry} » : {error}")
+        if address in seen:
+            raise SystemExit(f"Boîte en double dans la liste : {address}")
+        seen.add(address)
+        display = name.strip() or address.split("@", 1)[0].replace(".", " ").capitalize()
+        mailboxes.append(
+            Mailbox(
+                address,
+                display,
+                DEFAULT_MAILBOX_COLORS[index % len(DEFAULT_MAILBOX_COLORS)],
+                index == 0,
+            )
+        )
+    return tuple(mailboxes)
 
 
 # --- Accès PostgreSQL -------------------------------------------------------------
@@ -92,14 +154,31 @@ def upsert_org(cur, name: str, domain: str, plan: str) -> int:
     return cur.fetchone()[0]
 
 
-def upsert_user(cur, org_id, email: str, password: str, full_name: str, role: str) -> int:
+def upsert_user(
+    cur,
+    org_id,
+    email: str,
+    password: str,
+    full_name: str,
+    role: str,
+    *,
+    preserve_password: bool = False,
+) -> int:
+    """Crée ou met à jour un utilisateur.
+
+    `preserve_password=True` laisse **intact** le mot de passe déjà en base : un
+    rejeu de provisionnement (recette du pilote public) ne remet donc jamais un
+    mot de passe à sa valeur d'origine, et ne casse pas un compte dont le mot de
+    passe a été changé depuis.
+    """
+    password_update = "" if preserve_password else "password_hash = EXCLUDED.password_hash,"
     cur.execute(
-        """
+        f"""
         INSERT INTO users (org_id, email, password_hash, full_name, role)
         VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (email) DO UPDATE SET
             org_id = EXCLUDED.org_id,
-            password_hash = EXCLUDED.password_hash,
+            {password_update}
             full_name = EXCLUDED.full_name,
             role = EXCLUDED.role
         RETURNING id
@@ -129,11 +208,120 @@ def upsert_mailbox(cur, org_id: int, mailbox: Mailbox) -> int:
     return cur.fetchone()[0]
 
 
-def set_credentials(cur, mailbox_id: int, token: str) -> None:
+def mailbox_owner_org(cur, address: str) -> int | None:
+    """Hôtel (`org_id`) auquel une boîte est **déjà** rattachée, ou `None` si neuve.
+
+    Sert à **refuser** le rattachement d'une boîte qui appartient à un autre
+    hôtel : sans ce contrôle, l'`ON CONFLICT (address) DO UPDATE` de
+    `upsert_mailbox` déplacerait silencieusement la boîte d'une organisation à
+    l'autre.
+    """
+    cur.execute("SELECT org_id FROM mailboxes WHERE address = %s", (address,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool = False) -> None:
+    """Pose les identifiants chiffrés d'une boîte.
+
+    `only_if_missing=True` n'écrit que sur une boîte qui n'en a pas encore (ligne
+    créée par `upsert_mailbox`, marquée `<a-chiffrer>`) : un rejeu préserve alors
+    les identifiants d'une boîte déjà en service.
+    """
+    condition = (
+        " AND (credentials_encrypted IS NULL OR credentials_encrypted = '<a-chiffrer>')"
+        if only_if_missing
+        else ""
+    )
     cur.execute(
-        "UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s",
+        f"UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s{condition}",
         (token, mailbox_id),
     )
+
+
+def is_provisioned(cur, user_id: int) -> bool:
+    """Le compte a-t-il **déjà** été provisionné (marqueur posé) ?
+
+    Sert au **rejeu** du pilote : `grant_hotel_admin` ne doit **ni** reposer le
+    rôle, **ni** réattribuer les boîtes d'un compte déjà provisionné — sans quoi un
+    rejeu **rétablirait** un rôle ou une boîte que l'opérateur a retirés depuis
+    Pierre. Le marqueur `access_migrated_at` est posé à la **première** attribution
+    (et par la migration 003 pour les comptes historiques) : sa **seule présence**
+    signe un compte déjà provisionné.
+
+    Le **rôle courant** n'entre **pas** dans la décision : une direction
+    volontairement repassée « membre » depuis Pierre reste un compte provisionné,
+    et un rejeu doit **la laisser membre** — sa promotion éventuelle est une action
+    **explicite** dans Admin Pierre, jamais un effet de bord du provisionnement.
+    """
+    cur.execute("SELECT access_migrated_at FROM users WHERE id = %s", (user_id,))
+    row = cur.fetchone()
+    return row is not None and row[0] is not None
+
+
+def grant_hotel_admin(cur, user_id: int, mailbox_ids: list[int]) -> None:
+    """Fait d'un compte l'**admin de son hôtel** et lui rattache **ses** boîtes.
+
+    C'est le rôle attendu pour le premier compte du pilote (« direction ») : sans
+    lui, le compte reste un **membre** avec **zéro** permission, **zéro** boîte et
+    donc **aucune** page d'arrivée — un identifiant sans accès à Pierre.
+
+    * `org_role = 'admin'` : les droits (Dashboard, « Gérer mon hôtel »,
+      messagerie…) découlent du **rôle** (`access.permissions_for`), jamais d'une
+      liste stockée — c'est la règle du lot « Comptes et permissions hôtel ».
+    * les boîtes sont rattachées **explicitement** dans `user_mailboxes` (une liste
+      vide vaut zéro boîte) ; un rattachement déjà présent n'est **pas** réécrit
+      (rejeu non destructif).
+    * `access_migrated_at` est posé s'il manque : un compte né **après** la bascule
+      ne doit jamais être repris par le backfill d'un rejeu de la migration 003.
+    """
+    cur.execute(
+        "UPDATE users SET org_role = %s,"
+        " access_migrated_at = COALESCE(access_migrated_at, NOW())"
+        " WHERE id = %s",
+        (access.ORG_ROLE_ADMIN, user_id),
+    )
+    if mailbox_ids:
+        cur.executemany(
+            "INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)"
+            " ON CONFLICT DO NOTHING",
+            [(user_id, mailbox_id) for mailbox_id in mailbox_ids],
+        )
+
+
+def site_key(domain: str) -> str:
+    """Clé de collecte dérivée du domaine — **même règle** que la migration 002."""
+    return "site-" + re.sub(r"[^a-z0-9]+", "-", domain.strip().lower())
+
+
+def ensure_site(cur, org_id: int, domain: str) -> str:
+    """Rattache un site (clé de collecte) à une organisation, comme la migration 002.
+
+    La migration 002 amorce les sites des organisations **déjà** en base. Un hôtel
+    créé **après** la migration — c'est le cas du pilote, provisionné après les
+    migrations — n'en a aucun : sans ce rattachement, la balise de mesure du site
+    serait refusée par la collecte (`get_site_by_key` ne trouverait rien).
+
+    Idempotent : la clé déjà attribuée est rendue telle quelle ; une collision de
+    « slug » est suffixée (`-2`, `-3`, …) sans jamais reprendre une clé existante.
+    """
+    cur.execute("SELECT site_key FROM sites WHERE domain = %s", (domain,))
+    existing = cur.fetchone()
+    if existing is not None:
+        return existing[0]
+
+    base = site_key(domain)
+    candidate, suffix = base, 2
+    while True:
+        cur.execute("SELECT 1 FROM sites WHERE site_key = %s", (candidate,))
+        if cur.fetchone() is None:
+            break
+        candidate, suffix = f"{base}-{suffix}", suffix + 1
+    cur.execute(
+        "INSERT INTO sites (org_id, domain, site_key) VALUES (%s, %s, %s)",
+        (org_id, domain, candidate),
+    )
+    return candidate
 
 
 def clear_organizations(conn) -> int:

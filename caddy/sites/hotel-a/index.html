@@ -53,14 +53,18 @@
 
   <!--
     Module de mesure Pierre — clé de collecte du site Hôtel A.
-    La clé est **dérivée du domaine** côté serveur (`hotel-a.localhost` →
-    `site-hotel-a-localhost`) : elle ne change pas d'une installation à l'autre.
-    `data-endpoint` pointe vers l'API Pierre (même machine, autre origine).
+    La clé **et** l'endpoint sont injectés par Caddy (handler `templates`,
+    fonction `env`) à partir des variables du service : en recette locale la clé suit le domaine
+    `hotel-a.localhost` ; en préproduction, l'hôtel pilote porte son domaine réel
+    (`hotel-pilote.pierre-ai.fr` → clé `site-hotel-pilote-pierre-ai-fr`) et
+    l'endpoint pointe vers l'application publique (`app-test.pierre-ai.fr`).
+    La clé reste rattachée **côté serveur** au domaine de l'organisation : elle
+    ne change pas d'une installation à l'autre à domaine égal.
   -->
   <script
     src="/pierre-measure.js"
-    data-site-key="site-hotel-a-localhost"
-    data-endpoint="http://app.localhost/api/dashboard/collect"
+    data-site-key="{{env "PIERRE_SITE_KEY"}}"
+    data-endpoint="{{env "PIERRE_COLLECT_ENDPOINT"}}"
     defer
   ></script>
 </body>

@@ -1,0 +1,111 @@
+# Préproduction Pierre : deux adresses HTTPS publiques (application + site hôtel
+# pilote) servies par Caddy, build React inclus. Ne modifie **aucun** fichier
+# protégé (`docker-compose.yml`, `.env`, `db/init.sql`) : tout passe par surcharge.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
+#
+# Adresses de recette (domaine `pierre-ai.fr`, entrées DNS publiées manuellement) :
+#   * `app-test.pierre-ai.fr`     — application Pierre (SPA + API `/api/*`) ;
+#   * `hotel-pilote.pierre-ai.fr` — site de l'hôtel fictif **et** domaine de son
+#     courrier : la réception SMTP est portée par ce **sous-domaine de recette
+#     dédié**, donc le courrier existant de `pierre-ai.fr` (son MX) n'est pas
+#     touché ;
+#   * `app.pierre-ai.fr`          — adresse commerciale prévue : hors de ce profil,
+#     rien n'est publié pour elle ici.
+#
+# Secrets **propres à la préproduction** (aucune valeur de développement n'est
+# réutilisée) : les variables `PREPROD_*` doivent être fournies explicitement,
+# sinon Compose s'arrête avec un message. Exemple de génération — ces valeurs se
+# génèrent **une fois** puis se conservent (voir docs/PREPROD.md §2) :
+#
+#   export PREPROD_JWT_SECRET="$(openssl rand -hex 32)"
+#   export PREPROD_MAIL_CREDENTIALS_KEY="$(python3 -c \
+#     'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+#   export PREPROD_STALWART_RECOVERY_ADMIN="recovery:$(openssl rand -hex 24)"
+#
+# Adresses de l'application et du site hôtel : injectées dans Caddy par variables
+# d'environnement (surchargeables depuis le shell). Caddy obtient et renouvelle
+# automatiquement les certificats Let's Encrypt dès que le DNS public pointe vers
+# cette machine (voir docs/PREPROD.md §2 et §3).
+services:
+  # Build React dédié : `up --build` produit le SPA **depuis un clone propre**.
+  web-build:
+    build: ./services/web
+    image: pierre-web-build
+    command: sh -c "rm -rf /srv/app/* && cp -a /app/dist/. /srv/app/ && echo '✔ build React publié dans le volume web_dist'"
+    volumes:
+      - web_dist:/srv/app
+
+  caddy:
+    environment:
+      PIERRE_APP_ADDRESS: ${PIERRE_APP_ADDRESS:-app-test.pierre-ai.fr}
+      PIERRE_HOTEL_ADDRESS: ${PIERRE_HOTEL_ADDRESS:-hotel-pilote.pierre-ai.fr}
+      # Clé de collecte et endpoint injectés dans le site pilote (Caddy `templates`).
+      # La clé est **dérivée du domaine de l'organisation** (migration 002) :
+      # `hotel-pilote.pierre-ai.fr` → `site-hotel-pilote-pierre-ai-fr`.
+      PIERRE_SITE_KEY: ${PIERRE_SITE_KEY:-site-hotel-pilote-pierre-ai-fr}
+      PIERRE_COLLECT_ENDPOINT: ${PIERRE_COLLECT_ENDPOINT:-https://app-test.pierre-ai.fr/api/dashboard/collect}
+    volumes:
+      - web_dist:/srv/app:ro
+    depends_on:
+      web-build:
+        condition: service_completed_successfully
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+
+  # Profil **public** : l'API, PostgreSQL et l'administration Stalwart ne sont
+  # **pas** publiés sur l'hôte — ils restent sur le réseau interne du projet.
+  # Caddy (80/443) expose l'application et le site ; le **courrier** publie en plus
+  # la **réception SMTP** (25) du sous-domaine de recette (les MX de §3 pointent
+  # ici). Le **relais sortant** (587) et l'**administration** Stalwart (8080)
+  # restent **internes** : l'API joint le relais par `stalwart:587`.
+  api:
+    ports: !override []
+    environment:
+      JWT_SECRET: ${PREPROD_JWT_SECRET:?Définir PREPROD_JWT_SECRET (openssl rand -hex 32) pour la préproduction}
+      MAIL_CREDENTIALS_KEY: ${PREPROD_MAIL_CREDENTIALS_KEY:?Définir PREPROD_MAIL_CREDENTIALS_KEY pour la préproduction}
+      # Les invitations doivent ouvrir l'application **publique**.
+      INVITE_BASE_URL: ${PREPROD_INVITE_BASE_URL:-https://app-test.pierre-ai.fr}
+      # Invitations : envoi réel par le relais sortant (port 587) au lieu de la
+      # boîte de capture de développement (`INVITE_MAIL_MODE=outbox`).
+      INVITE_MAIL_MODE: ${PREPROD_INVITE_MAIL_MODE:-smtp}
+      SMTP_HOST: ${PREPROD_SMTP_HOST:-stalwart}
+      SMTP_PORT: ${PREPROD_SMTP_PORT:-587}
+      SMTP_STARTTLS: ${PREPROD_SMTP_STARTTLS:-true}
+      SMTP_FROM: ${PREPROD_SMTP_FROM:-invitations@hotel-pilote.pierre-ai.fr}
+      SMTP_USER: ${PREPROD_SMTP_USER:?Définir PREPROD_SMTP_USER (compte du relais) pour la préproduction}
+      SMTP_PASSWORD: ${PREPROD_SMTP_PASSWORD:?Définir PREPROD_SMTP_PASSWORD pour la préproduction}
+      # Provisionnement du pilote **depuis le réseau interne** (aucun port publié) :
+      #   docker compose … run --rm api python -m fixtures pilot
+      # L'administration Stalwart est jointe par son nom de service ; les
+      # identifiants du pilote et le compte de secours sont passés au `run`.
+      STALWART_ADMIN_URL: http://stalwart:8080/jmap/session
+      # Configuration du **relais sortant** (le provisionnement crée la route
+      # Stalwart → prestataire). `PREPROD_RELAY_PASSWORD_VAR` doit rester aligné sur
+      # le nom injecté dans Stalwart ci-dessous (`PIERRE_RELAY_PASSWORD`).
+      PREPROD_RELAY_HOST: ${PREPROD_RELAY_HOST:-}
+      PREPROD_RELAY_PORT: ${PREPROD_RELAY_PORT:-587}
+      PREPROD_RELAY_USER: ${PREPROD_RELAY_USER:-}
+      PREPROD_RELAY_PASSWORD_VAR: ${PREPROD_RELAY_PASSWORD_VAR:-PIERRE_RELAY_PASSWORD}
+      PREPROD_RELAY_NAME: ${PREPROD_RELAY_NAME:-smarthost}
+      PREPROD_RELAY_IMPLICIT_TLS: ${PREPROD_RELAY_IMPLICIT_TLS:-false}
+
+  stalwart:
+    # Réception SMTP publique du **sous-domaine de recette** (MX → cette machine).
+    # 587 (relais sortant) et 8080 (administration) restent **internes**.
+    ports: !override
+      - "25:25"
+    environment:
+      STALWART_PUBLIC_URL: ${PREPROD_APP_URL:-https://app-test.pierre-ai.fr}
+      STALWART_RECOVERY_ADMIN: ${PREPROD_STALWART_RECOVERY_ADMIN:?Définir PREPROD_STALWART_RECOVERY_ADMIN pour la préproduction}
+      # Secret du **relais sortant** transmis **effectivement** au conteneur Stalwart.
+      # Le nom de la variable est **exactement** celui référencé par la route sortante
+      # créée par le provisionnement du pilote (`PREPROD_RELAY_PASSWORD_VAR`, défaut
+      # `PIERRE_RELAY_PASSWORD`). La valeur reste **hors Git** (exportée au
+      # déploiement) ; les journaux et preuves n'en montrent que la **présence**.
+      PIERRE_RELAY_PASSWORD: ${PREPROD_RELAY_PASSWORD:?Définir PREPROD_RELAY_PASSWORD (secret du relais sortant) pour la préproduction}
+
+volumes:
+  web_dist:
