@@ -82,6 +82,15 @@ services:
       # L'administration Stalwart est jointe par son nom de service ; les
       # identifiants du pilote et le compte de secours sont passés au `run`.
       STALWART_ADMIN_URL: http://stalwart:8080/jmap/session
+      # Configuration du **relais sortant** (le provisionnement crée la route
+      # Stalwart → prestataire). `PREPROD_RELAY_PASSWORD_VAR` doit rester aligné sur
+      # le nom injecté dans Stalwart ci-dessous (`PIERRE_RELAY_PASSWORD`).
+      PREPROD_RELAY_HOST: ${PREPROD_RELAY_HOST:-}
+      PREPROD_RELAY_PORT: ${PREPROD_RELAY_PORT:-587}
+      PREPROD_RELAY_USER: ${PREPROD_RELAY_USER:-}
+      PREPROD_RELAY_PASSWORD_VAR: ${PREPROD_RELAY_PASSWORD_VAR:-PIERRE_RELAY_PASSWORD}
+      PREPROD_RELAY_NAME: ${PREPROD_RELAY_NAME:-smarthost}
+      PREPROD_RELAY_IMPLICIT_TLS: ${PREPROD_RELAY_IMPLICIT_TLS:-false}
 
   stalwart:
     # Réception SMTP publique du **sous-domaine de recette** (MX → cette machine).
@@ -91,6 +100,12 @@ services:
     environment:
       STALWART_PUBLIC_URL: ${PREPROD_APP_URL:-https://app-test.pierre-ai.fr}
       STALWART_RECOVERY_ADMIN: ${PREPROD_STALWART_RECOVERY_ADMIN:?Définir PREPROD_STALWART_RECOVERY_ADMIN pour la préproduction}
+      # Secret du **relais sortant** transmis **effectivement** au conteneur Stalwart.
+      # Le nom de la variable est **exactement** celui référencé par la route sortante
+      # créée par le provisionnement du pilote (`PREPROD_RELAY_PASSWORD_VAR`, défaut
+      # `PIERRE_RELAY_PASSWORD`). La valeur reste **hors Git** (exportée au
+      # déploiement) ; les journaux et preuves n'en montrent que la **présence**.
+      PIERRE_RELAY_PASSWORD: ${PREPROD_RELAY_PASSWORD:?Définir PREPROD_RELAY_PASSWORD (secret du relais sortant) pour la préproduction}
 
 volumes:
   web_dist:

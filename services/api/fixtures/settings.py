@@ -95,6 +95,41 @@ def pilot_env() -> dict[str, str]:
     return {name: os.environ[name].strip() for name in PILOT_REQUIRED}
 
 
+def relay_env() -> dict[str, object] | None:
+    """Configuration du **relais sortant** Stalwart → prestataire externe.
+
+    Renvoie `None` quand aucun relais n'est demandé (`RELAY_HOST` vide) : la
+    recette locale tourne alors sans relais, route MX par défaut intacte. Dès
+    qu'un hôte est renseigné, le relais **doit** être complet : un relais
+    configuré sans identifiants **arrête** l'opérateur maintenant, avec le nom de
+    ce qui manque, plutôt que de déclarer une route inutilisable.
+
+    Le mot de passe lui-même n'est **jamais** lu ici : seul le **nom** de la
+    variable d'environnement de Stalwart est transmis (`password_var`), et
+    Compose l'injecte dans le conteneur Stalwart sous **ce même** nom.
+    """
+    if not RELAY_HOST:
+        return None
+    missing: list[str] = []
+    if not RELAY_USER:
+        missing.append("PREPROD_RELAY_USER")
+    if not RELAY_PASSWORD_VAR:
+        missing.append("PREPROD_RELAY_PASSWORD_VAR (nom de la variable du secret)")
+    if missing:
+        raise SystemExit(
+            f"Relais sortant configuré ({RELAY_HOST}) mais identifiants manquants — "
+            "manquants : " + ", ".join(missing)
+        )
+    return {
+        "host": RELAY_HOST,
+        "port": RELAY_PORT,
+        "user": RELAY_USER,
+        "password_var": RELAY_PASSWORD_VAR,
+        "name": RELAY_NAME,
+        "implicit_tls": RELAY_IMPLICIT_TLS,
+    }
+
+
 def new_mailbox_password() -> str:
     """Mot de passe attribué à une boîte **nouvelle** (commande `fixtures mailboxes`).
 
@@ -158,6 +193,7 @@ __all__ = [
     "RELAY_NAME",
     "mask_dsn",
     "pilot_env",
+    "relay_env",
     "new_mailbox_password",
     "recovery_credentials",
     "cipher",

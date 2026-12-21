@@ -71,6 +71,11 @@ def load() -> Pilot:
 async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
     """Rend le pilote disponible ; idempotent et non destructif sur un rejeu."""
     pilot = load()
+    # Config du relais sortant **validée avant toute écriture** : un relais
+    # configuré sans identifiants arrête l'opérateur maintenant, jamais après avoir
+    # déclaré la route utilisable. Sans relais (`RELAY_HOST` vide), la recette
+    # locale tourne inchangée (route MX par défaut intacte).
+    relay = settings.relay_env()
     token = settings.cipher().encrypt(pilot.mailbox_password.encode("utf-8")).decode("ascii")
     try:
         with conn.cursor() as cur:
@@ -114,16 +119,20 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
             # l'hôtel, avec **les boîtes sélectionnées à sa création** rattachées
             # explicitement. Sans cela, le compte reste un membre à zéro droit et
             # zéro boîte — un identifiant sans Dashboard, sans « Gérer mon hôtel »
-            # et sans page d'arrivée. Un **rejeu** ne réattribue **rien** : une
-            # boîte retirée depuis Pierre reste retirée (le marqueur
-            # `access_migrated_at` signe un compte déjà provisionné). Une boîte
-            # ajoutée **plus tard** (commande `fixtures mailboxes`) devient
-            # disponible pour attribution depuis Pierre, mais n'est **pas**
-            # donnée à la direction ni aux membres.
-            if dataset.is_hotel_admin(cur, org_admin_id):
+            # et sans page d'arrivée.
+            #
+            # Un **rejeu** ne réattribue **rien** : la décision ne repose **que**
+            # sur le marqueur d'un compte **déjà provisionné**
+            # (`access_migrated_at`), **jamais** sur le rôle courant. Une direction
+            # repassée « membre » et amputée d'une boîte depuis Pierre **le reste**
+            # après rejeu — sa promotion éventuelle est une action **explicite**
+            # dans Admin Pierre. Une boîte ajoutée **plus tard** (commande
+            # `fixtures mailboxes`) devient disponible pour attribution depuis
+            # Pierre, sans être donnée à la direction ni aux membres.
+            if dataset.is_provisioned(cur, org_admin_id):
                 log(
-                    f"🔑 Direction déjà admin d'hôtel (id={org_admin_id}) — "
-                    "droits et boîtes existants préservés (rejeu)"
+                    f"🔑 Direction déjà provisionnée (id={org_admin_id}) — "
+                    "rôle et boîtes actuels préservés (rejeu)"
                 )
             else:
                 dataset.grant_hotel_admin(cur, org_admin_id, mailbox_ids)
@@ -152,19 +161,22 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
 
     # Trajet **Stalwart → boîte externe** : un relais SMTP authentifié vers le
     # prestataire. Renseigné, il est garanti (idempotent) — le mot de passe n'est
-    # **jamais** transmis ici, Stalwart le lit dans **sa** variable d'environnement.
-    if settings.RELAY_HOST:
+    # **jamais** transmis ici : Stalwart lit **sa** variable d'environnement
+    # (`relay["password_var"]`, injectée dans le service Stalwart par Compose),
+    # dont on ne journalise que la **présence**.
+    if relay is not None:
         created = await admin.ensure_outbound_relay(
-            host=settings.RELAY_HOST,
-            port=settings.RELAY_PORT,
-            username=settings.RELAY_USER,
-            password_variable=settings.RELAY_PASSWORD_VAR,
-            name=settings.RELAY_NAME,
-            implicit_tls=settings.RELAY_IMPLICIT_TLS,
+            host=relay["host"],
+            port=relay["port"],
+            username=relay["user"],
+            password_variable=relay["password_var"],
+            name=relay["name"],
+            implicit_tls=relay["implicit_tls"],
         )
         log(
             f"🔀 Relais sortant {'créé' if created else 'mis à jour'} : "
-            f"{settings.RELAY_HOST}:{settings.RELAY_PORT} (route « {settings.RELAY_NAME} »)"
+            f"{relay['host']}:{relay['port']} (route « {relay['name']} », "
+            f"secret référencé « {relay['password_var']} » présent)"
         )
     log("✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés")
 
