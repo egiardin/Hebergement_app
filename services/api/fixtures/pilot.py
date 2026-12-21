@@ -13,10 +13,16 @@ comptes réels :
   boîtes déjà provisionnées.
 
 Le **premier compte** créé est la **direction** de l'hôtel : il est admin de son
-hôtel (`org_role='admin'`) et ses boîtes lui sont **explicitement rattachées**
-(`dataset.grant_hotel_admin`). Sans ce rôle, l'identifiant de direction resterait
-un membre à zéro droit, zéro boîte et **aucune** page d'arrivée — un login sans
-accès à Pierre.
+hôtel (`org_role='admin'`) et **les boîtes sélectionnées à sa création** lui sont
+**explicitement rattachées** (`dataset.grant_hotel_admin`). Sans ce rôle,
+l'identifiant de direction resterait un membre à zéro droit, zéro boîte et
+**aucune** page d'arrivée — un login sans accès à Pierre. Une boîte ajoutée **plus
+tard** (commande `fixtures mailboxes`) devient disponible pour attribution depuis
+Pierre, mais n'est donnée ni à la direction ni aux membres.
+
+Les **boîtes du pilote** ne sont plus figées : elles se saisissent dans
+`PILOT_MAILBOXES` (« `reservation:Réception,direction:Direction` » par défaut),
+le domaine de l'hôtel est appliqué aux adresses — **sans `contact@`**.
 
 Il ne crée que l'hôtel fictif, son administrateur, le super-admin Pierre et les
 boîtes du site — jamais les données de test (Hôtel B, boîte de capture, corpus).
@@ -28,7 +34,7 @@ from dataclasses import dataclass
 
 from app.services.stalwart_admin import StalwartAdmin
 
-from . import dataset, settings
+from . import dataset, mailboxes, settings
 
 
 @dataclass(frozen=True)
@@ -55,11 +61,10 @@ def load() -> Pilot:
         org_admin_email=values["PILOT_CLIENT_EMAIL"],
         org_admin_password=values["PILOT_CLIENT_PASSWORD"],
         mailbox_password=values["PILOT_MAILBOX_PASSWORD"],
-        mailboxes=(
-            dataset.Mailbox(f"contact@{domain}", "Réception", "#18181b", True),
-            dataset.Mailbox(f"reservations@{domain}", "Réservations", "#0f766e"),
-            dataset.Mailbox(f"direction@{domain}", "Direction", "#7c3aed"),
-        ),
+        # Liste **configurable** (`PILOT_MAILBOXES`) : le domaine de l'hôtel est
+        # appliqué aux adresses, la première boîte est celle par défaut. Par défaut
+        # la recette démarre sur `reservation@` et `direction@` — sans `contact@`.
+        mailboxes=dataset.parse_mailboxes(settings.PILOT_MAILBOXES, domain),
     )
 
 
@@ -94,29 +99,39 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
                     "réelle dans PIERRE_SITE_KEY."
                 )
 
-            mailbox_ids = []
-            for mailbox in pilot.mailboxes:
-                mailbox_id = dataset.upsert_mailbox(cur, org_id, mailbox)
-                await admin.ensure_account(
-                    mailbox.address,
-                    pilot.mailbox_password,
-                    description=f"{mailbox.display_name} — {pilot.hotel_name}",
-                    reset_password=False,
-                )
-                dataset.set_credentials(cur, mailbox_id, token, only_if_missing=True)
-                mailbox_ids.append(mailbox_id)
-                log(f"📬 Boîte prête (id={mailbox_id}) : {mailbox.address}")
+            mailbox_ids = await mailboxes.ensure_hotel_mailboxes(
+                cur,
+                admin,
+                org_id=org_id,
+                domain=pilot.domain,
+                mailboxes=pilot.mailboxes,
+                password=pilot.mailbox_password,
+                token=token,
+                log=log,
+            )
 
             # Le **premier compte du pilote** est la **direction** : admin de
-            # l'hôtel, avec ses boîtes **explicitement rattachées**. Sans cela, le
-            # compte reste un membre à zéro droit et zéro boîte — un identifiant
-            # sans Dashboard, sans « Gérer mon hôtel » et sans page d'arrivée.
-            dataset.grant_hotel_admin(cur, org_admin_id, mailbox_ids)
-            log(
-                f"🔑 Direction admin d'hôtel (id={org_admin_id}) : "
-                f"{len(mailbox_ids)} boîte(s) rattachée(s) — Dashboard, "
-                "« Gérer mon hôtel » et messagerie ouverts"
-            )
+            # l'hôtel, avec **les boîtes sélectionnées à sa création** rattachées
+            # explicitement. Sans cela, le compte reste un membre à zéro droit et
+            # zéro boîte — un identifiant sans Dashboard, sans « Gérer mon hôtel »
+            # et sans page d'arrivée. Un **rejeu** ne réattribue **rien** : une
+            # boîte retirée depuis Pierre reste retirée (le marqueur
+            # `access_migrated_at` signe un compte déjà provisionné). Une boîte
+            # ajoutée **plus tard** (commande `fixtures mailboxes`) devient
+            # disponible pour attribution depuis Pierre, mais n'est **pas**
+            # donnée à la direction ni aux membres.
+            if dataset.is_hotel_admin(cur, org_admin_id):
+                log(
+                    f"🔑 Direction déjà admin d'hôtel (id={org_admin_id}) — "
+                    "droits et boîtes existants préservés (rejeu)"
+                )
+            else:
+                dataset.grant_hotel_admin(cur, org_admin_id, mailbox_ids)
+                log(
+                    f"🔑 Direction admin d'hôtel (id={org_admin_id}) : "
+                    f"{len(mailbox_ids)} boîte(s) rattachée(s) — Dashboard, "
+                    "« Gérer mon hôtel » et messagerie ouverts"
+                )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -134,6 +149,23 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
         )
     else:
         log("📮 Écouteur de soumission (587, STARTTLS) déjà en place")
+
+    # Trajet **Stalwart → boîte externe** : un relais SMTP authentifié vers le
+    # prestataire. Renseigné, il est garanti (idempotent) — le mot de passe n'est
+    # **jamais** transmis ici, Stalwart le lit dans **sa** variable d'environnement.
+    if settings.RELAY_HOST:
+        created = await admin.ensure_outbound_relay(
+            host=settings.RELAY_HOST,
+            port=settings.RELAY_PORT,
+            username=settings.RELAY_USER,
+            password_variable=settings.RELAY_PASSWORD_VAR,
+            name=settings.RELAY_NAME,
+            implicit_tls=settings.RELAY_IMPLICIT_TLS,
+        )
+        log(
+            f"🔀 Relais sortant {'créé' if created else 'mis à jour'} : "
+            f"{settings.RELAY_HOST}:{settings.RELAY_PORT} (route « {settings.RELAY_NAME} »)"
+        )
     log("✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés")
 
 

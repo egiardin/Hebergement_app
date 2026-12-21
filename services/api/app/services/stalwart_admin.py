@@ -22,6 +22,8 @@ STALWART = "urn:stalwart:jmap"
 DOMAIN = "Domain"
 ACCOUNT = "Account"
 LISTENER = "NetworkListener"
+MTA_ROUTE = "MtaRoute"
+MTA_OUTBOUND_STRATEGY = "MtaOutboundStrategy"
 
 # Relais sortant (soumission + STARTTLS) attendu par l'application. Stalwart ne
 # définit par défaut qu'un écouteur `submissions` sur 465 (TLS implicite) : 587
@@ -161,6 +163,114 @@ class StalwartAdmin(JMAPClient):
             },
         )
         return True
+
+    async def _outbound_strategy(self) -> dict[str, Any] | None:
+        """Le singleton de stratégie sortante, s'il existe."""
+        strategies = await self._objects(MTA_OUTBOUND_STRATEGY)
+        return strategies[0] if strategies else None
+
+    async def ensure_outbound_relay(
+        self,
+        *,
+        host: str,
+        password_variable: str,
+        name: str,
+        port: int = SUBMISSION_PORT,
+        username: str = "",
+        implicit_tls: bool = False,
+    ) -> bool:
+        """Garantit la route sortante `Relay` vers un prestataire SMTP authentifié.
+
+        C'est le **troisième trajet** du courrier, distinct de la réception (25) et
+        de la soumission interne (587, Pierre → Stalwart) : la remise **Stalwart →
+        boîte externe**, qui passe par le prestataire SMTP retenu.
+
+        Deux effets, **idempotents** :
+
+        1. la route `Relay` nommée `name` pointe `host:port` (SMTP, STARTTLS par
+           défaut ou TLS implicite) ; l'authentification est `Basic` et le mot de
+           passe est **lu par Stalwart** dans **sa propre** variable
+           d'environnement `password_variable` — aucun secret n'est transmis ici,
+           ni écrit en base ni en dépôt ;
+        2. l'expression `route` de la stratégie sortante sélectionne cette route
+           pour **tout** courrier **distant** (`else`), le courrier **local**
+           restant remis dans les boîtes du serveur (`is_local_domain`) — le
+           courrier déjà hébergé (`pierre-ai.fr` et ses sous-domaines) n'est donc
+           pas dévié.
+
+        Renvoie `True` si la route a été **créée** (`False` si elle existait déjà
+        et a seulement été mise à jour).
+        """
+        if not host:
+            raise ValueError("Un relais sortant exige un hôte.")
+        if not name:
+            raise ValueError("Un relais sortant exige un nom de route.")
+
+        fields: dict[str, Any] = {
+            "@type": "Relay",
+            "name": name,
+            "host": host,
+            "port": port,
+            "protocol": "smtp",
+            "implicitTls": implicit_tls,
+            "auth": (
+                {
+                    "@type": "Basic",
+                    "username": username,
+                    "secret": {
+                        "@type": "EnvironmentVariable",
+                        "variableName": password_variable,
+                    },
+                }
+                if username
+                else {"@type": "None"}
+            ),
+        }
+
+        existing = {route.get("name"): route for route in await self._objects(MTA_ROUTE)}
+        route = existing.get(name)
+        created = route is None
+        if created:
+            await self.admin_call(f"x:{MTA_ROUTE}/set", create={"new": fields})
+        else:
+            await self.admin_call(f"x:{MTA_ROUTE}/set", update={route["id"]: dict(fields)})
+
+        await self._select_route(name)
+        return created
+
+    async def _select_route(self, name: str) -> None:
+        """Fait pointer la stratégie sortante vers la route `name`.
+
+        Le courrier d'un domaine **hébergé** reste `local` ; **tout le reste**
+        (courrier distant, dont la boîte externe du membre) est remis via la route
+        `name` — c'est le rôle d'un « smart host ». La stratégie est un singleton :
+        on met à jour l'objet existant, ou on le crée s'il manque.
+        """
+        route_expression: dict[str, Any] = {
+            "else": f"'{name}'",
+            "match": {
+                "0": {
+                    "if": "is_local_domain(rcpt_domain)",
+                    "then": "'local'",
+                }
+            },
+        }
+        strategy = await self._outbound_strategy()
+        if strategy is None:
+            await self.admin_call(
+                f"x:{MTA_OUTBOUND_STRATEGY}/set",
+                create={
+                    "new": {
+                        "@type": MTA_OUTBOUND_STRATEGY,
+                        "route": route_expression,
+                    }
+                },
+            )
+            return
+        await self.admin_call(
+            f"x:{MTA_OUTBOUND_STRATEGY}/set",
+            update={strategy["id"]: {"route": route_expression}},
+        )
 
     async def remove_account(self, address: str) -> bool:
         account = (await self.accounts()).get(address)

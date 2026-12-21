@@ -130,7 +130,7 @@ volumes `pierre-pilote_*`.
 | --- | --- |
 | **Build React** | `✔ build React publié dans le volume web_dist` ; le volume contient `index.html` + `assets/` |
 | **Migrations 002 puis 003** | appliquées `exit 0` chacune, **rejouées** `exit 0` (idempotent), `grep -ci error` = `0` ; **12 tables** attendues présentes |
-| **Hôtel fictif + admin** | `👤 Super-admin Pierre prêt (id=3) : admin@pierre-ai.fr` · `🏨 Hôtel Pilote prêt (id=2) : hotel-pilote.pierre-ai.fr` · `🌐 Site de collecte rattaché : site-hotel-pilote-pierre-ai-fr` · `📬 Boîte prête` ×3 (`contact@` / `reservations@` / `direction@hotel-pilote.pierre-ai.fr`) |
+| **Hôtel fictif + admin** | `👤 Super-admin Pierre prêt (id=3) : admin@pierre-ai.fr` · `🏨 Hôtel Pilote prêt (id=2) : hotel-pilote.pierre-ai.fr` · `🌐 Site de collecte rattaché : site-hotel-pilote-pierre-ai-fr` · `📬 Boîte prête` ×2 (`reservation@` / `direction@hotel-pilote.pierre-ai.fr`) — liste `PILOT_MAILBOXES`, **sans `contact@`** |
 
 Le pilote se provisionne **depuis le réseau interne** (aucun port publié), en
 passant les identifiants par l'environnement — **jamais** sur la ligne de commande :
@@ -230,6 +230,18 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
   `PILOT_CLIENT_EMAIL` / `PILOT_CLIENT_PASSWORD`, `PILOT_MAILBOX_PASSWORD`) : **requis**
   au provisionnement ; les fixtures locales (`prepare` / `corpus` / `reset`) restent
   séparées et conservent leurs mots de passe de démonstration.
+- **Liste des boîtes configurable** — `PILOT_MAILBOXES` (défaut
+  `reservation:Réception,direction:Direction`) fixe les adresses **et** les noms
+  affichés ; le domaine de l'hôtel (`hotel-pilote.pierre-ai.fr`) est appliqué aux
+  parties locales, **sans `contact@`**. La première boîte de la liste est la boîte
+  **par défaut**. Voir la commande exacte en §7.0.
+- **Relais sortant Stalwart → prestataire SMTP** — `PREPROD_RELAY_HOST` (vide =
+  route MX par défaut **intacte**), `PREPROD_RELAY_PORT` (défaut `587`),
+  `PREPROD_RELAY_IMPLICIT_TLS` (défaut `false` = STARTTLS), `PREPROD_RELAY_USER`,
+  `PREPROD_RELAY_PASSWORD_VAR` (défaut `PIERRE_RELAY_PASSWORD`) et
+  `PREPROD_RELAY_NAME` (défaut `smarthost`). **Aucun secret dans le dépôt** : le mot
+  de passe est lu par **Stalwart** dans sa **propre** variable
+  d'environnement (`PIERRE_RELAY_PASSWORD`), renseignée au déploiement. Voir §7.4.
 - **Build React depuis un clone propre** : même service `web-build` que §1
   (image dédiée, `dist/` publié dans le volume `web_dist`), Caddy ne démarre
   qu'après succès du build. Aucun `npm run build` manuel n'est nécessaire.
@@ -323,9 +335,33 @@ Les enregistrements ci-dessous ne concernent **que** le sous-domaine de recette 
 | --- | --- | --- | --- |
 | MX | `hotel-pilote.pierre-ai.fr` | `mail.hotel-pilote.pierre-ai.fr` (priorité 10) | réception SMTP du sous-domaine |
 | A | `mail.hotel-pilote.pierre-ai.fr` | `IP_PUBLIQUE` | serveur SMTP/IMAP Stalwart |
-| TXT | `hotel-pilote.pierre-ai.fr` | `v=spf1 mx -all` | SPF |
+| TXT | `hotel-pilote.pierre-ai.fr` | `v=spf1 include:<relais> mx -all` | SPF (**voir ci-dessous**) |
 | TXT | `_dmarc.hotel-pilote.pierre-ai.fr` | `v=DMARC1; p=quarantine; rua=mailto:admin@pierre-ai.fr` | DMARC |
-| TXT | `<sélecteur>._domainkey.hotel-pilote.pierre-ai.fr` | clé DKIM publiée par Stalwart | DKIM |
+| TXT | `<sélecteur>._domainkey.hotel-pilote.pierre-ai.fr` | clé DKIM **publique** publiée par Stalwart | DKIM |
+
+**SPF adapté au relais sortant retenu.** Le sortant ne part plus des IP de
+`IP_PUBLIQUE` : il part du **prestataire SMTP** (§7.4). Deux cas :
+
+- **Le prestataire ne réécrit pas l'expéditeur d'enveloppe** (`Return-Path` reste
+  `…@hotel-pilote.pierre-ai.fr`) : ajouter son **`include:`** dans le SPF du
+  sous-domaine — `v=spf1 include:<spf-du-prestataire> mx -all` (la valeur de
+  l'`include` est fournie par le prestataire). `mx` couvre l'entrant ; l'`include`
+  couvre le sortant.
+- **Le prestataire réécrit l'expéditeur** vers son propre domaine de rebond :
+  l'`include` est **inutile** (la vérification porte sur le domaine du
+  prestataire), et l'alignement DMARC repose alors sur **DKIM** — d'où la
+  nécessité de la clé DKIM ci-dessous.
+
+**DKIM.** Stalwart signe le courrier du sous-domaine avec un sélecteur ; sa clé
+**publique** se publie en `TXT <sélecteur>._domainkey.hotel-pilote.pierre-ai.fr`
+(la clé **privée** reste côté Stalwart). Un alignement DKIM `pass` suffit à
+satisfaire DMARC même si SPF n'est pas aligné après réécriture par le relais.
+
+**DMARC.** `p=quarantine` suffit pour la recette ; `p=none` peut être utilisé le
+temps de la mise au point (pour **observer** les résultats avec `rua`, sans
+bloquer). Ces entrées ne concernent **que** le sous-domaine de recette
+`hotel-pilote.pierre-ai.fr` : le SPF/DKIM/DMARC de `pierre-ai.fr` (courrier
+**existant**) n'est **pas** modifié.
 
 ### Ports Azure nécessaires (groupe de sécurité réseau / NSG)
 
@@ -528,6 +564,68 @@ external ↔ boîte de l'hôtel est établi. La preuve se joue **sur la préprod
 Azure**, une fois les enregistrements DNS/MX publiés (§3) et le port **25** ouvert
 au NSG.
 
+### 7.0 Liste de boîtes configurable — commande exacte
+
+Les boîtes du pilote ne sont **pas figées** : elles se saisissent dans
+`PILOT_MAILBOXES`, « `adresse[:Nom affiché], ...` ». Le **domaine de l'hôtel** est
+appliqué aux parties locales (`reservation` → `reservation@hotel-pilote.pierre-ai.fr`),
+le **nom affiché** suit `:` (défaut : partie locale capitalisée), les adresses sont
+**validées** (même règle que l'API) et un **doublon** est **refusé**. La **première**
+boîte de la liste est la boîte **par défaut**. Aucune `contact@` n'est ajoutée.
+
+**Exemple de liste de boîtes** (la recette démarre sur ces deux adresses) :
+
+```bash
+export PILOT_MAILBOXES="reservation:Réception,direction:Direction"
+```
+
+**Commande 1 — préparation d'un hôtel** (crée les boîtes demandées). C'est la
+commande de §7.1, avec `PILOT_MAILBOXES` positionnée au préalable :
+
+```bash
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  run --rm -T --env-from-file .env api python -m fixtures pilot
+# → 📬 Boîte prête (id=…) : reservation@hotel-pilote.pierre-ai.fr
+# → 📬 Boîte prête (id=…) : direction@hotel-pilote.pierre-ai.fr
+# → 🔑 Direction admin d'hôtel (id=…) : 2 boîte(s) rattachée(s) — Dashboard, « Gérer mon hôtel » et messagerie ouverts
+```
+
+**Commande 2 — ajouter une boîte à un hôtel existant** (`fixtures mailboxes`) :
+elle **crée la boîte dans Stalwart** et la **rattache au bon hôtel** dans Pierre,
+**sans ouvrir aucun droit** — la boîte devient **disponible pour attribution**
+depuis Pierre :
+
+```bash
+# Après mise en service : ajouter seminaires@. Le domaine de l'hôtel est appliqué.
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  run --rm -T --env-from-file .env api python -m fixtures mailboxes \
+    --domain hotel-pilote.pierre-ai.fr \
+    --mailboxes "seminaires:Séminaires"
+# → 📬 Boîte prête (id=…) : seminaires@hotel-pilote.pierre-ai.fr
+```
+
+**Garanties de la commande d'ajout** (identiques à celles du provisionnement) :
+
+- **rejouable** : un second passage **ne crée pas de doublon** (l'`INSERT … ON
+  CONFLICT (address)` met à jour la fiche, ne duplique pas) et **rend le même
+  identifiant** ;
+- **non destructive** : le **mot de passe** d'une boîte **déjà en service** n'est
+  **jamais** réécrit (`ensure_account(reset_password=False)`) et les **identifiants
+  chiffrés** ne sont posés que s'ils manquent
+  (`set_credentials(only_if_missing=True)`) ;
+- **bornée à un hôtel** : une adresse déjà rattachée à **un autre** hôtel est
+  **refusée** (`La boîte « … » est déjà rattachée à un autre hôtel … rattachement
+  refusé.`) au lieu d'être déplacée silencieusement ;
+- **aucun droit ouvert** : ni la direction, ni les membres ne reçoivent la nouvelle
+  boîte — elle se donne **depuis Pierre** (voir §7.5, étape E).
+
+**Ce que la commande ne fait pas** : elle n'attribue **aucun** accès. Dans Pierre,
+un **rejeu** du provisionnement **préserve** les mots de passe, les **droits
+modifiés** (une boîte retirée de la direction reste retirée : le marqueur
+`access_migrated_at` signe un compte déjà provisionné) et les boîtes déjà créées.
+
 ### 7.1 Commande Compose exacte — réception 25 + relais sortant 587
 
 ```bash
@@ -545,7 +643,7 @@ docker compose -p pierre-pilote \
 docker compose -p pierre-pilote \
   -f docker-compose.yml -f docker-compose.preprod.yml \
   run --rm -T --env-from-file .env api python -m fixtures pilot
-# → 🔑 Direction admin d'hôtel (id=…) : 3 boîte(s) rattachée(s) — Dashboard, « Gérer mon hôtel » et messagerie ouverts
+# → 🔑 Direction admin d'hôtel (id=…) : 2 boîte(s) rattachée(s) — Dashboard, « Gérer mon hôtel » et messagerie ouverts
 # → 📮 Écouteur de soumission (587, STARTTLS) créé — redémarrer Stalwart …
 # → ✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés
 
@@ -618,6 +716,16 @@ capture locale, `failed` = échec relayé dans `delivery.error`) :
 }
 ```
 
+**Identité d'invitation (trajet Pierre → Stalwart).** L'envoi est **authentifié sur
+le relais interne** par `SMTP_USER` (compte du relais, §2) et expédie avec
+`SMTP_FROM` (`invitations@hotel-pilote.pierre-ai.fr`). Stalwart n'autorise un
+compte à envoyer que sous une **identité qui lui appartient** : à vérifier, avant
+la recette, que `SMTP_FROM` est bien une **adresse autorisée du compte `SMTP_USER`**
+(sinon la soumission est refusée — `identityMissing`/`forbidden`) et que le
+`listener` **587 (submission + STARTTLS)** est bien actif (§2, redémarrage). Le
+**lien** reçu ouvre l'application publique (`INVITE_BASE_URL`) :
+`https://app-test.pierre-ai.fr/invitation/<jeton>`.
+
 **Réception côté boîte externe** : le message arrive depuis
 `invitations@hotel-pilote.pierre-ai.fr`, objet « Invitation à Pierre », avec le
 lien `invitation_url`. Preuve = message ouvert dans la boîte externe, en-têtes
@@ -631,11 +739,11 @@ Authentication-Results: mx.…; spf=pass …; dkim=pass …; dmarc=pass …
 ### 7.3 Preuve 2 — aller-retour externe ↔ boîte de l'hôtel
 
 **Entrant** : depuis la boîte externe, écrire à
-`contact@hotel-pilote.pierre-ai.fr` (nom dans l'objet : `Recette externe`), puis
+`reservation@hotel-pilote.pierre-ai.fr` (nom dans l'objet : `Recette externe`), puis
 vérifier la réception côté hôtel.
 
 ```bash
-MAILBOX_ID=<id de contact@hotel-pilote.pierre-ai.fr>
+MAILBOX_ID=<id de reservation@hotel-pilote.pierre-ai.fr>
 
 curl -fsS "$BASE/api/mail/threads?mailbox_id=$MAILBOX_ID&q=Recette%20externe" \
   -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
@@ -654,10 +762,95 @@ curl -fsS -X POST "$BASE/api/mail/send" \
 # → 201 {"message_id": "m2", "status": "accepted"}
 ```
 
+> `status: accepted` est un **contrôle intermédiaire** : il prouve que Stalwart a
+> **accepté** la soumission, pas que la boîte externe a **reçu** le message. La
+> **preuve finale** est le message **reçu dans la boîte externe** (§7.6, étape D).
+
 **Réception côté boîte externe** : la réponse arrive depuis
-`contact@hotel-pilote.pierre-ai.fr`. L'aller-retour est alors établi dans les deux
-sens sur le sous-domaine de recette — l'entrant par la **réception 25** (§7.1),
-le sortant par le **relais 587** (`delivery.channel = "smtp"`).
+`reservation@hotel-pilote.pierre-ai.fr`. L'aller-retour est alors établi dans les
+deux sens sur le sous-domaine de recette — l'entrant par la **réception 25**
+(§7.1), le sortant par le **relais sortant** vers le prestataire SMPT (§7.4).
+
+### 7.4 Relais sortant Stalwart → prestataire SMTP — champs à renseigner
+
+Le trajet **Stalwart → boîte externe** passe par le **prestataire SMTP authentifié**
+retenu. Le provisionnement du pilote **crée la route `Relay`** et **sélectionne**
+cette route pour le courrier **distant** (le courrier **local**, lui, reste remis
+dans les boîtes du serveur) — `StalwartAdmin.ensure_outbound_relay`, **idempotent**.
+**Aucune valeur de secret n'est affichée ici** : renseigner les variables dans
+`PATH_TO_ENV` sur la **machine serveur** (§2), jamais dans le dépôt.
+
+| Champ (variable) | À renseigner | Exemple / défaut |
+| --- | --- | --- |
+| **Hôte du prestataire** (`PREPROD_RELAY_HOST`) | nom DNS / IP du serveur SMTP du prestataire | *(vide = route MX par défaut intacte)* |
+| **Port** (`PREPROD_RELAY_PORT`) | port SMTP authentifié du prestataire | `587` |
+| **TLS implicite** (`PREPROD_RELAY_IMPLICIT_TLS`) | `false` = STARTTLS (587), `true` = TLS implicite (465) | `false` |
+| **Utilisateur SMTP** (`PREPROD_RELAY_USER`) | identifiant du relais fourni par le prestataire | — |
+| **Mot de passe — variable** (`PREPROD_RELAY_PASSWORD_VAR`) | **nom** de la variable d'environnement lue par Stalwart | `PIERRE_RELAY_PASSWORD` |
+| **Nom de la route** (`PREPROD_RELAY_NAME`) | nom de la route `Relay` côté Stalwart | `smarthost` |
+
+Deux secrets **côté serveur** (jamais dans le dépôt) :
+
+1. `PREPROD_RELAY_PASSWORD_VAR` → identifie **quelle** variable Stalwart lira ;
+2. cette variable (par défaut `PIERRE_RELAY_PASSWORD`) → porte la **valeur** du mot
+   de passe du relais, injectée dans l'environnement du **service Stalwart**.
+   Stalwart la lit à l'usage (`SecretKey: EnvironmentVariable`) ; le mot de passe
+   **ne transite ni par le provisionnement ni par les journaux**.
+
+Le prestataire doit **autoriser** : les **expéditeurs d'invitation**
+(`invitations@hotel-pilote.pierre-ai.fr`) **et** les **adresses des boîtes du
+pilote** (`reservation@`, `direction@`, …) en `From`/`Return-Path`. Une fois le
+relais posé, un **courrier distant** doit ressortir par le prestataire : la route
+`Relay` remplace la remise MX directe.
+
+### 7.5 Recette rejouée (A → E)
+
+À jouer **dans cet ordre** sur la préproduction, après §7.1 (et §7.4 pour le
+sortant). Chaque étape : **résultat observé** + **preuve** (aucun secret, aucun
+lien d'invitation en clair dans la restitution).
+
+- **A. Provisionner `reservation@` et `direction@`** — `fixtures pilot`
+  (`PILOT_MAILBOXES="reservation:Réception,direction:Direction"`). **Contrôle** : se
+  connecter avec le compte **direction** — il voit le **Dashboard** et **les boîtes
+  qui lui sont attribuées** (`GET /api/mail/accounts` → `reservation@`, `direction@`).
+- **B. Invitation vers une boîte externe** — avec le **compte Admin Pierre**,
+  `POST /api/hotel/invitations?org_id=…` pour une adresse **externe** fournie, en
+  attribuant **uniquement `reservation@`** avec `mail.read` + `mail.send`.
+  **Contrôle** : l'invitation est **reçue** dans la boîte externe, le **lien**
+  ouvre `app-test.pierre-ai.fr/invitation/<jeton>` et **active** le compte
+  (`POST` d'acceptation → `201`). *(Liens d'invitation : jamais restitués en clair.)*
+- **C. Entrant vers `reservation@`** — depuis la boîte externe, envoyer un message
+  à **objet unique** vers `reservation@hotel-pilote.pierre-ai.fr`. **Contrôle** :
+  le message est **reçu** et lisible dans Pierre avec le compte **qui vient d'être
+  activé** (`GET /api/mail/threads?mailbox_id=…&q=<objet unique>`).
+- **D. Sortant avec le bon expéditeur** — avec ce **même compte**, répondre depuis
+  `reservation@` vers la boîte externe. **Preuve finale** : le message est **reçu**
+  dans la boîte externe avec `From: reservation@hotel-pilote.pierre-ai.fr`.
+  *(Le `status: accepted` renvoyé par l'API est un contrôle intermédiaire.)*
+- **E. Ajouter `seminaires@` puis rejouer** — `fixtures mailboxes --domain
+  hotel-pilote.pierre-ai.fr --mailboxes "seminaires:Séminaires"`, **rejouer** la
+  commande. **Contrôles** : **une seule** boîte `seminaires@` créée (pas de
+  doublon) ; `reservation@` et `direction@` **fonctionnent toujours** ; le membre
+  invité conserve **uniquement `reservation@`** ; une **nouvelle attribution**
+  dans Pierre (Ajouter un collaborateur / accès d'un membre → cocher `seminaires@`)
+  **ouvre `seminaires@`** au collaborateur sélectionné.
+
+### 7.6 File Stalwart — lire le résultat d'une livraison ou l'erreur
+
+Si un message reste **en attente**, la **file sortante** de Stalwart s'inspecte
+dans son **administration** (interne, non publiée — §3) :
+
+- **WebUI** : `Settings › MTA › Outbound › Queue` (à joindre depuis le serveur, via
+  un tunnel `ssh -L 8080:localhost:8080 <hôte>` ; l'admin Stalwart **n'est jamais
+  publiée**) ;
+- **par JMAP** (API de gestion, depuis le réseau interne) : interroger la file
+  sortante pour retrouver la **dernière erreur** d'un message
+  (`QueueMessage` — code SMTP et texte de rejet du prestataire).
+
+Un message **laissé en file** signale le plus souvent : prestataire **injoignable**
+(hôte/port/TLS à vérifier dans §7.4), **authentification refusée** (variable du mot
+de passe absente de l'environnement Stalwart), ou **expéditeur non autorisé** par
+le prestataire (From/Return-Path à faire whitelister).
 
 > **Contrôles restant à rejouer sur le domaine public** (hors périmètre rejouable
 > en local) :

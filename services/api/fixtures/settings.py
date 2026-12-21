@@ -45,6 +45,15 @@ RECOVERY_ADMIN = os.environ.get("STALWART_RECOVERY_ADMIN", "recovery:RecoveryDev
 # recette `pierre-ai.fr`.
 PILOT_DOMAIN = (os.environ.get("PILOT_DOMAIN") or "hotel-pilote.pierre-ai.fr").strip().lower()
 PILOT_HOTEL_NAME = (os.environ.get("PILOT_HOTEL_NAME") or "Hôtel Pilote").strip()
+
+# **Liste des boîtes du pilote** — je choisis les adresses, le domaine de l'hôtel
+# est appliqué automatiquement. Format « adresse[:Nom affiché], ... » (voir
+# `dataset.parse_mailboxes`). Le pilote fonctionne avec cette liste, sans
+# `contact@` : la recette démarre sur `reservation@` et `direction@`.
+PILOT_MAILBOXES = (
+    os.environ.get("PILOT_MAILBOXES") or "reservation:Réception,direction:Direction"
+).strip()
+
 PILOT_REQUIRED = (
     "PILOT_ADMIN_EMAIL",
     "PILOT_ADMIN_PASSWORD",
@@ -52,6 +61,26 @@ PILOT_REQUIRED = (
     "PILOT_CLIENT_PASSWORD",
     "PILOT_MAILBOX_PASSWORD",
 )
+
+# --- Relais sortant Stalwart → prestataire SMTP externe ---------------------------
+# Le port **587 interne** ne couvre que Pierre → Stalwart (soumission). Le trajet
+# **Stalwart → boîte externe** passe par un relais sortant authentifié, décrit
+# ici. **Aucun secret dans le dépôt** : le mot de passe est lu par Stalwart dans
+# **sa propre** variable d'environnement (`RELAY_PASSWORD_VAR`), renseignée au
+# déploiement. Si `RELAY_HOST` est vide, le provisionnement **ne touche pas** à la
+# route par défaut (résolution MX directe).
+RELAY_HOST = (os.environ.get("PREPROD_RELAY_HOST") or "").strip()
+RELAY_PORT = int(os.environ.get("PREPROD_RELAY_PORT") or "587")
+RELAY_IMPLICIT_TLS = (os.environ.get("PREPROD_RELAY_IMPLICIT_TLS") or "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+RELAY_USER = (os.environ.get("PREPROD_RELAY_USER") or "").strip()
+RELAY_PASSWORD_VAR = (
+    os.environ.get("PREPROD_RELAY_PASSWORD_VAR") or "PIERRE_RELAY_PASSWORD"
+).strip()
+RELAY_NAME = (os.environ.get("PREPROD_RELAY_NAME") or "smarthost").strip()
 
 
 def pilot_env() -> dict[str, str]:
@@ -64,6 +93,21 @@ def pilot_env() -> dict[str, str]:
             + ", ".join(missing)
         )
     return {name: os.environ[name].strip() for name in PILOT_REQUIRED}
+
+
+def new_mailbox_password() -> str:
+    """Mot de passe attribué à une boîte **nouvelle** (commande `fixtures mailboxes`).
+
+    Réutilise `PILOT_MAILBOX_PASSWORD` : la boîte créée à la main partage le
+    secret de provisionnement du pilote, comme les boîtes initiales. Une boîte
+    **déjà** en service n'est **jamais** touchée (voir `ensure_hotel_mailboxes`).
+    """
+    value = (os.environ.get("PILOT_MAILBOX_PASSWORD") or "").strip()
+    if not value:
+        raise SystemExit(
+            "PILOT_MAILBOX_PASSWORD est requis pour créer une boîte."
+        )
+    return value
 
 
 def mask_dsn(dsn: str) -> str:
@@ -104,9 +148,17 @@ __all__ = [
     "MAILBOX_SESSION_URL",
     "PILOT_DOMAIN",
     "PILOT_HOTEL_NAME",
+    "PILOT_MAILBOXES",
     "PILOT_REQUIRED",
+    "RELAY_HOST",
+    "RELAY_PORT",
+    "RELAY_IMPLICIT_TLS",
+    "RELAY_USER",
+    "RELAY_PASSWORD_VAR",
+    "RELAY_NAME",
     "mask_dsn",
     "pilot_env",
+    "new_mailbox_password",
     "recovery_credentials",
     "cipher",
 ]
