@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from app import access
 from app.security import hash_password
 from app.services.stalwart_admin import StalwartAdmin
 
@@ -171,6 +172,36 @@ def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool =
         f"UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s{condition}",
         (token, mailbox_id),
     )
+
+
+def grant_hotel_admin(cur, user_id: int, mailbox_ids: list[int]) -> None:
+    """Fait d'un compte l'**admin de son hôtel** et lui rattache **ses** boîtes.
+
+    C'est le rôle attendu pour le premier compte du pilote (« direction ») : sans
+    lui, le compte reste un **membre** avec **zéro** permission, **zéro** boîte et
+    donc **aucune** page d'arrivée — un identifiant sans accès à Pierre.
+
+    * `org_role = 'admin'` : les droits (Dashboard, « Gérer mon hôtel »,
+      messagerie…) découlent du **rôle** (`access.permissions_for`), jamais d'une
+      liste stockée — c'est la règle du lot « Comptes et permissions hôtel ».
+    * les boîtes sont rattachées **explicitement** dans `user_mailboxes` (une liste
+      vide vaut zéro boîte) ; un rattachement déjà présent n'est **pas** réécrit
+      (rejeu non destructif).
+    * `access_migrated_at` est posé s'il manque : un compte né **après** la bascule
+      ne doit jamais être repris par le backfill d'un rejeu de la migration 003.
+    """
+    cur.execute(
+        "UPDATE users SET org_role = %s,"
+        " access_migrated_at = COALESCE(access_migrated_at, NOW())"
+        " WHERE id = %s",
+        (access.ORG_ROLE_ADMIN, user_id),
+    )
+    if mailbox_ids:
+        cur.executemany(
+            "INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)"
+            " ON CONFLICT DO NOTHING",
+            [(user_id, mailbox_id) for mailbox_id in mailbox_ids],
+        )
 
 
 def site_key(domain: str) -> str:

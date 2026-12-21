@@ -274,6 +274,12 @@ class RecordingCursor:
     def execute(self, sql, params=None):
         self.queries.append((" ".join(sql.split()), params))
 
+    def executemany(self, sql, params_seq):
+        # Enregistré ligne par ligne, comme `execute` : les assertions restent
+        # lisibles (`ON CONFLICT DO NOTHING` par boîte rattachée).
+        for params in params_seq:
+            self.execute(sql, params)
+
     def fetchone(self):
         if self._rows is None:
             return self._row
@@ -458,6 +464,16 @@ def test_pilot_provision_preserves_existing_passwords(pilot_env):
     assert all(
         "IS NULL" in sql for sql, _ in cur.queries if sql.startswith("UPDATE mailboxes")
     )
+    # La direction est admin de son hôtel et ses trois boîtes lui sont rattachées.
+    assert (
+        "UPDATE users SET org_role = %s, access_migrated_at ="
+        " COALESCE(access_migrated_at, NOW()) WHERE id = %s",
+        ("admin", 6),
+    ) in cur.queries
+    assert [
+        params for sql, params in cur.queries
+        if sql.startswith("INSERT INTO user_mailboxes")
+    ] == [(6, 10), (6, 11), (6, 12)]
     assert connection.commits == 1
     # Le relais sortant (587, STARTTLS) est garanti à chaque provisionnement.
     assert admin.listeners == [587]
