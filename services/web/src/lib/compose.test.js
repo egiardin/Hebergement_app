@@ -3,14 +3,16 @@ import { describe, expect, it } from "vitest";
 import { quoteForward, quoteReply } from "./compose.js";
 
 /**
- * Le corps cité d'une réponse ou d'un transfert vient d'un message **reçu** : il
- * est assaini avant d'être réinjecté dans la fenêtre de rédaction. Sans ce
- * filtre, un HTML piégé s'exécuterait dans l'éditeur et repartirait tel quel
- * chez le destinataire.
+ * Citation d'un message **reçu** dans une réponse ou un transfert.
+ *
+ * Pour ce MVP, le corps cité est rendu en **texte échappé** : il n'est jamais
+ * réinjecté comme HTML dans la fenêtre de rédaction. Un HTML piégé ne peut donc
+ * ni s'exécuter dans l'éditeur ni repartir tel quel chez le destinataire. Seule
+ * la rédaction de l'utilisateur reste enrichie.
  */
 
 const MALICIOUS = {
-  from: { name: "Client", email: "client@hotel-pilote.hotel-ai.com" },
+  from: { name: "Client", email: "client@hotel-pilote.pierre-ai.fr" },
   date: "2026-12-21T10:00:00Z",
   html_body:
     "<p>Bonjour</p>" +
@@ -21,7 +23,7 @@ const MALICIOUS = {
 };
 
 describe("citation d'un message reçu", () => {
-  it("retire le HTML exécutable du corps cité d'une réponse", () => {
+  it("cite le corps d'une réponse en texte échappé, sans HTML exécutable", () => {
     const html = quoteReply(MALICIOUS);
     expect(html).not.toMatch(/onerror/i);
     expect(html).not.toMatch(/<script/i);
@@ -31,7 +33,7 @@ describe("citation d'un message reçu", () => {
     expect(html).toContain("Bonjour");
   });
 
-  it("retire aussi le HTML exécutable d'un transfert", () => {
+  it("cite aussi le corps d'un transfert en texte échappé", () => {
     const html = quoteForward(MALICIOUS, "Tarifs 2026");
     expect(html).not.toMatch(/onerror/i);
     expect(html).not.toMatch(/<script/i);
@@ -40,15 +42,20 @@ describe("citation d'un message reçu", () => {
     expect(html).toContain("Tarifs 2026");
   });
 
-  it("conserve la mise en forme et les liens légitimes", () => {
+  it("ne reprend aucune balise du message reçu (le texte reste lisible)", () => {
     const html = quoteReply({
       from: { name: "Client", email: "client@exemple.test" },
       date: "2026-12-21T10:00:00Z",
-      html_body: '<p><strong>Tarifs</strong> : <a href="https://exemple.test/tarifs">voir</a></p>',
+      html_body:
+        '<p><strong>Tarifs</strong> : <a href="https://exemple.test/tarifs">voir</a></p>',
     });
-    expect(html).toContain("<strong>Tarifs</strong>");
-    expect(html).toContain("https://exemple.test/tarifs");
+    expect(html).toContain("Tarifs");
+    expect(html).toContain("voir");
     expect(html).toContain("<blockquote>");
+    // Aucun élément du message reçu n'est réinjecté comme balise.
+    expect(html).not.toContain("<strong>");
+    expect(html).not.toContain("<a ");
+    expect(html).not.toContain("<img");
   });
 
   it("replie sur le texte brut échappé quand il n'y a pas de corps HTML", () => {

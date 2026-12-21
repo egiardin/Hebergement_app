@@ -49,14 +49,23 @@ vi.mock("../auth/AuthProvider.jsx", () => ({
 import { api, ApiError } from "../lib/api.js";
 import { MailProvider, useMail } from "./MailProvider.jsx";
 
-/** Sonde : nombre de fenêtres de rédaction ouvertes et leurs sujets. */
+/** Sonde : fenêtres de rédaction ouvertes, leur sujet et leur corps courant. */
 function Probe() {
-  const { composes } = useMail();
+  const { composes, openCompose } = useMail();
   return (
     <div>
       <p data-testid="composes">{String(composes.length)}</p>
+      <button type="button" onClick={() => openCompose()}>
+        Nouveau
+      </button>
       {composes.map((compose) => (
-        <span key={compose.id}>{compose.subject}</span>
+        <span
+          key={compose.id}
+          data-testid={compose.id}
+          data-html={compose.htmlBody}
+        >
+          {compose.subject}
+        </span>
       ))}
     </div>
   );
@@ -181,5 +190,67 @@ describe("MailProvider — retrait d'accès pendant une session ouverte", () => 
     // Les droits sont relus pour que les gardes de route redirigent vers un
     // onglet encore autorisé.
     await waitFor(() => expect(auth.refreshUser).toHaveBeenCalled());
+  });
+});
+
+describe("MailProvider — assainissement des insertions dans l'éditeur", () => {
+  it("assainit un brouillon local ancien repris au chargement", async () => {
+    window.localStorage.setItem(
+      DRAFT_STORE_KEY,
+      JSON.stringify({
+        "3": {
+          "compose-9": {
+            id: "compose-9",
+            mailboxId: 1,
+            mode: "new",
+            to: "",
+            subject: "Ancien brouillon",
+            htmlBody:
+              '<p>texte</p><img src="https://pistage.test/p.gif">' +
+              "<script>window.__xss=1</script>",
+            attachments: [],
+            savedAt: Date.now(),
+          },
+        },
+      })
+    );
+
+    renderMail();
+
+    const node = await screen.findByText("Ancien brouillon");
+    const html = node.getAttribute("data-html") || "";
+    expect(html).not.toMatch(/<script/i);
+    expect(html).not.toContain("__xss");
+    // Image distante bloquée : pas de fuite de lecture depuis un vieux brouillon.
+    expect(html).not.toContain("pistage.test");
+    expect(html).toContain("texte");
+  });
+
+  it("assainit la signature avant de l'insérer dans une composition", async () => {
+    apiState.accounts = [
+      {
+        id: 1,
+        address: "contact@hotel-a.localhost",
+        is_default: true,
+        signature_html:
+          '<img src="https://pistage.test/s.gif">' +
+          "<script>window.__xss=1</script>" +
+          "<strong>Pierre</strong>",
+      },
+    ];
+
+    renderMail();
+    // La reprise du brouillon prouve la fin du chargement des boîtes.
+    await screen.findByText("Brouillon en cours");
+
+    fireEvent.click(screen.getByText("Nouveau"));
+
+    // La composition ouverte en dernier porte la signature de la boîte.
+    const nodes = screen.getAllByTestId(/^compose-/);
+    const html = nodes[nodes.length - 1].getAttribute("data-html") || "";
+    expect(html).not.toMatch(/<script/i);
+    expect(html).not.toContain("__xss");
+    expect(html).not.toContain("pistage.test");
+    expect(html).toContain("<strong>Pierre</strong>");
   });
 });

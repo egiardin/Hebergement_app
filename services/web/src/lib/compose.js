@@ -4,7 +4,7 @@
  * Fonctions pures, sans accès au réseau ni à l'état applicatif.
  */
 import { displayName, fullDate } from "./format.js";
-import { sanitizeHtml } from "./sanitize.js";
+import { htmlToText, sanitizeHtml } from "./sanitize.js";
 
 /** Décode une saisie libre (virgules, points-virgules, retours) en liste d'adresses. */
 export function parseRecipients(value) {
@@ -84,18 +84,19 @@ export function textToHtml(text) {
 /**
  * Corps cité d'une réponse ou d'un transfert.
  *
- * Le corps vient d'un message **reçu** : il est **assaini** (mêmes règles que la
- * lecture — `script`, `iframe`, attributs d'événement et URL `javascript:`
- * retirés) avant d'être réinjecté dans la composition. Sans cela, un HTML piégé
- * s'exécuterait dans la fenêtre de rédaction et repartirait tel quel chez le
- * destinataire. Les images distantes sont conservées : c'est une citation, sa
- * mise en forme doit rester lisible.
+ * Le corps vient d'un message **reçu** : pour ce MVP, il est cité en **texte
+ * échappé**, jamais réinjecté comme HTML. Le contenu du message est d'abord
+ * assaini (mêmes règles que la lecture : `script`, `iframe`, attributs
+ * d'événement et URL `javascript:` retirés), puis réduit en texte et échappé.
+ * Un HTML piégé ne peut donc ni s'exécuter dans la fenêtre de rédaction ni
+ * repartir tel quel chez le destinataire, et aucune image distante ne charge.
+ * Seule la rédaction de l'utilisateur reste enrichie.
  */
 function quoteBody(message) {
-  if (message?.html_body) {
-    return sanitizeHtml(message.html_body, { allowRemoteImages: true });
-  }
-  return `<p>${escapeHtml(message?.text_body || "")}</p>`;
+  const source = message?.html_body
+    ? htmlToText(sanitizeHtml(message.html_body))
+    : String(message?.text_body || "");
+  return `<p>${escapeHtml(source).replace(/\n/g, "<br/>")}</p>`;
 }
 
 /** Citation d'origine pour une réponse (v1) : auteur, date, puis corps cité. */
