@@ -12,6 +12,12 @@ comptes réels :
   (`ensure_account(reset_password=False)`), ni les identifiants chiffrés des
   boîtes déjà provisionnées.
 
+Le **premier compte** créé est la **direction** de l'hôtel : il est admin de son
+hôtel (`org_role='admin'`) et ses boîtes lui sont **explicitement rattachées**
+(`dataset.grant_hotel_admin`). Sans ce rôle, l'identifiant de direction resterait
+un membre à zéro droit, zéro boîte et **aucune** page d'arrivée — un login sans
+accès à Pierre.
+
 Il ne crée que l'hôtel fictif, son administrateur, le super-admin Pierre et les
 boîtes du site — jamais les données de test (Hôtel B, boîte de capture, corpus).
 """
@@ -70,7 +76,7 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
             log(f"👤 Super-admin Pierre prêt (id={admin_id}) : {pilot.admin_email}")
 
             org_id = dataset.upsert_org(cur, pilot.hotel_name, pilot.domain, "heberge")
-            dataset.upsert_user(
+            org_admin_id = dataset.upsert_user(
                 cur, org_id, pilot.org_admin_email, pilot.org_admin_password,
                 f"Direction {pilot.hotel_name}", "client", preserve_password=True,
             )
@@ -88,6 +94,7 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
                     "réelle dans PIERRE_SITE_KEY."
                 )
 
+            mailbox_ids = []
             for mailbox in pilot.mailboxes:
                 mailbox_id = dataset.upsert_mailbox(cur, org_id, mailbox)
                 await admin.ensure_account(
@@ -97,7 +104,19 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
                     reset_password=False,
                 )
                 dataset.set_credentials(cur, mailbox_id, token, only_if_missing=True)
+                mailbox_ids.append(mailbox_id)
                 log(f"📬 Boîte prête (id={mailbox_id}) : {mailbox.address}")
+
+            # Le **premier compte du pilote** est la **direction** : admin de
+            # l'hôtel, avec ses boîtes **explicitement rattachées**. Sans cela, le
+            # compte reste un membre à zéro droit et zéro boîte — un identifiant
+            # sans Dashboard, sans « Gérer mon hôtel » et sans page d'arrivée.
+            dataset.grant_hotel_admin(cur, org_admin_id, mailbox_ids)
+            log(
+                f"🔑 Direction admin d'hôtel (id={org_admin_id}) : "
+                f"{len(mailbox_ids)} boîte(s) rattachée(s) — Dashboard, "
+                "« Gérer mon hôtel » et messagerie ouverts"
+            )
         conn.commit()
     except Exception:
         conn.rollback()

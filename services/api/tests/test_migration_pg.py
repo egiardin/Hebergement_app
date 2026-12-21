@@ -32,12 +32,17 @@ from datetime import datetime, timedelta, timezone
 import psycopg2
 import pytest
 
+from app import access
 from app.config import DATABASE_URL
 from app.db import InvitationConflict, PgRepo
+from fixtures import dataset, settings
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL") or DATABASE_URL
 MIGRATION_PATH = os.path.join(
     os.path.dirname(__file__), "..", "migrations", "003_hotel_accounts_permissions.sql"
+)
+MIGRATION_002_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "migrations", "002_dashboard_site_events.sql"
 )
 
 CLIENT_PERMISSIONS = {
@@ -123,6 +128,14 @@ def _migration_sql() -> str:
 def _apply_migration(conn) -> None:
     with conn.cursor() as cur:
         cur.execute(_migration_sql())
+
+
+def _apply_002(conn) -> None:
+    """Applique `002` (sites/site_events) — l'ordre réel de la préproduction."""
+    with open(MIGRATION_002_PATH, encoding="utf-8") as handle:
+        sql = handle.read()
+    with conn.cursor() as cur:
+        cur.execute(sql)
 
 
 @pytest.fixture()
@@ -612,3 +625,74 @@ def test_concurrent_invitation_creation_yields_a_single_pending(pg, pg_conn_fact
             " AND consumed_at IS NULL AND revoked_at IS NULL"
         )
         assert cur.fetchone()[0] == 1
+
+
+# --- 7. Provisionnement du pilote sur base neuve (002 puis 003) -------------
+
+def test_pilot_direction_keeps_dashboard_hotel_and_mailboxes_on_fresh_db(pg):
+    """Le premier compte du pilote (« direction ») doit être **admin de son hôtel**.
+
+    Sur une base neuve, dans l'ordre réel de la préproduction
+    (`002` → `003` → provisionnement du pilote), la direction doit :
+
+    * atteindre le **Dashboard** (droit dérivé du rôle, page d'arrivée réellement
+      livrée — pas un module sans écran) ;
+    * pouvoir **gérer son hôtel** (« Gérer mon hôtel ») ;
+    * accéder à **ses boîtes**, rattachées explicitement (une liste vide vaudrait
+      zéro boîte).
+
+    Et ces droits doivent **rester corrects après un rejeu de `003`** : la
+    direction est née après la bascule, le backfill ne doit jamais la reprendre.
+    """
+    _apply_002(pg)
+    _apply_migration(pg)
+
+    domain = settings.PILOT_DOMAIN
+    with pg.cursor() as cur:
+        org_id = dataset.upsert_org(cur, settings.PILOT_HOTEL_NAME, domain, "heberge")
+        dataset.upsert_user(
+            cur, None, "pilote-admin@pierre-ai.fr", "secret-admin",
+            "Administrateur Pierre", "admin", preserve_password=True,
+        )
+        org_admin_id = dataset.upsert_user(
+            cur, org_id, f"direction@{domain}", "secret-direction",
+            f"Direction {settings.PILOT_HOTEL_NAME}", "client", preserve_password=True,
+        )
+        mailbox_ids = [
+            dataset.upsert_mailbox(cur, org_id, mailbox)
+            for mailbox in (
+                dataset.Mailbox(f"contact@{domain}", "Réception", "#18181b", True),
+                dataset.Mailbox(f"reservations@{domain}", "Réservations", "#0f766e"),
+                dataset.Mailbox(f"direction@{domain}", "Direction", "#7c3aed"),
+            )
+        ]
+        # Même appel que `pilot.provision` : la direction devient admin d'hôtel.
+        dataset.grant_hotel_admin(cur, org_admin_id, mailbox_ids)
+
+    repo = PgRepo(pg)
+    user = repo.get_user_by_id(org_admin_id)
+    # Session résolue comme `deps.get_current_user` (rôle lu en base, droits dérivés).
+    session = {
+        "id": user["id"],
+        "role": user["role"],
+        "org_id": user["org_id"],
+        "org_role": user["org_role"],
+    }
+    session["permissions"] = access.permissions_for(session)
+
+    # Dashboard : le droit est accordé **et** c'est la page d'arrivée livrée.
+    assert access.DASHBOARD_READ in session["permissions"]
+    assert access.landing_path(session) == "/dashboard"
+    # « Gérer mon hôtel » : un admin d'hôtel le peut, et le module est ouvert.
+    assert access.can_manage_hotel(session) is True
+    assert access.HOTEL_MANAGE in session["permissions"]
+    assert "/mon-hotel" in [module["path"] for module in access.modules_for(session)]
+    # Ses boîtes : rattachements explicites, exactement celles du pilote.
+    assert _links(pg, org_admin_id) == set(mailbox_ids)
+
+    # Rejeu de 003 : la direction n'est pas reprise par le backfill ; ses droits et
+    # ses boîtes restent exactement ceux posés par le provisionnement.
+    _apply_migration(pg)
+    assert repo.get_user_by_id(org_admin_id)["org_role"] == access.ORG_ROLE_ADMIN
+    assert _links(pg, org_admin_id) == set(mailbox_ids)
+    assert _permissions(pg, org_admin_id) == set()  # droits dérivés du rôle, rien stocké

@@ -389,9 +389,14 @@ TEST_DATABASE_URL=postgresql://admin:supersecret_local@localhost:55432/hebergeur
                    services/api/tests/test_migration_pg.py -q
 ```
 
-**Résultat observé : `15 passed`** (4 pour la 002, 11 pour la 003), dont :
+**Résultat observé : `16 passed`** (4 pour la 002, 12 pour la 003), dont :
 
 - **base neuve** : un site et une organisation créés proprement ;
+- **provisionnement du pilote après 002/003** : la **direction** du pilote est
+  créée **admin de son hôtel** et accède au **Dashboard**, à **« Gérer mon
+  hôtel »** et à **ses boîtes** (rattachements explicites) ; ces droits **restent
+  corrects au rejeu de 003** (le backfill ne reprend pas un compte né après la
+  bascule) — droits **dérivés du rôle**, `user_permissions` vide ;
 - **copie peuplée** : les comptes, hachés de mot de passe et rattachements
   **avant** migration sont **identiques après** (ids préservés) ;
 - **rejeu** : ré-exécuter une migration ne réécrit ni les clés de site, ni les
@@ -505,25 +510,161 @@ dérive la clé de collecte du domaine (`SITE_KEY`, défaut
 6. **Courriel sortant** (contact@) puis **entrant** (reçu dans reservations@).
 7. **Dashboard encore consultable pendant un arrêt de Stalwart** (`docker stop`).
 
+> **Provisionnement du pilote — la direction est admin d'hôtel.** `fixtures pilot`
+> crée le premier compte du pilote (« direction ») en **admin de son hôtel** et lui
+> **rattache explicitement ses boîtes** : sans cela, le compte restait un **membre**
+> avec **zéro** permission, **zéro** boîte et **aucune** page d'arrivée — un
+> identifiant sans accès. Le test « base neuve » de §4 fige ce comportement
+> (Dashboard + « Gérer mon hôtel » + ses boîtes, stables au rejeu de 003).
+
 ---
 
-## 7. Contrôles restant à rejouer sur le domaine public
+## 7. Courrier pilote — commande exacte et preuve sur le sous-domaine de recette
 
-- **DNS** : publication **manuelle** des enregistrements A/AAAA (§3) pour
-  `app-test.pierre-ai.fr` et `hotel-pilote.pierre-ai.fr` ; `dig` = `IP_PUBLIQUE`.
-- **Certificats** : émission Let's Encrypt ; `curl -I` renvoie `200` sur
-  `https://app-test.pierre-ai.fr` et `https://hotel-pilote.pierre-ai.fr`.
-- **Courrier réel** : enregistrements MX/SPF/DKIM/DMARC du **sous-domaine de
-  recette** `hotel-pilote.pierre-ai.fr` (§3) — courrier **existant** de
-  `pierre-ai.fr` **préservé** — puis test mail entrant/sortant depuis/vers une
-  adresse externe.
-- **Relais sortant 587** : l'écouteur **submission + STARTTLS** sur 587 est
-  désormais **créé par le provisionnement** (§1) puis activé par un redémarrage de
-  Stalwart ; la soumission authentifiée a été **acceptée** en pile réelle (§2).
-  Reste à confirmer, **sur le domaine public**, une **invitation réelle** reçue par
-  une adresse externe (`INVITE_MAIL_MODE=smtp`, `SMTP_HOST=stalwart`,
-  `SMTP_PORT=587`, `SMTP_USER`/`SMTP_PASSWORD` du pilote).
-- **Navigateur** : parcours complet au clic (lien direct `/dashboard`,
-  `/messagerie`, `/invitation/:token` après connexion) — le clic mesuré a déjà été
-  validé localement au navigateur (§1) ; le pilotage navigateur reste manuel (pas
-  d'outil d'automatisation navigateur dans le projet).
+Cette section fournit la **commande Compose exacte** du mail pilote (**réception
+25** + **relais sortant 587**) et une **procédure de preuve reproductible** : une
+boîte **externe** reçoit l'**invitation**, puis un **aller-retour** de courrier
+external ↔ boîte de l'hôtel est établi. La preuve se joue **sur la préproduction
+Azure**, une fois les enregistrements DNS/MX publiés (§3) et le port **25** ouvert
+au NSG.
+
+### 7.1 Commande Compose exacte — réception 25 + relais sortant 587
+
+```bash
+# Depuis la racine du dépôt, sur la machine de préproduction.
+# 1) Pile préproduction : Caddy publie 80/443, Stalwart publie la réception SMTP 25
+#    du sous-domaine de recette ; API, PostgreSQL et administration Stalwart internes.
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  up -d --build
+
+# 2) Provisionnement du pilote : hôtel fictif + ses boîtes + la direction « admin
+#    d'hôtel » (Dashboard, « Gérer mon hôtel », ses boîtes) et création **idempotente**
+#    de l'écouteur de soumission 587 (STARTTLS). Les identifiants passent par
+#    l'environnement — jamais sur la ligne de commande.
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  run --rm -T --env-from-file .env api python -m fixtures pilot
+# → 🔑 Direction admin d'hôtel (id=…) : 3 boîte(s) rattachée(s) — Dashboard, « Gérer mon hôtel » et messagerie ouverts
+# → 📮 Écouteur de soumission (587, STARTTLS) créé — redémarrer Stalwart …
+# → ✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés
+
+# 3) Les écouteurs SMTP sont liés au **démarrage** : un redémarrage active le 587.
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  restart stalwart
+```
+
+Contrôle des **publications** (attendu : Caddy `80/443`, Stalwart `25` ; API,
+PostgreSQL et administration Stalwart **sans port publié**) :
+
+```bash
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  ps --format 'table {{.Service}}\t{{.Ports}}'
+# caddy    0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp, 0.0.0.0:443->443/udp
+# stalwart 0.0.0.0:25->25/tcp
+# api / postgres / web-build : (aucun port)
+
+# Réception joignable depuis l'extérieur, relais **non** publié (interne au Compose) :
+nc -zv "$IP_PUBLIQUE" 25      # succeeded
+nc -zv "$IP_PUBLIQUE" 587     # refusé / expiré — attendu (587 reste interne)
+```
+
+### 7.2 Preuve 1 — une boîte **externe** reçoit l'invitation
+
+`ORG_ID` est l'identifiant de l'hôtel fictif journalisé au provisionnement
+(`🏨 Hôtel Pilote prêt (id=…)`) ; `PILOT_ADMIN_PASSWORD` vient du `.env` (§2).
+
+```bash
+BASE=https://app-test.pierre-ai.fr
+
+# Jeton admin Pierre (identifiants du pilote, jamais affichés).
+TOKEN=$(curl -fsS -X POST "$BASE/api/auth/login" \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"admin@pierre-ai.fr","password":"'"$PILOT_ADMIN_PASSWORD"'"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+# Vue de l'hôtel : boîtes et membres (récupérer l'id de contact@ et ORG_ID).
+curl -fsS "$BASE/api/hotel?org_id=$ORG_ID" -H "Authorization: Bearer $TOKEN" \
+  | python3 -m json.tool
+```
+
+Invitation envoyée vers une adresse **hors `pierre-ai.fr`** (le sous-domaine de
+recette n'écrit **que** vers le relais sortant, jamais vers sa propre boîte) :
+
+```bash
+curl -fsS -X POST "$BASE/api/hotel/invitations?org_id=$ORG_ID" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"email":"recette-externe@gmail.com","full_name":"Recette externe",
+       "permissions":["mail.read","mail.send"],"mailbox_ids":[<id contact@>]}' \
+  | python3 -m json.tool
+```
+
+Sortie attendue (201) — `delivery.channel == "smtp"` et `delivery.status == "sent"`
+prouvent que le **relais sortant 587** a **accepté** le message (`outbox` =
+capture locale, `failed` = échec relayé dans `delivery.error`) :
+
+```json
+{
+  "id": 7,
+  "email": "recette-externe@gmail.com",
+  "state": "pending",
+  "delivery_status": "sent",
+  "delivery_error": null,
+  "delivery": { "channel": "smtp", "status": "sent",
+                "recipient": "recette-externe@gmail.com", "error": null },
+  "invitation_url": "https://app-test.pierre-ai.fr/invitation/<jeton>"
+}
+```
+
+**Réception côté boîte externe** : le message arrive depuis
+`invitations@hotel-pilote.pierre-ai.fr`, objet « Invitation à Pierre », avec le
+lien `invitation_url`. Preuve = message ouvert dans la boîte externe, en-têtes
+d'origine montrant les validations d'authentification :
+
+```
+Return-Path: <invitations@hotel-pilote.pierre-ai.fr>
+Authentication-Results: mx.…; spf=pass …; dkim=pass …; dmarc=pass …
+```
+
+### 7.3 Preuve 2 — aller-retour externe ↔ boîte de l'hôtel
+
+**Entrant** : depuis la boîte externe, écrire à
+`contact@hotel-pilote.pierre-ai.fr` (nom dans l'objet : `Recette externe`), puis
+vérifier la réception côté hôtel.
+
+```bash
+MAILBOX_ID=<id de contact@hotel-pilote.pierre-ai.fr>
+
+curl -fsS "$BASE/api/mail/threads?mailbox_id=$MAILBOX_ID&q=Recette%20externe" \
+  -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
+# → {"total": 1, "items": [{"from": {"email": "recette-externe@gmail.com"}, "subject": "Recette externe", …}], "unavailable": []}
+```
+
+**Sortant** : réponse depuis la boîte de l'hôtel vers la boîte externe
+(`client_key` = clé d'idempotence, obligatoire).
+
+```bash
+curl -fsS -X POST "$BASE/api/mail/send" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"mailbox_id":'"$MAILBOX_ID"',"to":["recette-externe@gmail.com"],
+       "subject":"Re: Recette externe","html_body":"<p>Retour pilote</p>",
+       "client_key":"'"$(uuidgen)"'"}' | python3 -m json.tool
+# → 201 {"message_id": "m2", "status": "accepted"}
+```
+
+**Réception côté boîte externe** : la réponse arrive depuis
+`contact@hotel-pilote.pierre-ai.fr`. L'aller-retour est alors établi dans les deux
+sens sur le sous-domaine de recette — l'entrant par la **réception 25** (§7.1),
+le sortant par le **relais 587** (`delivery.channel = "smtp"`).
+
+> **Contrôles restant à rejouer sur le domaine public** (hors périmètre rejouable
+> en local) :
+> - **DNS** : publication **manuelle** des A/AAAA (§3) ; `dig +short
+>   app-test.pierre-ai.fr` / `hotel-pilote.pierre-ai.fr` = `IP_PUBLIQUE`.
+> - **Certificats** : Let's Encrypt ; `curl -I` renvoie `200` sur les deux adresses.
+> - **Navigateur** : parcours complet au clic (liens directs `/dashboard`,
+>   `/messagerie`, `/invitation/:token` après connexion) — le clic mesuré a été
+>   validé localement (§1) ; le pilotage navigateur reste manuel (aucun outil
+>   d'automatisation navigateur dans le projet).
