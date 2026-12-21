@@ -33,6 +33,7 @@ import {
   setSession,
 } from "../lib/offline.js";
 import { loadPrefs, savePrefs } from "../lib/prefs.js";
+import { sanitizeHtml } from "../lib/sanitize.js";
 import { loadSyncStates, saveSyncStates } from "../lib/sync.js";
 import { loadTemplates, saveTemplates } from "../lib/templates.js";
 import { useAuth } from "../auth/AuthProvider.jsx";
@@ -138,9 +139,14 @@ function emptyCompose(mailboxId) {
 /**
  * Bloc de signature de l'adresse d'expédition. Posé une seule fois, à l'ouverture
  * d'une composition : les éditions ultérieures du corps ne le dupliquent pas.
+ *
+ * La signature provient du profil (donc de la base) : elle est **assainie**
+ * avant insertion. Un HTML piégé enregistré dans le profil s'exécuterait sinon
+ * dans l'éditeur ; les images distantes qu'elle contiendrait restent bloquées
+ * par défaut.
  */
 function signatureBlock(account) {
-  const html = (account?.signature_html || "").trim();
+  const html = sanitizeHtml((account?.signature_html || "").trim()).trim();
   return html ? `<p></p><div class="pw-signature">${html}</div>` : "";
 }
 
@@ -1675,7 +1681,9 @@ export function MailProvider({ children }) {
           bcc: entry.bcc || "",
           showCc: Boolean(entry.showCc),
           subject: entry.subject || "",
-          htmlBody: entry.htmlBody || "",
+          // Un brouillon local peut dater d'une version antérieure au filtre :
+          // il est assaini avant réinsertion dans l'éditeur.
+          htmlBody: sanitizeHtml(entry.htmlBody || ""),
           inReplyTo: entry.inReplyTo ?? null,
           draftId: entry.draftId ?? null,
           clientKey: entry.clientKey || newClientKey(),
