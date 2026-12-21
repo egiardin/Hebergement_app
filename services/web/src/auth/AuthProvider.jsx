@@ -78,7 +78,12 @@ export function AuthProvider({ children }) {
    * ne pas relancer les rendus inutilement lors des relectures périodiques.
    */
   const refreshUser = useCallback(async () => {
+    // Jeton **au départ** de la lecture : si une autre personne se connecte (ou
+    // si la session est fermée) pendant l'appel, le jeton actif change et la
+    // réponse tardive ne doit pas écraser le profil de la session en cours.
+    const token = readToken();
     const profile = await api.get("/auth/me");
+    if (readToken() !== token) return profile;
     setUser((current) => {
       if (!current) return current;
       return JSON.stringify(current) === JSON.stringify(profile) ? current : profile;
