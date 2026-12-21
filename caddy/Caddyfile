@@ -48,6 +48,11 @@
 
     root * /srv/sites/hotel-a
     encode zstd gzip
+    # `templates` injecte la clé de collecte et l'endpoint **propres à l'hôte**
+    # dans `index.html` (`{{env "PIERRE_SITE_KEY"}}` / `{{env "PIERRE_COLLECT_ENDPOINT"}}`),
+    # sans dupliquer le site. Les fichiers non-HTML (dont `pierre-measure.js`)
+    # passent inchangés.
+    templates
     file_server
 }
 

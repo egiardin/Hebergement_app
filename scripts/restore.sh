@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Restauration Pierre à partir d'une sauvegarde produite par `scripts/backup.sh`.
 #
-# La pile est **arrêtée** (conteneurs retirés, volumes conservés) avant de
-# réécrire les volumes et la base : la restauration remplace intégralement l'état.
+# **Rien n'est effacé avant validation.** Une première phase (non destructive)
+# vérifie que la sauvegarde est exploitable et que la cible existe :
+#   1. présence des artefacts (`postgres.dump`, `stalwart_*.tgz`, `documents.tgz`) ;
+#   2. **dump PostgreSQL lisible** (`pg_restore --list`, sans écrire) ;
+#   3. **archives lisibles** (`tar tzf` : intégrité gzip, sans extraire) ;
+#   4. **cible présente** (volumes Docker + PostgreSQL joignable).
+# Ce n'est qu'ensuite que la pile est **arrêtée** et les contenus cibles remplacés.
 # À la fin, la base est relancée pour appliquer le dump, puis la pile complète est
 # redémarrée (sauf si `SKIP_START=1`).
 #
@@ -30,21 +35,58 @@ DOCS_ABS="$(cd "$DOCS_DIR" && pwd)"
 echo "Sauvegarde    : $BACKUP"
 echo "Projet Docker : $PROJECT"
 
-echo "⚠️  Arrêt de la pile (volumes conservés)…"
+# --- 0. Validation (aucun effacement) ---------------------------------------
+echo "0/4 Validation de la sauvegarde et de la cible (avant tout effacement)"
+
+for artifact in postgres.dump stalwart_config.tgz stalwart_data.tgz documents.tgz; do
+  [ -f "$BACKUP_ABS/$artifact" ] || { echo "Artefact manquant : $artifact" >&2; exit 1; }
+done
+echo "    artefacts présents"
+
+# Dump PostgreSQL lisible (lecture du catalogue seul, aucune écriture).
+docker run --rm -v "$BACKUP_ABS:/src:ro" postgres:16-alpine \
+  pg_restore --list /src/postgres.dump >/dev/null \
+  || { echo "Dump illisible : pg_restore --list a échoué." >&2; exit 1; }
+echo "    postgres.dump lisible (pg_restore --list)"
+
+# Archives lisibles (intégrité gzip, sans extraire).
+for archive in stalwart_config stalwart_data documents; do
+  docker run --rm -v "$BACKUP_ABS:/src:ro" alpine \
+    tar tzf "/src/${archive}.tgz" >/dev/null \
+    || { echo "Archive illisible : ${archive}.tgz" >&2; exit 1; }
+done
+echo "    archives lisibles (tar tzf)"
+
+# Cible présente : volumes Docker attendus + PostgreSQL joignable.
+for vol in stalwart_config stalwart_data; do
+  docker volume inspect "${PROJECT}_${vol}" >/dev/null 2>&1 \
+    || { echo "Volume cible absent : ${PROJECT}_${vol}" >&2; exit 1; }
+done
+$COMPOSE up -d postgres >/dev/null
+for _ in $(seq 1 30); do
+  docker exec "$PG_CONTAINER" sh -c 'pg_isready -q -U "$POSTGRES_USER"' && break
+  sleep 1
+done
+docker exec "$PG_CONTAINER" sh -c 'pg_isready -q -U "$POSTGRES_USER"' \
+  || { echo "PostgreSQL cible non joignable ($PG_CONTAINER)." >&2; exit 1; }
+echo "    cible présente (volumes ${PROJECT}_stalwart_* + PostgreSQL joignable)"
+
+# --- 1. Remplacement (destructif) -------------------------------------------
+echo "⚠️  Validation OK — arrêt de la pile (volumes conservés)…"
 $COMPOSE down
 
-echo "1/3 Restauration des volumes Stalwart"
+echo "2/4 Restauration des volumes Stalwart"
 for vol in stalwart_config stalwart_data; do
   docker run --rm -v "${PROJECT}_${vol}:/dst" -v "$BACKUP_ABS:/src:ro" alpine \
     sh -c "rm -rf /dst/* /dst/.[!.]* 2>/dev/null; tar xzf /src/${vol}.tgz -C /dst"
   echo "    $vol restauré"
 done
 
-echo "2/3 Restauration des documents PDF"
+echo "3/4 Restauration des documents PDF"
 docker run --rm -v "$DOCS_ABS:/dst" -v "$BACKUP_ABS:/src:ro" alpine \
   sh -c "rm -rf /dst/* /dst/.[!.]* 2>/dev/null; tar xzf /src/documents.tgz -C /dst"
 
-echo "3/3 Restauration PostgreSQL"
+echo "4/4 Restauration PostgreSQL"
 $COMPOSE up -d postgres >/dev/null
 for _ in $(seq 1 30); do
   docker exec "$PG_CONTAINER" sh -c 'pg_isready -q -U "$POSTGRES_USER"' && break

@@ -34,8 +34,13 @@
  *   `window.pierreMeasureOptOut = true`), le module ne collecte **rien**.
  * - **Aucun contenu de formulaire** : seuls la nature de l'action, le chemin et
  *   le référent de campagne sont transmis — jamais les valeurs saisies.
- * - **En arrière-plan** : l'envoi est différé et non bloquant (`sendBeacon`,
- *   repli `fetch(keepalive)`), la navigation n'est jamais ralentie.
+ * - **En arrière-plan** : l'envoi est différé et non bloquant (`fetch` +
+ *   `keepalive`), la navigation n'est jamais ralentie ni bloquée.
+ * - **Aucun identifiant joint** : l'envoi part sans cookie (`credentials:
+ *   "omit"`). La collecte est anonyme et le serveur répond en CORS ouvert
+ *   (`Access-Control-Allow-Origin: *`), que le navigateur refuse dès que des
+ *   identifiants accompagnent la requête — `sendBeacon`, qui force « include »,
+ *   se ferait donc bloquer au contrôle préalable CORS.
  * - **Réémissions ignorées** : chaque signal porte une clé d'idempotence
  *   stable ; une réémission ne recompte pas (déduplication côté serveur).
  */
@@ -151,14 +156,15 @@
     }
     if (!queue.length) return;
     var payload = JSON.stringify({ events: queue.splice(0, queue.length) });
-    // `sendBeacon` survit à la navigation ; `fetch(keepalive)` sert de repli.
-    if (navigator.sendBeacon) {
-      var blob = new Blob([payload], { type: "application/json" });
-      if (navigator.sendBeacon(ENDPOINT, blob)) return;
-    }
+    // Envoi en arrière-plan qui **survit à la navigation** (`keepalive`).
+    // On n'attache **aucun** identifiant (`credentials: "omit"`) : la collecte
+    // est anonyme et le serveur répond en CORS ouvert (`*`), que le navigateur
+    // refuse dès que des identifiants sont joints. `sendBeacon` force « include »
+    // et se ferait donc bloquer au contrôle préalable CORS : on ne l'utilise pas.
     try {
       fetch(ENDPOINT, {
         method: "POST",
+        credentials: "omit",
         keepalive: true,
         headers: { "Content-Type": "application/json" },
         body: payload,

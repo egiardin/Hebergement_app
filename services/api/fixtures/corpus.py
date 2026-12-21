@@ -42,9 +42,9 @@ RATE_LIMIT_ATTEMPTS = 5
 INBOX = "inbox"
 DRAFTS = "drafts"
 
-HOTEL_A_FROM = "contact@hotel-a.localhost"
-HOTEL_B_FROM = "direction@hotel-b.localhost"
-RESERVATIONS_FROM = "reservations@hotel-a.localhost"
+HOTEL_A_FROM = f"contact@{dataset.HOTEL_A.domain}"
+HOTEL_B_FROM = f"direction@{dataset.HOTEL_B.domain}"
+RESERVATIONS_FROM = f"reservations@{dataset.HOTEL_A.domain}"
 
 # Libellés attendus par le cahier des charges.
 LABEL_URGENT = "Urgent"
@@ -322,7 +322,7 @@ async def _seed_reception(box: SeedMailbox, report: CorpusReport) -> None:
     )
     await box.add(build_message(
         mailbox_ids={inbox: True},
-        sender=Contact("plan@hotel-a.localhost", "Accueil Hôtel A"),
+        sender=Contact(f"plan@{dataset.HOTEL_A.domain}", "Accueil Hôtel A"),
         to=[closed],
         subject="Plan d'accès à l'hôtel",
         html=(

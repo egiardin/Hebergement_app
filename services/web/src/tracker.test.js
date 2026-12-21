@@ -15,7 +15,6 @@ const SOURCE = readFileSync(
   "utf8"
 );
 
-let beacon;
 let fetchMock;
 
 /** `localStorage` en mémoire : jsdom ne l'expose pas dans cet environnement de test. */
@@ -44,8 +43,6 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("localStorage", fakeStorage());
   delete window.pierreMeasureOptOut;
-  beacon = vi.fn(() => true);
-  Object.defineProperty(navigator, "sendBeacon", { value: beacon, configurable: true });
   fetchMock = vi.fn(() => Promise.resolve({ ok: true }));
   vi.stubGlobal("fetch", fetchMock);
   boot();
@@ -59,7 +56,13 @@ afterEach(() => {
 describe("pierre-measure — opposition immédiate", () => {
   it("sans opposition, l'envoi programmé part (témoin du montage)", () => {
     vi.advanceTimersByTime(2000);
-    expect(beacon).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/dashboard/collect");
+    // CORS ouvert côté serveur : l'envoi doit partir **sans identifiant**.
+    expect(options.credentials).toBe("omit");
+    // L'envoi doit survivre à la navigation.
+    expect(options.keepalive).toBe(true);
   });
 
   it("annule un envoi déjà programmé dès l'opposition", () => {
@@ -67,7 +70,6 @@ describe("pierre-measure — opposition immédiate", () => {
     window.pierreMeasure.optOut();
     vi.advanceTimersByTime(5000);
 
-    expect(beacon).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -77,7 +79,6 @@ describe("pierre-measure — opposition immédiate", () => {
     window.pierreMeasure.formConfirmed();
     vi.advanceTimersByTime(5000);
 
-    expect(beacon).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

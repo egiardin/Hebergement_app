@@ -39,29 +39,37 @@ class Organization:
 ADMIN_EMAIL = "admin@pierre-ai.fr"
 ADMIN_PASSWORD = "admin1234"
 
+# Domaine de chaque hôtel, surchargeable (« rattache le domaine réel du site à
+# l'hôtel pilote ») : en préproduction, `FIXTURE_HOTEL_A_DOMAIN=hotel-pilote.hotel-ai.com`
+# fait dériver la clé de collecte `site-hotel-pilote-hotel-ai-com` et les boîtes
+# `…@hotel-pilote.hotel-ai.com`. Les valeurs par défaut (`*.localhost`) gardent la
+# recette locale inchangée.
+HOTEL_A_DOMAIN = settings.HOTEL_A_DOMAIN
+HOTEL_B_DOMAIN = settings.HOTEL_B_DOMAIN
+
 HOTEL_A = Organization(
     name="Hôtel A",
-    domain="hotel-a.localhost",
+    domain=HOTEL_A_DOMAIN,
     plan="heberge",
-    client_email="direction@hotel-a.localhost",
+    client_email=f"direction@{HOTEL_A_DOMAIN}",
     client_password="hotel1234",
     client_name="Direction Hôtel A",
     mailboxes=(
-        Mailbox("contact@hotel-a.localhost", "Réception", "#18181b", True),
-        Mailbox("reservations@hotel-a.localhost", "Réservations", "#0f766e"),
-        Mailbox("direction@hotel-a.localhost", "Direction", "#7c3aed"),
+        Mailbox(f"contact@{HOTEL_A_DOMAIN}", "Réception", "#18181b", True),
+        Mailbox(f"reservations@{HOTEL_A_DOMAIN}", "Réservations", "#0f766e"),
+        Mailbox(f"direction@{HOTEL_A_DOMAIN}", "Direction", "#7c3aed"),
     ),
 )
 
 HOTEL_B = Organization(
     name="Hôtel B",
-    domain="hotel-b.localhost",
+    domain=HOTEL_B_DOMAIN,
     plan="analyse",
-    client_email="direction@hotel-b.localhost",
+    client_email=f"direction@{HOTEL_B_DOMAIN}",
     client_password="hotelB1234",
     client_name="Direction Hôtel B",
     mailboxes=(
-        Mailbox("direction@hotel-b.localhost", "Direction", "#b45309", True),
+        Mailbox(f"direction@{HOTEL_B_DOMAIN}", "Direction", "#b45309", True),
     ),
 )
 

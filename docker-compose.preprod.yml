@@ -2,20 +2,63 @@
 # pilote) servies par Caddy, build React inclus. Ne modifie **aucun** fichier
 # protégé (`docker-compose.yml`, `.env`, `db/init.sql`) : tout passe par surcharge.
 #
-#   docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
 #
-# Les adresses sont injectées dans Caddy par variables d'environnement
-# (surchargeables depuis le shell : `PIERRE_APP_ADDRESS=… docker compose …`).
-# Caddy obtient et renouvelle automatiquement les certificats Let's Encrypt dès
-# que le DNS public pointe vers cette machine (voir docs/PREPROD.md §2).
+# Secrets **propres à la préproduction** (aucune valeur de développement n'est
+# réutilisée) : les variables `PREPROD_*` doivent être fournies explicitement,
+# sinon Compose s'arrête avec un message. Exemple de génération :
+#
+#   export PREPROD_JWT_SECRET="$(openssl rand -hex 32)"
+#   export PREPROD_MAIL_CREDENTIALS_KEY="$(python3 -c \
+#     'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+#   export PREPROD_STALWART_RECOVERY_ADMIN="recovery:$(openssl rand -hex 24)"
+#
+# Adresses de l'application et du site hôtel : injectées dans Caddy par variables
+# d'environnement (surchargeables depuis le shell). Caddy obtient et renouvelle
+# automatiquement les certificats Let's Encrypt dès que le DNS public pointe vers
+# cette machine (voir docs/PREPROD.md §2 et §3).
 services:
+  # Build React dédié : `up --build` produit le SPA **depuis un clone propre**.
+  web-build:
+    build: ./services/web
+    image: pierre-web-build
+    command: sh -c "rm -rf /srv/app/* && cp -a /app/dist/. /srv/app/ && echo '✔ build React publié dans le volume web_dist'"
+    volumes:
+      - web_dist:/srv/app
+
   caddy:
     environment:
-      PIERRE_APP_ADDRESS: ${PIERRE_APP_ADDRESS:-app.pierre-ai.fr}
-      PIERRE_HOTEL_ADDRESS: ${PIERRE_HOTEL_ADDRESS:-hotel-a.pierre-ai.fr}
+      PIERRE_APP_ADDRESS: ${PIERRE_APP_ADDRESS:-app-test.hotel-ai.com}
+      PIERRE_HOTEL_ADDRESS: ${PIERRE_HOTEL_ADDRESS:-hotel-pilote.hotel-ai.com}
+      # Clé de collecte et endpoint injectés dans le site pilote (Caddy `templates`).
+      PIERRE_SITE_KEY: ${PIERRE_SITE_KEY:-site-hotel-pilote-hotel-ai-com}
+      PIERRE_COLLECT_ENDPOINT: ${PIERRE_COLLECT_ENDPOINT:-https://app-test.hotel-ai.com/api/dashboard/collect}
     volumes:
-      - ./services/web/dist:/srv/app:ro
+      - web_dist:/srv/app:ro
+    depends_on:
+      web-build:
+        condition: service_completed_successfully
     ports: !override
       - "80:80"
       - "443:443"
       - "443:443/udp"
+
+  # Profil **public** : l'API et Stalwart ne sont **pas** publiés directement.
+  # Seul Caddy (80/443) expose la pile ; l'API est jointe via `/api/*` et Stalwart
+  # reste interne (jamais exposé sur l'hôte).
+  api:
+    ports: !override []
+    environment:
+      JWT_SECRET: ${PREPROD_JWT_SECRET:?Définir PREPROD_JWT_SECRET (openssl rand -hex 32) pour la préproduction}
+      MAIL_CREDENTIALS_KEY: ${PREPROD_MAIL_CREDENTIALS_KEY:?Définir PREPROD_MAIL_CREDENTIALS_KEY pour la préproduction}
+      # Les invitations doivent ouvrir l'application **publique**.
+      INVITE_BASE_URL: ${PREPROD_INVITE_BASE_URL:-https://app-test.hotel-ai.com}
+
+  stalwart:
+    ports: !override []
+    environment:
+      STALWART_PUBLIC_URL: ${PREPROD_APP_URL:-https://app-test.hotel-ai.com}
+      STALWART_RECOVERY_ADMIN: ${PREPROD_STALWART_RECOVERY_ADMIN:?Définir PREPROD_STALWART_RECOVERY_ADMIN pour la préproduction}
+
+volumes:
+  web_dist:

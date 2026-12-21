@@ -17,6 +17,14 @@ from app.config import DATABASE_URL
 MAILBOX_PASSWORD = os.environ.get("FIXTURE_MAILBOX_PASSWORD", "HotelTest123!")
 CAPTURE_PASSWORD = os.environ.get("FIXTURE_CAPTURE_PASSWORD", "CaptureTest123!")
 
+# Domaine de chaque hôtel : `*.localhost` en recette locale, domaine **public**
+# en préproduction (ex. `hotel-pilote.hotel-ai.com`). La **clé de collecte du
+# site** (`site-<domaine-en-slug>`) et les **adresses des boîtes** en découlent :
+# rattacher le domaine réel du site à l'hôtel pilote revient à poser ces deux
+# variables avant `python -m fixtures prepare`.
+HOTEL_A_DOMAIN = (os.environ.get("FIXTURE_HOTEL_A_DOMAIN") or "hotel-a.localhost").strip().lower()
+HOTEL_B_DOMAIN = (os.environ.get("FIXTURE_HOTEL_B_DOMAIN") or "hotel-b.localhost").strip().lower()
+
 # Session JMAP administrateur et session des boîtes, jointes depuis l'hôte.
 ADMIN_SESSION_URL = os.environ.get(
     "STALWART_ADMIN_URL", "http://localhost:8090/jmap/session"
@@ -51,6 +59,8 @@ __all__ = [
     "DATABASE_URL",
     "MAILBOX_PASSWORD",
     "CAPTURE_PASSWORD",
+    "HOTEL_A_DOMAIN",
+    "HOTEL_B_DOMAIN",
     "ADMIN_SESSION_URL",
     "MAILBOX_SESSION_URL",
     "recovery_credentials",

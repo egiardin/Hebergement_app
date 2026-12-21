@@ -11,15 +11,19 @@
 #   6. Courriel sortant puis entrant (mêmes boîtes Stalwart)
 #   7. Dashboard encore consultable pendant un arrêt de Stalwart
 #
-# Prérequis : pile démarrée avec le build React servi par Caddy
-#   cd services/web && npm run build && cd ../..
-#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d
+# Prérequis : pile démarrée avec le build React servi par Caddy (service `web-build`)
+#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --build
 #
 # Usage :  ./scripts/pilot.sh
 #
 # Réglages (surchargables) :
 #   CADDY_BASE   base HTTP servie par Caddy (défaut http://localhost:8080)
 #   CADDY_HOST   hôte de l'application        (défaut app.localhost)
+#   HOTEL_A_DOMAIN  domaine de l'hôtel pilote (défaut hotel-a.localhost ; en
+#                   préprod, hotel-pilote.hotel-ai.com). La clé de collecte et les
+#                   adresses mail de l'hôtel en découlent.
+#   SITE_KEY     clé de collecte du site (défaut : dérivée du domaine de l'hôtel)
+#   ORIGIN_SITE  origine du site hôtel envoyée à la collecte
 #   ORG_A / ORG_B      identifiants des deux hôtels (défaut 11 / 12)
 #   MAILBOX_ID_A       boîte transmise au membre invité (défaut 25)
 set -uo pipefail
@@ -27,18 +31,22 @@ cd "$(dirname "$0")/.."
 
 BASE="${CADDY_BASE:-http://localhost:8080}"
 HOST="${CADDY_HOST:-app.localhost}"
-ORIGIN_SITE="http://hotel-a.localhost"
+HOTEL_A_DOMAIN="${HOTEL_A_DOMAIN:-hotel-a.localhost}"
+# Clé de collecte = `site-<domaine-en-slug>` (même règle que la migration 002).
+DEFAULT_SITE_KEY="site-$(printf '%s' "$HOTEL_A_DOMAIN" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g')"
+SITE_KEY="${SITE_KEY:-$DEFAULT_SITE_KEY}"
+ORIGIN_SITE="${ORIGIN_SITE:-http://${HOTEL_A_DOMAIN}}"
 ORG_A="${ORG_A:-11}"
 ORG_B="${ORG_B:-12}"
 MAILBOX_ID_A="${MAILBOX_ID_A:-25}"
 STALWART_CONTAINER="${STALWART_CONTAINER:-hebergeur_stalwart}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@pierre-ai.fr}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin1234}"
-CLIENT_A_EMAIL="${CLIENT_A_EMAIL:-direction@hotel-a.localhost}"
+CLIENT_A_EMAIL="${CLIENT_A_EMAIL:-direction@${HOTEL_A_DOMAIN}}"
 CLIENT_A_PASSWORD="${CLIENT_A_PASSWORD:-hotel1234}"
 
 STAMP="$(date +%Y%m%d%H%M%S)"
-MEMBER_EMAIL="pilote+${STAMP}@hotel-a.localhost"
+MEMBER_EMAIL="pilote+${STAMP}@${HOTEL_A_DOMAIN}"
 MEMBER_PASSWORD="PiloteTest123!"
 PASS=0
 FAIL=0
@@ -105,7 +113,7 @@ echo "5. Clic mesuré depuis le site de l'hôtel A"
 # Le Dashboard ne compte pas la journée en cours (fenêtre close à minuit) : on
 # horodate l'événement à J-1, où il tombe dans la période « 7 derniers jours ».
 OCCURRED="$(python3 -c 'from datetime import datetime,timezone,timedelta;print((datetime.now(timezone.utc)-timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
-EVENTS="{\"events\":[{\"site_key\":\"site-hotel-a-localhost\",\"session_id\":\"pilot-$STAMP\",\"event_type\":\"pageview\",\"path\":\"/\",\"occurred_at\":\"$OCCURRED\"},{\"site_key\":\"site-hotel-a-localhost\",\"session_id\":\"pilot-$STAMP\",\"event_type\":\"action\",\"action\":\"book\",\"path\":\"/reserver\",\"occurred_at\":\"$OCCURRED\"}]}"
+EVENTS="{\"events\":[{\"site_key\":\"$SITE_KEY\",\"session_id\":\"pilot-$STAMP\",\"event_type\":\"pageview\",\"path\":\"/\",\"occurred_at\":\"$OCCURRED\"},{\"site_key\":\"$SITE_KEY\",\"session_id\":\"pilot-$STAMP\",\"event_type\":\"action\",\"action\":\"book\",\"path\":\"/reserver\",\"occurred_at\":\"$OCCURRED\"}]}"
 CODE="$(curl -s -o /tmp/pilot_collect.json -w '%{http_code}' -X POST -H "Host: $HOST" -H 'Content-Type: application/json' -H "Origin: $ORIGIN_SITE" -d "$EVENTS" "${BASE}/api/dashboard/collect")"
 check "Événements collectés depuis le site" 202 "$CODE"
 OUT="$(api POST /api/auth/login "" "{\"email\":\"$CLIENT_A_EMAIL\",\"password\":\"$CLIENT_A_PASSWORD\"}")"
@@ -125,7 +133,7 @@ assert (actions or 0) >= 1, 'aucune action mesurée'
 # 6. Courriel sortant puis entrant ------------------------------------------
 echo "6. Courriel sortant (contact@) puis entrant (reservations@)"
 SUBJECT="Recette pilote $STAMP"
-OUT="$(api POST '/api/mail/send?mailbox_id=23' "$CLIENT_TOKEN" "{\"mailbox_id\":23,\"to\":[\"reservations@hotel-a.localhost\"],\"subject\":\"$SUBJECT\",\"html_body\":\"<p>Test pilote</p>\",\"client_key\":\"pilot-$STAMP\"}")"
+OUT="$(api POST '/api/mail/send?mailbox_id=23' "$CLIENT_TOKEN" "{\"mailbox_id\":23,\"to\":[\"reservations@${HOTEL_A_DOMAIN}\"],\"subject\":\"$SUBJECT\",\"html_body\":\"<p>Test pilote</p>\",\"client_key\":\"pilot-$STAMP\"}")"
 check "Envoi du message (sortant)" 201 "$(printf '%s' "$OUT" | tail -1)"
 sleep 2
 OUT="$(api GET "/api/mail/threads?mailbox_id=24&q=$(python3 -c "import urllib.parse;print(urllib.parse.quote('$SUBJECT'))")" "$CLIENT_TOKEN")"
