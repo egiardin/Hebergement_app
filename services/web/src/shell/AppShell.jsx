@@ -9,15 +9,34 @@ import Avatar from "../components/Avatar.jsx";
 import { useFocusScope } from "../lib/focus.js";
 
 /**
- * Destinations de premier niveau du Workspace : c'est le **sélecteur de brique**.
- * Chaque entrée change de section (dashboard, messagerie, facturation…). Ajouter
- * une brique se limite à une entrée ici (et à une route dans `App.jsx`), sans
- * toucher aux autres briques : elles restent indépendantes.
+ * Habillage d'un module : libellé et icône pour une **clé** renvoyée par le
+ * serveur (`user.modules[].key`). Le serveur décide de la **liste** ; l'interface
+ * ne fait ici que l'habiller. Une clé inconnue (module non encore livré côté
+ * front) est simplement ignorée : le menu n'est qu'une représentation des droits.
  */
-const DESTINATIONS = [
+const MODULE_META = {
+  dashboard: { label: "Dashboard", Icon: Icon.Panel },
+  messagerie: { label: "Messagerie", Icon: Icon.Inbox },
+  hotel: { label: "Gérer mon hôtel", Icon: Icon.Settings },
+};
+
+/**
+ * Destinations de premier niveau : dérivées des modules **autorisés par le
+ * serveur** (`user.modules`). Tant que le profil n'est pas chargé (`modules`
+ * nul), on retombe sur les deux briques historiques pour ne pas faire clignoter
+ * le menu.
+ */
+const DEFAULT_DESTINATIONS = [
   { to: "/dashboard", label: "Dashboard", Icon: Icon.Panel },
   { to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox },
 ];
+
+export function destinationsFromModules(modules) {
+  if (!Array.isArray(modules)) return DEFAULT_DESTINATIONS;
+  return modules
+    .filter((module) => MODULE_META[module.key])
+    .map((module) => ({ to: module.path, ...MODULE_META[module.key] }));
+}
 
 function SidebarLink({ to, label, Icon: Component }) {
   return (
@@ -37,8 +56,9 @@ function SidebarLink({ to, label, Icon: Component }) {
 
 /** Contenu partagé entre la colonne fixe (grand écran) et le tiroir (petit écran). */
 function SidebarContent({ onNavigate }) {
-  const { user, logout, isAdmin } = useAuth();
+  const { user, logout, isAdmin, modules } = useAuth();
   const navigate = useNavigate();
+  const destinations = destinationsFromModules(modules);
 
   const onLogout = () => {
     logout();
@@ -52,7 +72,7 @@ function SidebarContent({ onNavigate }) {
       </div>
 
       <nav className="flex flex-col gap-1 px-2" onClick={onNavigate}>
-        {DESTINATIONS.map((item) => (
+        {destinations.map((item) => (
           <SidebarLink key={item.to} {...item} />
         ))}
         {isAdmin ? (

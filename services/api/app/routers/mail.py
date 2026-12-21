@@ -35,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+from app import access
 from app.config import (
     MAIL_MAX_ATTACHMENT_BYTES,
     MAIL_MAX_ATTACHMENTS_BYTES,
@@ -214,13 +215,44 @@ class MailRoute(APIRoute):
 router = APIRouter(prefix="/api/mail", tags=["mail"], route_class=MailRoute)
 
 
+def _require_mail_permission(permissions, permission: str) -> None:
+    """Contrôle d'accès centralisé de la messagerie.
+
+    `permissions` est le jeu de droits **résolu de la session** ; `None` désigne un
+    appel technique (fixtures, dépôt hors requête) qui n'est pas filtré — le vrai
+    chemin HTTP le porte toujours.
+    """
+    if permissions is None:
+        return
+    if permission not in permissions:
+        raise fail(403, "Ton accès ne couvre pas cette action de messagerie.")
+
+
 class MailRepository:
-    def __init__(self, db, org_id: int, user_id: int | None = None):
+    def __init__(
+        self,
+        db,
+        org_id: int,
+        user_id: int | None = None,
+        permissions=None,
+        privileged: bool = False,
+    ):
         self.db = db
         self.org_id = org_id
         # Lot 8 : identifiant du login courant. `None` (appels techniques, fixtures)
         # laisse l'accès borné à l'organisation, sans filtrage par personne.
         self.user_id = user_id
+        # Droits résolus de la session : `None` = appel technique (non filtré).
+        self.permissions = None if permissions is None else list(permissions)
+        # Session privilégiée (admin Pierre ou assistance) : ses droits ne
+        # dépendent pas des permissions stockées.
+        self.privileged = privileged
+
+    def require(self, permission: str) -> None:
+        _require_mail_permission(self.permissions, permission)
+
+    def has_permission(self, permission: str) -> bool:
+        return self.permissions is None or permission in self.permissions
 
     def list(self) -> list[dict[str, Any]]:
         with self.db, self.db.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -236,16 +268,16 @@ class MailRepository:
             )
             rows = [dict(row) for row in cursor.fetchall()]
         if self.user_id is None:
+            # Appel technique : accès borné à l'organisation, non filtré par personne.
             return rows
         granted = self.granted_mailbox_ids()
-        if not granted:
-            # Aucun rattachement explicite : l'utilisateur est propriétaire de
-            # l'organisation et voit toutes ses boîtes (comportement historique).
-            return rows
+        # Nouveau sens (migration 003) : une liste de rattachements vide vaut
+        # **zéro boîte**. Aucun accès explicite = aucune boîte visible ; l'ancien
+        # « propriétaire voit toutes les boîtes » n'existe plus.
         return [row for row in rows if row["id"] in granted]
 
     def granted_mailbox_ids(self) -> set[int]:
-        """Boîtes explicitement rattachées à `self.user_id` (vide = propriétaire)."""
+        """Boîtes explicitement rattachées à `self.user_id` (**vide = zéro boîte**)."""
         with self.db.cursor() as cursor:
             cursor.execute(
                 "SELECT mailbox_id FROM user_mailboxes WHERE user_id = %s",
@@ -257,8 +289,38 @@ class MailRepository:
         """La boîte est visible par ce login (mêmes règles que `list`)."""
         if self.user_id is None:
             return True
-        granted = self.granted_mailbox_ids()
-        return not granted or mailbox_id in granted
+        return mailbox_id in self.granted_mailbox_ids()
+
+    def session_revoked(self) -> bool:
+        """Revalide l'accès **avant d'émettre** sur un flux déjà ouvert.
+
+        Un compte désactivé, supprimé, ou privé du droit de lire cesse d'être
+        alimenté. Relecture en base à chaque vérification : l'état fait foi.
+        """
+        if self.user_id is None or self.permissions is None:
+            return False
+        with self.db.cursor() as cursor:
+            cursor.execute("SELECT status FROM users WHERE id = %s", (self.user_id,))
+            row = cursor.fetchone()
+        if row is None:
+            return True
+        status = row["status"] if isinstance(row, Mapping) else row[0]
+        if (status or access.STATUS_ACTIVE) != access.STATUS_ACTIVE:
+            return True
+        if self.privileged:
+            # Admin Pierre / assistance : les droits dérivent du rôle, pas des
+            # permissions stockées (seul l'état du compte compte).
+            return False
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                "SELECT permission FROM user_permissions WHERE user_id = %s",
+                (self.user_id,),
+            )
+            granted = [
+                row["permission"] if isinstance(row, Mapping) else row[0]
+                for row in cursor.fetchall()
+            ]
+        return access.MAIL_READ not in granted
 
     def update_settings(self, mailbox_id: int, values: dict[str, Any]) -> None:
         if not self.is_visible(mailbox_id):
@@ -306,7 +368,19 @@ def get_repository(
         raise fail(403, "Sélectionne une organisation pour accéder à sa messagerie.")
     # Lot 8 : le login courant borne les boîtes visibles (droits par adresse).
     user_id = user.get("id") if isinstance(user, Mapping) else getattr(user, "id", None)
-    return MailRepository(db, org_id, user_id)
+    # Droits résolus de la session : ils portent l'accès par onglet (`mail.read`,
+    # `mail.send`, `mail.manage`). Une session technique (dépôt sans droits) reste
+    # bornée à l'organisation, sans filtrage par personne.
+    permissions = user.get("permissions") if isinstance(user, Mapping) else None
+    privileged = (
+        bool(user.get("platform_admin") or user.get("impersonating"))
+        if isinstance(user, Mapping)
+        else False
+    )
+    repository = MailRepository(db, org_id, user_id, permissions, privileged)
+    # Contrôle central : la messagerie exige au minimum le droit de lire.
+    repository.require(access.MAIL_READ)
+    return repository
 
 
 def http_client() -> httpx.AsyncClient:
@@ -340,11 +414,34 @@ class MailContext:
     def __init__(self, repository: MailRepository, http: httpx.AsyncClient):
         self.repository = repository
         self.http = http
+        # Droits résolus de la session (portés par le dépôt) : `None` pour un
+        # dépôt technique (fixtures) — le contrôle d'accès est alors neutralisé.
+        self._permissions = getattr(repository, "permissions", None)
         self._rows: dict[int, dict[str, Any]] | None = None
         self._clients: dict[int, JMAPClient] = {}
         self._folder_cache: dict[int, list[dict[str, Any]]] = {}
         self._fernet: Fernet | None = None
         self._attachment_key: bytes | None = None
+
+    def require(self, permission: str) -> None:
+        """Contrôle d'accès centralisé pour une action de messagerie (envoi, gestion)."""
+        _require_mail_permission(self._permissions, permission)
+
+    def revoked(self) -> bool:
+        """Vrai si l'accès a été révoqué depuis l'ouverture (compte/flux déjà ouverts)."""
+        checker = getattr(self.repository, "session_revoked", None)
+        return bool(checker()) if checker else False
+
+    def mailbox_visible(self, mailbox_id: int) -> bool:
+        """La **boîte précise** est-elle encore accessible ?
+
+        `revoked()` ne contrôle que l'état du compte et le droit de lire général :
+        un **retrait de la boîte** pendant une session ouverte laisse le compte
+        actif et le droit de lire intact. Un flux déjà ouvert doit donc revérifier
+        l'accès à la boîte visée, pas seulement le droit de lire.
+        """
+        checker = getattr(self.repository, "is_visible", None)
+        return bool(checker(mailbox_id)) if checker else True
 
     async def rows(self) -> dict[int, dict[str, Any]]:
         if self._rows is None:
@@ -907,6 +1004,8 @@ async def list_labels(request: Request, mail: MailContext = Depends(get_mail)):
 async def create_label(
     body: LabelCreate, request: Request, mail: MailContext = Depends(get_mail)
 ):
+    # Gérer les libellés/réglages de la boîte exige `mail.manage`.
+    mail.require(access.MAIL_MANAGE)
     selector = mailbox_selector(request, unified=False)
     name = body.name.strip()
     if not name:
@@ -937,6 +1036,7 @@ async def update_label(
     mail: MailContext = Depends(get_mail),
 ):
     """Renomme ou (dé)imbrique un libellé sans toucher aux messages."""
+    mail.require(access.MAIL_MANAGE)
     selector = mailbox_selector(request, unified=False)
     target = jmap_id(label_id)
     folders = await mail.folders(selector)
@@ -998,6 +1098,7 @@ async def delete_label(
     libellé des messages qui subsistent ailleurs. Les boîtes sont détruites du plus
     profond au plus haut, car une boîte ayant encore des enfants est refusée.
     """
+    mail.require(access.MAIL_MANAGE)
     selector = mailbox_selector(request, unified=False)
     client = await mail.client(selector)
     folders = await mail.folders(selector)
@@ -1949,11 +2050,16 @@ async def compose_request(request: Request, mail: MailContext, *, send: bool):
 
 @router.post("/send", status_code=201)
 async def send_message(request: Request, mail: MailContext = Depends(get_mail)):
+    # Envoyer exige `mail.send` : lire sa boîte ne suffit pas à écrire au nom
+    # de l'adresse. Le contrôle porte sur la session, pas sur le nom du login.
+    mail.require(access.MAIL_SEND)
     return await compose_request(request, mail, send=True)
 
 
 @router.post("/drafts")
 async def save_draft(request: Request, mail: MailContext = Depends(get_mail)):
+    # Un brouillon est le premier pas d'un envoi : même droit que `/send`.
+    mail.require(access.MAIL_SEND)
     return await compose_request(request, mail, send=False)
 
 
@@ -2002,6 +2108,7 @@ async def act_on_scheduled(
     L'annulation n'est offerte que tant que la remise est en attente : une fois
     partie, Stalwart répond `cannotUnsend` et l'écran l'annonce (**409**).
     """
+    mail.require(access.MAIL_MANAGE)
     selector = mailbox_selector(request, body.mailbox_id, unified=False)
     client = await mail.client(selector)
     target = jmap_id(submission_id)
@@ -2051,6 +2158,8 @@ async def patch_message(
     request: Request,
     mail: MailContext = Depends(get_mail),
 ):
+    # État d'un message (lu, étoile, déplacement) : action de gestion.
+    mail.require(access.MAIL_MANAGE)
     mailbox_id = mailbox_selector(request, body.mailbox_id, unified=False)
     client = await mail.client(mailbox_id)
     message_id = jmap_id(message_id)
@@ -2082,6 +2191,7 @@ async def mass_actions(
     la confirmation*. Chaque boîte est traitée séparément : un échec sur une
     adresse rend un bilan par adresse et laisse les autres aboutir.
     """
+    mail.require(access.MAIL_MANAGE)
     action = body.action
     if action == "undo":
         return await restore_action(mail, body)
@@ -2712,6 +2822,8 @@ async def snooze_wakeup_loop() -> None:
 
 @router.post("/attachments")
 async def upload_attachment(request: Request, mail: MailContext = Depends(get_mail)):
+    # Une pièce jointe ne sert qu'à composer/enregistrer : même droit que l'envoi.
+    mail.require(access.MAIL_SEND)
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
         raise fail(415, "Utilise multipart/form-data pour déposer un fichier.")
     async with request.form() as form:
@@ -2841,6 +2953,8 @@ async def patch_settings(
     repository: MailRepository = Depends(get_repository),
 ):
     account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
+    # Modifier les réglages d'une boîte exige `mail.manage` (et une boîte visible).
+    repository.require(access.MAIL_MANAGE)
     values = body.dict(exclude_unset=True)
     if not values or any(value is None for value in values.values()):
         raise fail(422, "Indique au moins un réglage avec une valeur non nulle.")
@@ -2916,6 +3030,7 @@ async def save_filters(
     Une liste vide retire le script (le classement cesse). La réponse renvoie les
     règles normalisées, identifiants attribués compris.
     """
+    mail.require(access.MAIL_MANAGE)
     targets = await filter_targets(request, mail)
     rules = mail_rules.normalize(
         rules_of(body.rules), targets["folder_names"], targets["role_names"]
@@ -2961,6 +3076,7 @@ async def apply_filters(
     """
     if not 1 <= body.limit <= 1000:
         raise fail(422, "La limite doit être comprise entre 1 et 1000 messages.")
+    mail.require(access.MAIL_MANAGE)
     targets = await filter_targets(request, mail)
     client = await mail.client(targets["selector"])
     rules = await mail_rules.load(client)
@@ -2997,6 +3113,7 @@ async def save_blocked_senders(
     liste **normalisée** (adresses abaissées, domaines sans `@`). Les règles de
     classement enregistrées sont préservées.
     """
+    mail.require(access.MAIL_MANAGE)
     targets = await filter_targets(request, mail)
     blocks = mail_rules.normalize_blocks(blocks_of(body.blocks))
     client = await mail.client(targets["selector"])
@@ -3063,6 +3180,7 @@ async def write_vacation(
     répond pas à un message `Auto-Submitted: auto-replied` (RFC 3834), donc deux
     répondeurs ne peuvent pas s'entre-répondre.
     """
+    mail.require(access.MAIL_MANAGE)
     client = await vacation_client(request, mail)
     if body.is_enabled:
         subject = (body.subject or "").strip()
@@ -3147,7 +3265,8 @@ async def read_sync_events(request: Request, mail: MailContext = Depends(get_mai
     d'ouvrir la réponse : une boîte sans `eventSourceUrl` répond **503**
     (`pushUnavailable`) et le client bascule immédiatement en sondage.
     """
-    client = await sync_client(request, mail)
+    mailbox_id = mailbox_selector(request, unified=False)
+    client = await mail.client(mailbox_id)
     url = await client.event_source_url(list(SYNC_TYPES))
 
     async def relay():
@@ -3155,6 +3274,11 @@ async def read_sync_events(request: Request, mail: MailContext = Depends(get_mai
         yield ": connecté\n\n"
         try:
             async for event, payload in client.stream_events(url):
+                # Revalidation avant **d'émettre** : un flux déjà ouvert cesse de
+                # livrer dès que l'accès est révoqué (désactivation ou retrait du
+                # droit de lire) **ou** que la boîte précise est retirée du login.
+                if mail.revoked() or not mail.mailbox_visible(mailbox_id):
+                    return
                 if event != "state":
                     yield ": ping\n\n"
                     continue

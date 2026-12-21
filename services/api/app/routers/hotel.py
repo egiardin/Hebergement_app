@@ -1,0 +1,337 @@
+"""« Gérer mon hôtel » — comptes, droits, invitations et révocations (admin d'hôtel).
+
+Toutes les routes de ce module sont bornées à **un seul hôtel** :
+
+- l'admin d'hôtel (et une session d'assistance) agit sur son organisation ;
+- l'admin Pierre choisit explicitement l'hôtel (`org_id`) — il reste le seul à
+  pouvoir désigner un administrateur d'hôtel (routes `/api/admin`).
+
+Un admin d'hôtel ne délègue que des droits qu'il possède lui-même
+(`access.delegable`) et des boîtes de **son** hôtel. Les changement de droits
+sont écrits côté serveur : ils prennent effet à la requête suivante de la
+personne concernée, sans attendre sa reconnexion (sauf révocation, qui invalide
+sa session ouverte).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from .. import access, mailer, validation
+from ..db import InvitationConflict, PgRepo
+from ..deps import get_repo, hotel_scope, require_hotel_manage
+
+router = APIRouter()
+
+INVITATION_PENDING = "pending"
+
+
+class InvitationCreate(BaseModel):
+    email: str
+    full_name: str = ""
+    permissions: list[str] = Field(default_factory=list)
+    mailbox_ids: list[int] = Field(default_factory=list)
+
+
+class AccessUpdate(BaseModel):
+    permissions: list[str] = Field(default_factory=list)
+    mailbox_ids: list[int] = Field(default_factory=list)
+
+
+# --- Helpers ---------------------------------------------------------------
+def _org(repo: PgRepo, org_id: int) -> dict:
+    org = repo.get_org(org_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Hôtel introuvable.")
+    return org
+
+
+def _member(repo: PgRepo, org_id: int, user_id: int) -> dict:
+    target = repo.get_user_by_id(user_id)
+    if target is None or target.get("org_id") != org_id:
+        raise HTTPException(status_code=404, detail="Ce collaborateur est introuvable.")
+    return target
+
+
+def _grantable_mailboxes(repo: PgRepo, org_id: int, mailbox_ids: list[int]) -> list[int]:
+    allowed = {mailbox["id"] for mailbox in repo.list_org_mailboxes(org_id)}
+    wanted = sorted(set(mailbox_ids))
+    if any(mailbox_id not in allowed for mailbox_id in wanted):
+        raise HTTPException(
+            status_code=422,
+            detail="Une boîte ne fait pas partie de cet hôtel.",
+        )
+    return wanted
+
+
+def _delegated(actor: dict, permissions: list[str]) -> list[str]:
+    wanted = sorted(set(permissions))
+    granted = access.delegable(actor, wanted)
+    if len(granted) != len(wanted):
+        raise HTTPException(
+            status_code=403,
+            detail="Tu ne peux déléguer que des droits que tu possèdes.",
+        )
+    return wanted
+
+
+def _invitation_state(invitation: dict, now: datetime) -> str:
+    if invitation.get("consumed_at") is not None:
+        return "consumed"
+    if invitation.get("revoked_at") is not None:
+        return "revoked"
+    expires_at = invitation.get("expires_at")
+    if expires_at is not None and expires_at <= now:
+        return "expired"
+    return INVITATION_PENDING
+
+
+def _invitation_json(invitation: dict, now: datetime) -> dict:
+    return {
+        "id": invitation["id"],
+        "email": invitation["email"],
+        "full_name": invitation.get("full_name") or "",
+        "permissions": list(invitation.get("permissions") or []),
+        "mailbox_ids": list(invitation.get("mailbox_ids") or []),
+        "state": _invitation_state(invitation, now),
+        "expires_at": invitation.get("expires_at"),
+        "created_at": invitation.get("created_at"),
+        "delivery_status": invitation.get("delivery_status"),
+        "delivery_error": invitation.get("delivery_error"),
+        "invited_by": invitation.get("invited_by_email"),
+    }
+
+
+def _member_json(member: dict) -> dict:
+    return {
+        "id": member["id"],
+        "email": member["email"],
+        "full_name": member["full_name"],
+        "org_role": member.get("org_role") or access.ORG_ROLE_MEMBER,
+        "status": member.get("status") or access.STATUS_ACTIVE,
+        "permissions": list(member.get("permissions") or []),
+        "mailbox_ids": sorted(member.get("mailbox_ids") or []),
+    }
+
+
+# --- Vue d'ensemble --------------------------------------------------------
+@router.get("")
+def overview(
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Collaborateurs, invitations, boîtes, catalogue des droits et journal."""
+    scope = hotel_scope(actor, org_id)
+    org = _org(repo, scope)
+    now = datetime.now(timezone.utc)
+    return {
+        "organization": {"id": org["id"], "name": org["name"], "domain": org["domain"]},
+        "actor": {
+            "id": actor["id"],
+            "email": actor["email"],
+            "org_role": actor.get("org_role"),
+            "permissions": list(actor.get("permissions") or []),
+            "platform_admin": bool(actor.get("platform_admin")),
+            "impersonating": bool(actor.get("impersonating")),
+        },
+        "mailboxes": repo.list_org_mailboxes(scope),
+        "members": [_member_json(member) for member in repo.list_org_users(scope)],
+        "invitations": [
+            _invitation_json(invitation, now) for invitation in repo.list_org_invitations(scope)
+        ],
+        "catalog": access.catalog(),
+        "audit": repo.list_access_events(scope),
+    }
+
+
+# --- Invitations -----------------------------------------------------------
+@router.post("/invitations", status_code=201)
+def create_invitation(
+    body: InvitationCreate,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    scope = hotel_scope(actor, org_id)
+    org = _org(repo, scope)
+
+    email = validation.normalize_email(body.email)
+    error = validation.email_error(email)
+    if error:
+        raise HTTPException(status_code=422, detail=error)
+
+    existing = repo.get_user_by_email(email)
+    if existing is not None:
+        detail = (
+            "Cette adresse a déjà un compte Pierre : attribue-lui des droits au lieu de l'inviter."
+            if existing.get("org_id") == scope
+            else "Cette adresse est déjà rattachée à un autre hôtel."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+
+    now = datetime.now(timezone.utc)
+    permissions = _delegated(actor, body.permissions)
+    mailbox_ids = _grantable_mailboxes(repo, scope, body.mailbox_ids)
+    full_name = (body.full_name or "").strip()
+
+    token, token_hash = mailer.issue_token()
+    expires_at = mailer.invitation_expiry()
+    try:
+        created = repo.create_invitation(
+            org_id=scope,
+            email=email,
+            token_hash=token_hash,
+            permissions=permissions,
+            mailbox_ids=mailbox_ids,
+            expires_at=expires_at,
+            invited_by=actor["id"],
+            full_name=full_name,
+        )
+    except InvitationConflict:
+        # Une invitation **réellement en attente** existe déjà (l'ancienne
+        # invitation expirée, elle, a été fermée dans la même transaction).
+        raise HTTPException(
+            status_code=409,
+            detail="Une invitation est déjà en attente pour cette adresse.",
+        )
+
+    url = mailer.invitation_url(token)
+    subject, message = mailer.invitation_email(org["name"], url, expires_at)
+    delivery = mailer.deliver(repo, email, subject, message)
+    repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
+
+    return {
+        **_invitation_json(created, now),
+        "delivery": delivery.as_dict(),
+        # Le jeton n'est montré qu'ici : seul son empreinte est stockée.
+        "invitation_url": url,
+    }
+
+
+@router.post("/invitations/{invitation_id}/resend")
+def resend_invitation(
+    invitation_id: int,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Relance : nouvel envoi, nouveau jeton — l'invitation en cours est conservée."""
+    scope = hotel_scope(actor, org_id)
+    org = _org(repo, scope)
+    invitation = repo.get_invitation(invitation_id, scope)
+    if invitation is None:
+        raise HTTPException(status_code=404, detail="Invitation introuvable.")
+
+    now = datetime.now(timezone.utc)
+    state = _invitation_state(invitation, now)
+    if state != INVITATION_PENDING:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "consumed": "Cette invitation a déjà été utilisée.",
+                "revoked": "Cette invitation a été révoquée.",
+                "expired": "Cette invitation a expiré : crée-en une nouvelle.",
+            }[state],
+        )
+
+    token, token_hash = mailer.issue_token()
+    expires_at = mailer.invitation_expiry()
+    repo.rotate_invitation_token(invitation_id, token_hash, expires_at)
+
+    url = mailer.invitation_url(token)
+    subject, message = mailer.invitation_email(org["name"], url, expires_at)
+    delivery = mailer.deliver(repo, invitation["email"], subject, message)
+    repo.mark_invitation_delivery(invitation_id, delivery.status, delivery.error)
+    repo.log_access_event(
+        scope, actor["id"], "invitation_resent", None, {"invitation_id": invitation_id}
+    )
+
+    refreshed = repo.get_invitation(invitation_id, scope) or invitation
+    return {
+        **_invitation_json(refreshed, now),
+        "delivery": delivery.as_dict(),
+        "invitation_url": url,
+    }
+
+
+@router.post("/invitations/{invitation_id}/revoke")
+def revoke_invitation(
+    invitation_id: int,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    scope = hotel_scope(actor, org_id)
+    _org(repo, scope)
+    if not repo.revoke_invitation(invitation_id, scope, actor["id"]):
+        raise HTTPException(
+            status_code=404,
+            detail="Invitation introuvable ou déjà utilisée (ou déjà révoquée).",
+        )
+    return {"id": invitation_id, "state": "revoked"}
+
+
+# --- Droits des collaborateurs --------------------------------------------
+@router.put("/members/{user_id}/access")
+def update_member_access(
+    user_id: int,
+    body: AccessUpdate,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Règle les droits et les boîtes d'un collaborateur (remplacement complet)."""
+    scope = hotel_scope(actor, org_id)
+    target = _member(repo, scope, user_id)
+    if target["id"] == actor["id"]:
+        raise HTTPException(status_code=409, detail="Tu ne peux pas modifier ton propre accès.")
+    if (target.get("org_role") or access.ORG_ROLE_MEMBER) == access.ORG_ROLE_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Les droits d'un administrateur d'hôtel relèvent de l'administration Pierre.",
+        )
+
+    permissions = _delegated(actor, body.permissions)
+    mailbox_ids = _grantable_mailboxes(repo, scope, body.mailbox_ids)
+    updated = repo.set_user_access(
+        user_id, permissions, mailbox_ids, actor_user_id=actor["id"]
+    )
+    # Les droits sont relus en base : la personne les voit à sa requête suivante.
+    return {**_member_json({**target, **updated}), "effective_now": True}
+
+
+@router.post("/members/{user_id}/disable")
+def disable_member(
+    user_id: int,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Révoque l'accès : sessions invalidées, compte, boîtes et historiques conservés."""
+    scope = hotel_scope(actor, org_id)
+    target = _member(repo, scope, user_id)
+    if target["id"] == actor["id"]:
+        raise HTTPException(status_code=409, detail="Tu ne peux pas révoquer ton propre accès.")
+    if (target.get("org_role") or access.ORG_ROLE_MEMBER) == access.ORG_ROLE_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Révoquer un administrateur d'hôtel relève de l'administration Pierre.",
+        )
+    result = repo.set_user_status(user_id, access.STATUS_DISABLED, actor_user_id=actor["id"])
+    return {"id": user_id, "status": result["status"], "session_revoked": True}
+
+
+@router.post("/members/{user_id}/enable")
+def enable_member(
+    user_id: int,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    scope = hotel_scope(actor, org_id)
+    _member(repo, scope, user_id)
+    result = repo.set_user_status(user_id, access.STATUS_ACTIVE, actor_user_id=actor["id"])
+    return {"id": user_id, "status": result["status"]}

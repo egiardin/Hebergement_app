@@ -4,8 +4,9 @@ import io
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from .. import access
 from ..db import PgRepo
-from ..deps import get_current_user, get_repo, require_admin
+from ..deps import get_repo, require_admin, require_permission
 
 router = APIRouter()
 
@@ -43,13 +44,15 @@ def resolve_domain(user: dict, domain: str | None) -> str:
 def summary(
     days: int = 7,
     domain: str | None = None,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_permission(access.ANALYTICS_READ)),
     repo: PgRepo = Depends(get_repo),
 ):
     target = resolve_domain(user, domain)
     return repo.analytics_summary(target, days)
 
 
+# L'export CSV est **réservé à l'administration Pierre** (protection existante
+# conservée) : un client, même administrateur d'hôtel, ne l'obtient pas.
 @router.get("/export.csv")
 def export_csv(
     days: int = 30,

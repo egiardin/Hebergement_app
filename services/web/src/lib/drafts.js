@@ -8,6 +8,12 @@
  * purgée qu'après un envoi réussi (`clearLocalDraft`) ou lorsque son âge dépasse
  * `LOCAL_DRAFT_TTL_MS` (7 jours).
  *
+ * Le stockage est **indexé par compte** (identifiant d'utilisateur), puis par
+ * identifiant de composition : sur un poste partagé, deux personnes n'héritent
+ * jamais des brouillons l'une de l'autre. Chaque copie porte la **boîte**
+ * (`mailboxId`) à laquelle elle appartient ; `purgeLocalDrafts` retire celles
+ * dont la boîte n'est plus accessible (retrait de droit en cours de session).
+ *
  * La clé d'une copie est l'identifiant **stable côté application** de la
  * composition (`compose-<n>`), et non l'identifiant JMAP du brouillon, qui
  * change à chaque enregistrement.
@@ -48,16 +54,27 @@ function dropExpired(map, now) {
   return changed;
 }
 
-/** Copies locales encore valides, de la plus ancienne à la plus récente. */
-export function listLocalDrafts() {
-  const map = readStore();
-  if (dropExpired(map, Date.now())) writeStore(map);
-  return Object.values(map).sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0));
+/** Brouillons de l'utilisateur (sous sa propre clé), expirés retirés au passage. */
+export function listLocalDrafts(userId) {
+  if (userId === null || userId === undefined) return [];
+  const store = readStore();
+  const key = String(userId);
+  const map = store[key];
+  if (!map || typeof map !== "object") return [];
+  const copy = { ...map };
+  if (dropExpired(copy, Date.now())) {
+    store[key] = copy;
+    writeStore(store);
+  }
+  return Object.values(copy).sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0));
 }
 
 /** Écrit la copie locale d'une composition (remplace la précédente). */
-export function saveLocalDraft(compose) {
-  const map = readStore();
+export function saveLocalDraft(userId, compose) {
+  if (userId === null || userId === undefined) return;
+  const store = readStore();
+  const key = String(userId);
+  const map = { ...(store[key] || {}) };
   dropExpired(map, Date.now());
   map[compose.id] = {
     id: compose.id,
@@ -97,14 +114,50 @@ export function saveLocalDraft(compose) {
     textMode: compose.textMode,
     savedAt: Date.now(),
   };
-  writeStore(map);
+  store[key] = map;
+  writeStore(store);
 }
 
 /** Purge la copie locale d'une composition (envoi réussi ou confirmation propre). */
-export function clearLocalDraft(id) {
-  const map = readStore();
-  if (id in map) {
+export function clearLocalDraft(userId, id) {
+  if (userId === null || userId === undefined) return;
+  const store = readStore();
+  const map = store[String(userId)];
+  if (map && id in map) {
     delete map[id];
-    writeStore(map);
+    writeStore(store);
   }
+}
+
+/** Oublie toutes les copies d'un utilisateur (déconnexion/révocation). */
+export function forgetLocalDrafts(userId) {
+  if (userId === null || userId === undefined) return;
+  const store = readStore();
+  if (String(userId) in store) {
+    delete store[String(userId)];
+    writeStore(store);
+  }
+}
+
+/**
+ * Retire les copies dont la boîte (`mailboxId`) n'est plus dans la liste
+ * accessible : le texte d'une boîte retirée ne doit pas réapparaître. Renvoie
+ * les identifiants de composition purgés (pour fermer les fenêtres ouvertes).
+ */
+export function purgeLocalDrafts(userId, allowedMailboxIds) {
+  if (userId === null || userId === undefined) return [];
+  const store = readStore();
+  const key = String(userId);
+  const map = store[key];
+  if (!map || typeof map !== "object") return [];
+  const allowed = new Set((allowedMailboxIds || []).map(Number));
+  const removed = [];
+  for (const [id, entry] of Object.entries(map)) {
+    if (!entry || !allowed.has(Number(entry.mailboxId))) {
+      delete map[id];
+      removed.push(id);
+    }
+  }
+  if (removed.length) writeStore(store);
+  return removed;
 }

@@ -4,8 +4,9 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 
+from .. import access
 from ..db import PgRepo
-from ..deps import get_current_user, get_repo
+from ..deps import get_repo, require_permission
 
 router = APIRouter()
 
@@ -15,7 +16,7 @@ VALID_DOC_TYPES = ("weekly_report", "invoice")
 @router.get("")
 def list_documents(
     doc_type: str | None = None,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_permission(access.DOCUMENTS_READ)),
     repo: PgRepo = Depends(get_repo),
 ):
     if doc_type is not None and doc_type not in VALID_DOC_TYPES:
@@ -24,8 +25,9 @@ def list_documents(
             detail="Type de document invalide (attendu : weekly_report ou invoice).",
         )
 
-    # Un admin non impersonné voit tous les documents ; sinon on scope à l'organisation.
-    if user.get("role") == "admin" and not user.get("impersonating"):
+    # Un admin Pierre en session normale voit tous les documents ; sinon on scope
+    # à l'organisation (une session d'assistance reste bornée à son hôtel).
+    if access.is_platform_admin(user):
         org_id = None
     else:
         org_id = user.get("org_id")
@@ -37,15 +39,15 @@ def list_documents(
 def download_document(
     doc_id: int,
     inline: bool = False,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_permission(access.DOCUMENTS_READ)),
     repo: PgRepo = Depends(get_repo),
 ):
     doc = repo.get_document(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document introuvable.")
 
-    is_admin = user.get("role") == "admin"
-    if not is_admin and doc.get("org_id") != user.get("org_id"):
+    # Seul l'admin Pierre en session normale franchit le périmètre d'hôtel.
+    if not access.is_platform_admin(user) and doc.get("org_id") != user.get("org_id"):
         raise HTTPException(status_code=403, detail="Accès refusé.")
 
     file_path = doc.get("file_path")

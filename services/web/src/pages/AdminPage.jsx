@@ -11,8 +11,11 @@ const INPUT =
 
 /**
  * Administration des accès (Lot 8) : pour chaque organisation, on rattache des
- * logins aux adresses qu'ils peuvent consulter. Un login sans adresse rattachée
- * est **propriétaire** : il voit toutes les boîtes de son organisation.
+ * logins aux adresses qu'ils peuvent consulter. Un login **sans adresse
+ * rattachée n'a aucune boîte** : l'accès se donne par attribution explicite
+ * (l'ancien « propriétaire = toutes les adresses » a été corrigé par la
+ * migration 003). C'est aussi ici que Pierre nomme explicitement le premier
+ * administrateur d'un hôtel (distinct des droits de consultation).
  */
 export default function AdminPage() {
   const { isAdmin, ready } = useAuth();
@@ -131,7 +134,7 @@ export default function AdminPage() {
               <section className="rounded-card border border-line bg-white p-5 shadow-card">
                 <h2 className="text-sm font-extrabold text-ink">Logins et accès</h2>
                 <p className="mt-1 text-xs text-muted">
-                  Aucune case cochée = <strong>propriétaire</strong> (toutes les adresses).
+                  Aucune adresse cochée = <strong>aucune boîte attribuée</strong>.
                 </p>
                 <div className="mt-4 flex flex-col divide-y divide-line">
                   {access.users.map((user) => (
@@ -171,11 +174,13 @@ export default function AdminPage() {
 
 function UserAccess({ user, mailboxes, onSaved, onError }) {
   const [selected, setSelected] = useState(() => new Set(user.mailbox_ids));
+  const [role, setRole] = useState(user.org_role || "member");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setSelected(new Set(user.mailbox_ids));
-  }, [user.id, user.mailbox_ids]);
+    setRole(user.org_role || "member");
+  }, [user.id, user.mailbox_ids, user.org_role]);
 
   const toggle = (mailboxId) => {
     setSelected((current) => {
@@ -201,11 +206,38 @@ function UserAccess({ user, mailboxes, onSaved, onError }) {
     }
   };
 
+  // Désignation (ou retrait) de l'administrateur d'hôtel : réservé à Pierre.
+  // Le serveur protège le dernier administrateur (409).
+  const saveRole = async (nextRole) => {
+    setBusy(true);
+    onError("");
+    try {
+      await api.put(`/admin/users/${user.id}/org-role`, { org_role: nextRole });
+      setRole(nextRole);
+      onSaved();
+    } catch (failure) {
+      onError(failure?.detail || "Changement de rôle impossible.");
+      setRole(user.org_role || "member");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center">
       <div className="min-w-0 sm:w-56">
         <p className="truncate text-sm font-bold text-ink">{user.full_name}</p>
         <p className="truncate text-xs text-muted">{user.email}</p>
+        <select
+          value={role}
+          onChange={(event) => saveRole(event.target.value)}
+          disabled={busy}
+          aria-label={`Rôle d'hôtel de ${user.full_name}`}
+          className="mt-1.5 w-full rounded-input border border-line bg-white px-2 py-1 text-xs font-bold text-ink outline-none transition focus:border-forest"
+        >
+          <option value="member">Membre</option>
+          <option value="admin">Admin d'hôtel</option>
+        </select>
       </div>
       <div className="flex flex-1 flex-wrap gap-2">
         {mailboxes.map((box) => {
@@ -340,7 +372,7 @@ function CreateUser({ orgId, mailboxes, onCreated, onError }) {
             })}
           </div>
           <p className="mt-2 text-xs text-muted">
-            Aucune case cochée = propriétaire (toutes les adresses).
+            Aucune adresse cochée = aucune boîte attribuée.
           </p>
         </div>
 

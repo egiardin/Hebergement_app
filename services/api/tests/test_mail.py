@@ -92,9 +92,26 @@ class FakeMailRepository:
     def __init__(self, mailboxes):
         self._mailboxes = mailboxes
         self.updated = None
+        # Dépôt technique : aucun droit résolu (le contrôle d'accès n'est pas
+        # exercé ici — il l'est par les tests dédiés aux permissions).
+        self.permissions = None
+        self.privileged = False
+        # Boîtes retirées du login **en cours de session** (retrait de droit) :
+        # elles restent listées (le compte est actif) mais deviennent invisibles.
+        self.invisible: set[int] = set()
+
+    def require(self, permission):
+        return None
+
+    def has_permission(self, permission):
+        return True
 
     def list(self):
         return self._mailboxes
+
+    def is_visible(self, mailbox_id):
+        """Revalide l'accès à une **boîte précise** (voir `MailContext.mailbox_visible`)."""
+        return mailbox_id not in self.invisible
 
     def update_settings(self, mailbox_id, values):
         self.updated = (mailbox_id, dict(values))
@@ -1050,10 +1067,12 @@ def test_repository_list_filters_by_grants():
     assert [row["id"] for row in mail_router.MailRepository(database, 1, user_id=5).list()] == [1]
 
 
-def test_repository_list_owner_without_grants_sees_everything():
-    """Sans rattachement, le login est propriétaire : toutes les boîtes de l'organisation."""
+def test_repository_list_without_grants_is_empty():
+    """Nouveau sens (migration 003) : une liste de rattachements **vide vaut zéro
+    boîte**. L'ancien « propriétaire voit toutes les boîtes de l'organisation »
+    n'existe plus : l'accès se donne par attribution explicite."""
     database = FakeDatabase(TWO_ORGANIZATIONS, grants={})
-    assert [row["id"] for row in mail_router.MailRepository(database, 1, user_id=5).list()] == [1, 2]
+    assert mail_router.MailRepository(database, 1, user_id=5).list() == []
 
 
 def test_repository_update_settings_hidden_mailbox_is_not_found():
@@ -1119,7 +1138,8 @@ def test_tampered_attachment_reference_is_rejected(mail_app):
 def test_routes_bind_the_repository_to_the_token_organization(monkeypatch):
     """Bout en bout HTTP : le dépôt réel est construit depuis l'organisation du jeton."""
     monkeypatch.setenv("MAIL_CREDENTIALS_KEY", FERNET_KEY.decode("ascii"))
-    database = FakeDatabase(TWO_ORGANIZATIONS)
+    # Les boîtes sont attribuées explicitement au login (liste vide = zéro boîte).
+    database = FakeDatabase(TWO_ORGANIZATIONS, grants={1: {1, 2}})
     fastapi_app.dependency_overrides[mail_router.get_current_user] = (
         lambda: {"id": 1, "org_id": 1}
     )
@@ -3589,4 +3609,20 @@ def test_sync_events_degrades_without_push(mail_app):
     client = mail_app.install(mail_transport({}, push=False))
     response = client.get("/api/mail/sync/events", params={"mailbox_id": 1})
     assert response.status_code == 503
+
+
+def test_sync_events_closes_when_the_mailbox_is_removed(mail_app):
+    """Boîte **retirée** pendant la session : le flux ouvert cesse d'émettre.
+
+    Le compte reste actif et garde le droit de lire — seul l'accès à la boîte
+    visée a été ôté. Le flux déjà ouvert doit se refermer sur une revalidation de
+    la boîte, pas seulement du droit de lire général.
+    """
+    mail_app.repository.invisible = {1}
+    client = mail_app.install(mail_transport({}))
+    response = client.get("/api/mail/sync/events", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    body = response.text
+    assert ": connecté" in body  # le flux s'ouvre…
+    assert '"Email"' not in body  # … puis se ferme : plus aucun changement relayé
 

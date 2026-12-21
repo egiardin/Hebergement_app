@@ -7,6 +7,21 @@
  */
 const TOKEN_KEY = "pierre.workspace.token";
 
+/**
+ * Gestionnaire appelé quand l'API répond **401** : la session est révoquée
+ * (compte désactivé, portée de session périmée). L'`AuthProvider` s'y abonne pour
+ * purger le jeton et les données locales devenues inaccessibles.
+ */
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+
+function signalUnauthorized(status) {
+  if (status === 401 && unauthorizedHandler) unauthorizedHandler();
+}
+
 export function readToken() {
   try {
     return window.localStorage.getItem(TOKEN_KEY);
@@ -128,6 +143,7 @@ export async function request(
   }
   const data = await parse(response);
   if (!response.ok) {
+    signalUnauthorized(response.status);
     const detail = data && typeof data === "object" ? data.detail : null;
     throw new ApiError(response.status, typeof detail === "string" ? detail : null);
   }
@@ -238,6 +254,7 @@ export async function downloadBlob(path, { signal, timeout = REQUEST_TIMEOUT_MS 
     watch.cleanup();
   }
   if (!response.ok) {
+    signalUnauthorized(response.status);
     let detail = null;
     try {
       const data = await response.json();
