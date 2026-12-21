@@ -136,4 +136,65 @@ describe("HotelPage — zéro boîte et actions de l'admin d'hôtel", () => {
       )
     );
   });
+
+  it("en Admin Pierre, transmet l'hôtel sélectionné aux trois actions", async () => {
+    auth.state = { isAdmin: true };
+    // L'hôtel administré (7) diffère de celui de la session : c'est bien le
+    // choix explicite qui doit être transmis au serveur (`hotel_scope`).
+    let status = "active";
+    apiMock.get.mockImplementation((path) => {
+      if (path === "/admin/organizations") {
+        return Promise.resolve([{ id: 7, name: "Hôtel G", domain: "hotel-g.localhost" }]);
+      }
+      if (path === "/hotel?org_id=7") {
+        return Promise.resolve({ ...DATA, members: [{ ...DATA.members[0], status }] });
+      }
+      return Promise.resolve(null);
+    });
+    apiMock.put.mockResolvedValue({});
+    apiMock.post.mockResolvedValue({});
+
+    const { unmount } = render(<HotelPage />);
+
+    // 1) Enregistrer les droits.
+    fireEvent.click(await screen.findByRole("button", { name: /Enregistrer les droits/ }));
+    await waitFor(() =>
+      expect(apiMock.put).toHaveBeenCalledWith(
+        "/hotel/members/3/access?org_id=7",
+        expect.objectContaining({ permissions: ["mail.read"], mailbox_ids: [1] })
+      )
+    );
+
+    // 2) Révoquer l'accès.
+    fireEvent.click(screen.getByRole("button", { name: /Révoquer l.accès/ }));
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/members/3/disable?org_id=7")
+    );
+
+    // 3) Réactiver un accès révoqué (le collaborateur est désormais désactivé).
+    unmount();
+    status = "disabled";
+    render(<HotelPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Réactiver l.accès/ }));
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/members/3/enable?org_id=7")
+    );
+  });
+
+  it("en admin d'hôtel, les actions restent bornées à sa session (sans paramètre d'hôtel)", async () => {
+    // Le parcours de l'admin d'hôtel ne change pas : aucun `org_id` n'est ajouté.
+    apiMock.get.mockResolvedValue({
+      ...DATA,
+      members: [{ ...DATA.members[0], status: "disabled" }],
+    });
+    apiMock.post.mockResolvedValue({});
+
+    render(<HotelPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Réactiver l.accès/ }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/members/3/enable")
+    );
+  });
 });

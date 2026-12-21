@@ -141,6 +141,7 @@ export default function HotelPage() {
             <>
               <Members
                 data={data}
+                orgId={isAdmin ? orgId : null}
                 onChanged={(message) => {
                   refresh();
                   if (message) flash(message);
@@ -157,7 +158,7 @@ export default function HotelPage() {
   );
 }
 
-function Members({ data, onChanged, onError }) {
+function Members({ data, orgId, onChanged, onError }) {
   const mailboxes = data.mailboxes || [];
   return (
     <section className={CARD}>
@@ -179,6 +180,7 @@ function Members({ data, onChanged, onError }) {
             mailboxes={mailboxes}
             catalog={data.catalog}
             isSelf={member.id === data.actor.id}
+            orgId={orgId}
             onChanged={onChanged}
             onError={onError}
           />
@@ -191,7 +193,7 @@ function Members({ data, onChanged, onError }) {
   );
 }
 
-function MemberRow({ member, mailboxes, catalog, isSelf, onChanged, onError }) {
+function MemberRow({ member, mailboxes, catalog, isSelf, orgId, onChanged, onError }) {
   const [permissions, setPermissions] = useState(() => new Set(member.permissions));
   const [boxes, setBoxes] = useState(() => new Set(member.mailbox_ids));
   const [busy, setBusy] = useState(false);
@@ -203,6 +205,10 @@ function MemberRow({ member, mailboxes, catalog, isSelf, onChanged, onError }) {
 
   const isHotelAdmin = member.org_role === "admin";
   const disabled = member.status === "disabled";
+
+  // Admin Pierre : l'hôtel administré n'est pas déduit de sa session, il est
+  // transmis explicitement au serveur (contrôle `hotel_scope`).
+  const query = orgId ? `?org_id=${orgId}` : "";
 
   const togglePermission = (key) => {
     setPermissions((current) => {
@@ -226,7 +232,7 @@ function MemberRow({ member, mailboxes, catalog, isSelf, onChanged, onError }) {
     setBusy(true);
     onError("");
     try {
-      await api.put(`/hotel/members/${member.id}/access`, {
+      await api.put(`/hotel/members/${member.id}/access${query}`, {
         permissions: [...permissions].sort(),
         mailbox_ids: [...boxes].sort((a, b) => a - b),
       });
@@ -243,7 +249,7 @@ function MemberRow({ member, mailboxes, catalog, isSelf, onChanged, onError }) {
     onError("");
     try {
       const action = disabled ? "enable" : "disable";
-      await api.post(`/hotel/members/${member.id}/${action}`);
+      await api.post(`/hotel/members/${member.id}/${action}${query}`);
       onChanged(disabled ? "Accès réactivé." : "Accès révoqué.");
     } catch (failure) {
       onError(failure?.detail || "Action impossible.");
