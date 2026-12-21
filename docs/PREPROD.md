@@ -1,9 +1,9 @@
 # Préproduction Pierre — rendre la recette reproductible
 
 Ce document couvre la mise en préproduction de l'application Pierre et du site de
-l'hôtel pilote. Il décrit **d'abord une recette locale** (reproductible depuis un
-clone propre), puis la **configuration préproduction**, les **valeurs DNS à
-publier** et la **restauration validée**.
+l'hôtel fictif. Il décrit **d'abord une recette locale reproductible depuis un
+clone propre**, puis la **configuration préproduction** (secrets générés **une
+fois**), les **valeurs DNS à publier** et la **restauration validée**.
 
 Rappel AGENTS.md — trois fichiers sont protégés et **ne sont pas modifiés** par ce
 lot : `.env`, `docker-compose.yml`, `db/init.sql`. Toute personnalisation passe
@@ -11,17 +11,22 @@ par des **fichiers de surcharge** Compose (`docker-compose.web.yml`,
 `docker-compose.preprod.yml`) et par des **variables d'environnement** injectées
 dans le Caddyfile (substitution native `{$VAR:défaut}`).
 
-Deux adresses publiques, **utilisées partout** dans ce guide :
+Les adresses publiques, **utilisées partout** dans ce guide, vivent sous le
+domaine `pierre-ai.fr` :
 
 | Adresse | Rôle |
 | --- | --- |
-| `app-test.hotel-ai.com` | Application Pierre (SPA + API `/api/*`) |
-| `hotel-pilote.hotel-ai.com` | Site de l'hôtel pilote (balise de mesure) |
+| `app-test.pierre-ai.fr` | Application Pierre (SPA + API `/api/*`) — adresse de recette |
+| `hotel-pilote.pierre-ai.fr` | Site de l'hôtel fictif **et** domaine de son courrier (sous-domaine de recette **dédié**) |
+| `app.pierre-ai.fr` | Adresse commerciale **prévue** : hors de ce profil, rien n'est publié pour elle |
 
-Le domaine rattaché à l'**hôtel pilote** est `hotel-pilote.hotel-ai.com`. La clé
-de collecte en découle, `site-hotel-pilote-hotel-ai-com` (règle
-`site-<domaine-en-slug>`), et les adresses des boîtes de l'hôtel pilote sont en
-`…@hotel-pilote.hotel-ai.com`.
+Le domaine rattaché à l'**hôtel fictif** est `hotel-pilote.pierre-ai.fr`. La clé
+de collecte en découle, `site-hotel-pilote-pierre-ai-fr` (règle
+`site-<domaine-en-slug>`, migration 002), et les adresses des boîtes de l'hôtel
+sont en `…@hotel-pilote.pierre-ai.fr`. Le **courrier** de recette est porté par ce
+**sous-domaine dédié** : la réception SMTP est sur `hotel-pilote.pierre-ai.fr`, donc
+les enregistrements MX de `pierre-ai.fr` (courrier **existant**, à préserver) ne
+sont **pas touchés**. Les entrées DNS seront **publiées manuellement** (§3).
 
 ---
 
@@ -47,7 +52,7 @@ Deux adresses locales (`.localhost` résout vers 127.0.0.1 sans réglage DNS) :
 | Adresse | Rôle |
 | --- | --- |
 | http://app.localhost:8080 | Application Pierre (build React + API) |
-| http://hotel-a.localhost:8080 | Site de l'hôtel pilote (balise de mesure) |
+| http://hotel-a.localhost:8080 | Site de l'hôtel (balise de mesure) |
 
 Contrôles effectués sur la pile locale (`curl` avec `Host:` pour simuler le
 navigateur) :
@@ -78,8 +83,8 @@ service Caddy. En recette locale :
 ```
 
 En préproduction, la même balise reçoit la clé du domaine pilote
-(`site-hotel-pilote-hotel-ai-com`) et l'endpoint public
-(`https://app-test.hotel-ai.com/api/dashboard/collect`).
+(`site-hotel-pilote-pierre-ai-fr`) et l'endpoint public
+(`https://app-test.pierre-ai.fr/api/dashboard/collect`).
 
 > Piège connu : le module `templates` interprète `{{ … }}` **partout** dans le
 > corps servi, y compris dans les **commentaires HTML**. Une accolade littérale
@@ -95,91 +100,222 @@ compatible avec le CORS ouvert (`Access-Control-Allow-Origin: *`) de la route
 d'onglet** ne recompte pas — c'est la **déduplication d'idempotence** du serveur
 (même `session_id`), comportement attendu.
 
+### Démarrage prouvé depuis un clone propre (environnement → pilote)
+
+Le parcours ci-dessous a été **exécuté** sur un clone neuf (`/tmp/pierre-clone/app`,
+branche `feat/preprod-reproductible`, **HEAD `ef3fe4c`**), **sans** `node_modules`
+ni `dist` préalables. Toute la pile est montée **hors dépôt**, avec un projet
+Compose dédié, pour ne pas toucher la pile de développement :
+
+```bash
+# 1. Environnement de recette (hors dépôt) : identifiants postgres, clé de
+#    chiffrement, compte de secours Stalwart, secrets préprod et identifiants du
+#    pilote. Aucune valeur de développement n'est réutilisée.
+#    (écrit dans .env du clone — jamais affiché)
+
+# 2. Montage de la pile (build React inclus), projet `pierre-pilote`
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  up -d --build postgres stalwart api web-build
+```
+
+`docker compose … config` confirme les valeurs effectives : `PIERRE_APP_ADDRESS:
+app-test.pierre-ai.fr`, `PIERRE_HOTEL_ADDRESS: hotel-pilote.pierre-ai.fr`,
+`PIERRE_SITE_KEY: site-hotel-pilote-pierre-ai-fr`, `SMTP_PORT: "587"`,
+`STALWART_ADMIN_URL: http://stalwart:8080/jmap/session`, seules les publications
+**80/443** subsistent, volumes `pierre-pilote_*`.
+
+| Étape | Preuve observée |
+| --- | --- |
+| **Build React** | `✔ build React publié dans le volume web_dist` ; le volume contient `index.html` + `assets/` |
+| **Migrations 002 puis 003** | appliquées `exit 0` chacune, **rejouées** `exit 0` (idempotent), `grep -ci error` = `0` ; **12 tables** attendues présentes |
+| **Hôtel fictif + admin** | `👤 Super-admin Pierre prêt (id=3) : admin@pierre-ai.fr` · `🏨 Hôtel Pilote prêt (id=2) : hotel-pilote.pierre-ai.fr` · `🌐 Site de collecte rattaché : site-hotel-pilote-pierre-ai-fr` · `📬 Boîte prête` ×3 (`contact@` / `reservations@` / `direction@hotel-pilote.pierre-ai.fr`) |
+
+Le pilote se provisionne **depuis le réseau interne** (aucun port publié), en
+passant les identifiants par l'environnement — **jamais** sur la ligne de commande :
+
+```bash
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  run --rm -T --env-from-file .env api python -m fixtures pilot
+# → 🔌 Provisionnement du pilote (PostgreSQL : postgresql://pilot:***@postgres:5432/hebergeur_ia)
+# → ✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés
+```
+
+Trois garanties vérifiées sur cette même pile :
+
+- **Refus des identifiants manquants** — sans les variables `PILOT_*` :
+  `Provisionnement du pilote : identifiants propres au pilote requis (aucun mot de
+  passe de développement n'est réutilisé) — manquants : PILOT_ADMIN_EMAIL,
+  PILOT_ADMIN_PASSWORD, PILOT_CLIENT_EMAIL, PILOT_CLIENT_PASSWORD,
+  PILOT_MAILBOX_PASSWORD`, `exit=1`.
+- **Rejeu non destructif** — empreintes **inchangées** entre deux passages :
+  `md5(mots de passe utilisateurs) = 6598f464fa64611a7a35ee168ee6d62a`,
+  `md5(identifiants chiffrés des boîtes) = 1790f9d1e64d27f8f3223fc7fbdba07a` ;
+  l'hôtel, son site et les boîtes ne sont pas recréés.
+- **Chaîne PostgreSQL masquée** — toutes les traces affichent
+  `postgresql://pilot:***@postgres:5432/hebergeur_ia` (`fixtures.settings.mask_dsn`),
+  jamais le mot de passe.
+
+La pile jetable a ensuite été retirée proprement (`docker compose -p pierre-pilote
+… down -v`).
+
+### Stalwart sur un volume neuf — sortir du *mode bootstrap* (une fois)
+
+Sur une pile **neuve**, le volume `/etc/stalwart` est **vide** : Stalwart 1.2.4
+démarre alors en **mode bootstrap** —
+
+```
+WARN Server started in bootstrap mode (server.bootstrap-mode)
+     No configuration file was found. Port 8080 is open for initial setup.
+```
+
+— et le compte `STALWART_RECOVERY_ADMIN` ne peut **que lire** : toute écriture
+d'administration échoue en `JMAPError: forbidden`, alors même que le conteneur est
+`healthy`. **Correctif, à faire une fois** : écrire le fichier de magasin dans le
+volume `stalwart_config`, puis redémarrer le service.
+
+```bash
+# Fichier de magasin RocksDb lu par Stalwart au démarrage
+cat > /tmp/stalwart-config.json <<'JSON'
+{"@type":"RocksDb","path":"/var/lib/stalwart/","blobSize":4096,"bufferSize":134217728,"poolWorkers":null,"cacheSize":null}
+JSON
+docker cp /tmp/stalwart-config.json hebergeur_stalwart:/etc/stalwart/config.json
+docker restart hebergeur_stalwart
+# Après redémarrage : l'administration écrit normalement (domaines, comptes).
+```
+
+Ce n'est **pas** un `while healthy` ni un simple `docker restart` qui débloquent :
+c'est bien la **présence du fichier** `config.json`. Il vit ensuite dans le volume
+`${PROJET}_stalwart_config`, capturé par `scripts/backup.sh` (§5).
+
 ---
 
-## 2. Configuration préproduction — deux adresses HTTPS
+## 2. Configuration préproduction — secrets générés **une fois**
 
 ```bash
 export PREPROD_JWT_SECRET="$(openssl rand -hex 32)"
 export PREPROD_MAIL_CREDENTIALS_KEY="$(python3 -c \
   'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 export PREPROD_STALWART_RECOVERY_ADMIN="recovery:$(openssl rand -hex 24)"
+export PREPROD_SMTP_USER="pierre-invitations@hotel-pilote.pierre-ai.fr"
+export PREPROD_SMTP_PASSWORD="$(openssl rand -hex 24)"
 
 docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
 ```
 
+- **Secrets générés une fois, puis conservés.** `PREPROD_JWT_SECRET` (signature
+  des jetons), `PREPROD_MAIL_CREDENTIALS_KEY` (chiffrement Fernet des identifiants
+  de boîtes) et `PREPROD_STALWART_RECOVERY_ADMIN` (compte de secours de
+  l'administration Stalwart) sont **obligatoires** : Compose s'arrête avec un
+  message si l'un manque. Ces valeurs se génèrent **une seule fois** et se
+  **conservent** (gestionnaire de secrets) : les régénérer rend illisibles les
+  jetons déjà émis et les identifiants de boîtes déjà chiffrés. Aucune valeur de
+  développement (`dev-pierre-…`, `recovery:RecoveryDev123!`) n'est réutilisée.
+- **Identifiants propres au pilote** (`PILOT_ADMIN_EMAIL` / `PILOT_ADMIN_PASSWORD`,
+  `PILOT_CLIENT_EMAIL` / `PILOT_CLIENT_PASSWORD`, `PILOT_MAILBOX_PASSWORD`) : **requis**
+  au provisionnement ; les fixtures locales (`prepare` / `corpus` / `reset`) restent
+  séparées et conservent leurs mots de passe de démonstration.
 - **Build React depuis un clone propre** : même service `web-build` que §1
   (image dédiée, `dist/` publié dans le volume `web_dist`), Caddy ne démarre
   qu'après succès du build. Aucun `npm run build` manuel n'est nécessaire.
 - **Adresses** : `docker-compose.preprod.yml` injecte dans Caddy
-  - `PIERRE_APP_ADDRESS` (défaut `app-test.hotel-ai.com`)
-  - `PIERRE_HOTEL_ADDRESS` (défaut `hotel-pilote.hotel-ai.com`)
-  - `PIERRE_SITE_KEY` (défaut `site-hotel-pilote-hotel-ai-com`)
-  - `PIERRE_COLLECT_ENDPOINT` (défaut `https://app-test.hotel-ai.com/api/dashboard/collect`)
-- **Profil public — aucune exposition directe** : l'API (`8001`) et Stalwart
-  (`8090`) sont **retirés** de la publication (`ports: !override []`). Seul Caddy
-  publie **80 et 443** (TCP + UDP/QUIC). L'API est jointe via `/api/*`, Stalwart
-  reste interne au réseau Compose.
-- **Secrets propres à la préprod** : `PREPROD_JWT_SECRET`,
-  `PREPROD_MAIL_CREDENTIALS_KEY` et `PREPROD_STALWART_RECOVERY_ADMIN` sont
-  **obligatoires** (arrêt de Compose avec message si absents) ; aucune valeur de
-  développement (`dev-pierre-…`, `recovery:RecoveryDev123!`) n'est réutilisée.
-- **Invitations publiques** : `INVITE_BASE_URL` (défaut
-  `https://app-test.hotel-ai.com`) fait ouvrir les liens d'invitation sur
-  l'application publique.
+  - `PIERRE_APP_ADDRESS` (défaut `app-test.pierre-ai.fr`)
+  - `PIERRE_HOTEL_ADDRESS` (défaut `hotel-pilote.pierre-ai.fr`)
+  - `PIERRE_SITE_KEY` (défaut `site-hotel-pilote-pierre-ai-fr`)
+  - `PIERRE_COLLECT_ENDPOINT` (défaut `https://app-test.pierre-ai.fr/api/dashboard/collect`)
+- **Profil public — API, PostgreSQL et administration Stalwart sur le réseau
+  interne.** L'API (`8001`) et Stalwart (`8090`) sont **retirés** de la
+  publication (`ports: !override []`) ; PostgreSQL n'est **jamais** publié. Seul
+  Caddy publie **80 et 443** (TCP + UDP/QUIC). L'API est jointe via `/api/*`,
+  Stalwart et l'administration (`STALWART_ADMIN_URL: http://stalwart:8080`) restent
+  **internes** au réseau Compose — le provisionnement du pilote passe par
+  `docker compose … run` (§1), jamais par un port ouvert.
+- **Invitations publiques — envoi réel par le relais sortant.** `INVITE_BASE_URL`
+  (défaut `https://app-test.pierre-ai.fr`) fait ouvrir les liens d'invitation sur
+  l'application publique ; `INVITE_MAIL_MODE=smtp` active l'**envoi réel** (au lieu
+  de la boîte de capture `outbox` de développement) via le **relais SMTP sortant de
+  Stalwart** : `SMTP_HOST=stalwart`, `SMTP_PORT=587`, `SMTP_STARTTLS=true`,
+  `SMTP_FROM=invitations@hotel-pilote.pierre-ai.fr`, `SMTP_USER` /
+  `SMTP_PASSWORD` **requis**. Le relais écoute sur **587 (submission + STARTTLS)**
+  à l'intérieur du réseau Compose : **aucun port 587 n'est publié sur l'hôte**.
 - Caddy obtient et **renouvelle automatiquement** les certificats Let's Encrypt
   dès que le DNS public pointe vers la machine et que 80/443 sont joignables.
+
+> **Le relais 587 est à confirmer sur la pile.** Une sonde des ports de Stalwart
+> (pile de développement) ouvre **25, 465, 993, 995, 4190, 8080** et **refuse**
+> **110, 143 et 587**. Avant la recette Azure, vérifier que Stalwart expose bien un
+> *listener* **submission** sur 587 ; à défaut, l'aligner sur la configuration
+> Stalwart (et le documenter ici). Tant que 587 n'est pas ouvert, l'envoi réel
+> d'invitations reste **dépendant du serveur/relais** (§7).
 
 Les adresses restent surchargeables au lancement, sans toucher aux fichiers
 protégés :
 
 ```bash
-PIERRE_APP_ADDRESS=app-test.hotel-ai.com PIERRE_HOTEL_ADDRESS=hotel-pilote.hotel-ai.com \
+PIERRE_APP_ADDRESS=app-test.pierre-ai.fr PIERRE_HOTEL_ADDRESS=hotel-pilote.pierre-ai.fr \
   docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
 ```
 
-> Reste à livrer **séparément** (branche dédiée) : correctif **XSS** de la réponse
-> et du transfert d'e-mails, et **masquage des jetons d'invitation** dans les
-> logs.
+> Le durcissement **mail** (citation en texte échappé des e-mails reçus, anciens
+> brouillons et signatures assainis, images distantes bloquées par défaut) et le
+> **masquage des jetons d'invitation** dans les logs sont livrés **séparément**,
+> dans leur propre branche / PR (`fix/mail-security`), pour garder ce lot lisible.
 
 ---
 
 ## 3. Valeurs DNS exactes à créer
 
-À créer chez le gestionnaire DNS de **hotel-ai.com**. Remplacer `IP_PUBLIQUE`
-par l'adresse IPv4 du serveur qui héberge la pile.
+À créer chez le gestionnaire DNS de **pierre-ai.fr** (publication **manuelle**).
+Remplacer `IP_PUBLIQUE` par l'adresse IPv4 du serveur qui héberge la pile.
 
 | Type | Nom (hôte) | Valeur | TTL | Rôle |
 | --- | --- | --- | --- | --- |
 | A | `app-test` | `IP_PUBLIQUE` | 300 | Application Pierre (HTTPS) |
-| A | `hotel-pilote` | `IP_PUBLIQUE` | 300 | Site de l'hôtel pilote (HTTPS) |
+| A | `hotel-pilote` | `IP_PUBLIQUE` | 300 | Site de l'hôtel fictif (HTTPS) |
 | AAAA (optionnel) | `app-test` | `IPv6_PUBLIQUE` | 300 | si le serveur est en IPv6 |
 | AAAA (optionnel) | `hotel-pilote` | `IPv6_PUBLIQUE` | 300 | idem |
 
-Les noms complets à créer sont donc **`app-test.hotel-ai.com`** et
-**`hotel-pilote.hotel-ai.com`** (type `A`, valeur `IP_PUBLIQUE`).
+Les noms complets à créer sont donc **`app-test.pierre-ai.fr`** et
+**`hotel-pilote.pierre-ai.fr`** (type `A`, valeur `IP_PUBLIQUE`).
 
 Contrôles après publication :
 
 ```bash
-dig +short app-test.hotel-ai.com       # doit renvoyer IP_PUBLIQUE
-dig +short hotel-pilote.hotel-ai.com   # doit renvoyer IP_PUBLIQUE
-curl -I https://app-test.hotel-ai.com       # 200 + certificat valide (Let's Encrypt)
-curl -I https://hotel-pilote.hotel-ai.com   # 200 + certificat valide
+dig +short app-test.pierre-ai.fr       # doit renvoyer IP_PUBLIQUE
+dig +short hotel-pilote.pierre-ai.fr   # doit renvoyer IP_PUBLIQUE
+curl -I https://app-test.pierre-ai.fr       # 200 + certificat valide (Let's Encrypt)
+curl -I https://hotel-pilote.pierre-ai.fr   # 200 + certificat valide
 ```
 
-### Courrier (à publier aussi pour le test mail réel)
+### Courrier du sous-domaine de recette (à publier aussi pour le test mail réel)
 
-Le test mail entrant/sortant sur le domaine **public** exige en plus les
-enregistrements du service de messagerie (non posés par ce lot — à rejouer) :
+Le courrier de recette vit sur le **sous-domaine dédié**
+**`hotel-pilote.pierre-ai.fr`** : sa **réception SMTP** est portée par ce
+sous-domaine, donc le **courrier existant de `pierre-ai.fr`** (son MX racine) est
+**préservé** — aucun enregistrement de `pierre-ai.fr` n'est modifié par ce lot.
+Les enregistrements ci-dessous ne concernent **que** le sous-domaine de recette :
 
 | Type | Nom | Valeur | Rôle |
 | --- | --- | --- | --- |
-| MX | `hotel-ai.com` (ou sous-domaine) | `mail.hotel-ai.com` (priorité 10) | réception SMTP |
-| A | `mail` | `IP_PUBLIQUE` | serveur SMTP/IMAP Stalwart |
-| TXT | `hotel-ai.com` | `v=spf1 mx -all` | SPF |
-| TXT | `_dmarc.hotel-ai.com` | `v=DMARC1; p=quarantine; rua=mailto:admin@hotel-ai.com` | DMARC |
-| TXT | `<sélecteur>._domainkey.hotel-ai.com` | clé DKIM publiée par Stalwart | DKIM |
+| MX | `hotel-pilote.pierre-ai.fr` | `mail.hotel-pilote.pierre-ai.fr` (priorité 10) | réception SMTP du sous-domaine |
+| A | `mail.hotel-pilote.pierre-ai.fr` | `IP_PUBLIQUE` | serveur SMTP/IMAP Stalwart |
+| TXT | `hotel-pilote.pierre-ai.fr` | `v=spf1 mx -all` | SPF |
+| TXT | `_dmarc.hotel-pilote.pierre-ai.fr` | `v=DMARC1; p=quarantine; rua=mailto:admin@pierre-ai.fr` | DMARC |
+| TXT | `<sélecteur>._domainkey.hotel-pilote.pierre-ai.fr` | clé DKIM publiée par Stalwart | DKIM |
+
+### Ports Azure nécessaires (groupe de sécurité réseau / NSG)
+
+| Port | Protocole | Usage | Exposition |
+| --- | --- | --- | --- |
+| 80 | TCP | redirection HTTP → HTTPS + `http-01` Let's Encrypt | public |
+| 443 | TCP | application + site (HTTPS) | public |
+| 443 | UDP | HTTP/3 (QUIC) | public |
+| 25 | TCP | réception SMTP du sous-domaine de recette | public |
+| 587 | TCP | **relais SMTP sortant** (submission + STARTTLS) | **interne seulement** (aucune règle NSG) |
+| 465 / 993 / 995 | TCP | SMTP implicite / IMAPS / POP3S (facultatif) | selon besoin |
+| 4190 | TCP | ManageSieve (facultatif) | selon besoin |
+| 8000 / 8080 / 5432 | TCP | API, administration Stalwart, PostgreSQL | **jamais publiés** (réseau interne Compose) |
 
 ---
 
@@ -191,6 +327,12 @@ Deux migrations, **dans cet ordre**, après `db/init.sql` :
 | --- | --- | --- |
 | 1 | `services/api/migrations/002_dashboard_site_events.sql` | `sites` (rattache une clé de collecte à un hôtel) + `site_events` (sessions humaines). Amorçage idempotent, clé dérivée du domaine avec suffixe anti-collision (`-2`, `-3`…). |
 | 2 | `services/api/migrations/003_hotel_accounts_permissions.sql` | `org_role`/`status`/`session_epoch`/`access_migrated_at`, tables `user_permissions`/`access_audit`/`invitations`/`mail_outbox`, **backfill** des accès existants (règles 1-6), **précontrôles bloquants**. |
+
+> **Ordre important.** La migration 002 amorce les sites **des organisations déjà
+> en base** : un hôtel provisionné **après** la migration n'a **aucun** site. La
+> création de l'hôtel fictif et de son site passe donc par `fixtures pilot`
+> (`dataset.ensure_site`), qui rattache explicitement le domaine
+> `hotel-pilote.pierre-ai.fr` → `site-hotel-pilote-pierre-ai-fr`.
 
 Application (transactionnelle, lecture du SQL par l'entrée standard) :
 
@@ -205,7 +347,8 @@ docker exec -i hebergeur_postgres sh -c \
 
 `-v ON_ERROR_STOP=1` interrompt au premier `SQLSTATE` non rattrapé (le `-i` de
 `docker exec` fournit le flux lu par `-f -`), et `--single-transaction` fait
-revenir toute la migration si une instruction échoue.
+revenir toute la migration si une instruction échoue. Sur un **clone propre**, les
+deux migrations ont été **appliquées puis rejouées** sans erreur (§1).
 
 ### Tests (PostgreSQL 16 réel)
 
@@ -308,11 +451,11 @@ Après restauration sur la pile jetable, la recette fonctionnelle est rejouée
    pages` — le PDF, effacé puis ré-extrait depuis `documents.tgz` (étape 3/4),
    est bien relu par l'application.
 
-> Remarque : sur une pile **neuve**, Stalwart démarre en *mode bootstrap*
-> (aucun `config.json`) tant qu'aucun compte n'a été provisionné ; les volumes
-> sont alors peu peuplés. Sur une pile **provisionnée**, `config.json` et le
-> magasin de données vivent bien dans `${PROJET}_stalwart_config` et
-> `${PROJET}_stalwart_data`, capturés par `backup.sh`.
+> Remarque : sur une pile **neuve**, Stalwart démarre en *mode bootstrap* tant que
+> son volume `/etc/stalwart` est vide (§1) ; les volumes sont alors peu peuplés.
+> Sur une pile **provisionnée**, `config.json` et le magasin de données vivent bien
+> dans `${PROJET}_stalwart_config` et `${PROJET}_stalwart_data`, capturés par
+> `backup.sh`.
 
 ---
 
@@ -322,11 +465,11 @@ Après restauration sur la pile jetable, la recette fonctionnelle est rejouée
 ./scripts/pilot.sh
 ```
 
-Le script vise l'hôtel pilote (`HOTEL_A_DOMAIN`, défaut `hotel-a.localhost`) et
+Le script vise l'hôtel fictif (`HOTEL_A_DOMAIN`, défaut `hotel-a.localhost`) et
 dérive la clé de collecte du domaine (`SITE_KEY`, défaut
 `site-hotel-a-localhost`) : sur le domaine public, poser
-`HOTEL_A_DOMAIN=hotel-pilote.hotel-ai.com` fait collecter et courrier vers le
-**domaine réel** de l'hôtel pilote.
+`HOTEL_A_DOMAIN=hotel-pilote.pierre-ai.fr` fait collecter et courrier vers le
+**domaine réel** de l'hôtel fictif.
 
 **Résultat observé : `15 réussis, 0 échoués`** sur la pile locale (Caddy → FastAPI
 → PostgreSQL/Stalwart) :
@@ -343,12 +486,18 @@ dérive la clé de collecte du domaine (`SITE_KEY`, défaut
 
 ## 7. Contrôles restant à rejouer sur le domaine public
 
-- **DNS** : propagation des enregistrements A/AAAA (§3) pour `app-test.hotel-ai.com`
-  et `hotel-pilote.hotel-ai.com` ; `dig` = `IP_PUBLIQUE`.
+- **DNS** : publication **manuelle** des enregistrements A/AAAA (§3) pour
+  `app-test.pierre-ai.fr` et `hotel-pilote.pierre-ai.fr` ; `dig` = `IP_PUBLIQUE`.
 - **Certificats** : émission Let's Encrypt ; `curl -I` renvoie `200` sur
-  `https://app-test.hotel-ai.com` et `https://hotel-pilote.hotel-ai.com`.
-- **Courrier réel** : enregistrements MX/SPF/DKIM/DMARC (§3) puis test mail
-  entrant/sortant depuis/vers une adresse externe.
+  `https://app-test.pierre-ai.fr` et `https://hotel-pilote.pierre-ai.fr`.
+- **Courrier réel** : enregistrements MX/SPF/DKIM/DMARC du **sous-domaine de
+  recette** `hotel-pilote.pierre-ai.fr` (§3) — courrier **existant** de
+  `pierre-ai.fr` **préservé** — puis test mail entrant/sortant depuis/vers une
+  adresse externe.
+- **Relais sortant 587** : confirmer que Stalwart écoute bien en **submission +
+  STARTTLS** sur 587 et que l'envoi réel d'invitations fonctionne (`INVITE_MAIL_MODE=smtp`) ;
+  ce contrôle reste **dépendant du serveur/relais** tant que 587 n'est pas
+  ouvert (§2).
 - **Navigateur** : parcours complet au clic (lien direct `/dashboard`,
   `/messagerie`, `/invitation/:token` après connexion) — le clic mesuré a déjà été
   validé localement au navigateur (§1) ; le pilotage navigateur reste manuel (pas
