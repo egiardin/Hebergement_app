@@ -61,8 +61,15 @@ SELECT u.id AS user_id, u.org_id,
 ## 3. Application
 
 ```bash
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f services/api/migrations/003_hotel_accounts_permissions.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction \
+  -f services/api/migrations/003_hotel_accounts_permissions.sql
 ```
+
+`--single-transaction` (`-1`) est **indispensable** : le fichier est envoyé à
+PostgreSQL en plusieurs ordres, et sans transaction englobante un précontrôle qui
+échoue **après** un `ALTER TABLE` ou un `CREATE TABLE` laisserait ces écritures
+validées (migration à moitié appliquée). Enveloppés dans une seule transaction,
+tous les ordres sont **annulés ensemble** dès qu'un précontrôle lève une exception.
 
 La migration exécute elle-même **deux précontrôles bloquants** (compte client sans
 hôtel ; rattachement de boîte incohérent) : en cas d'anomalie, elle **échoue** et
@@ -82,6 +89,11 @@ hôtel ; rattachement de boîte incohérent) : en cas d'anomalie, elle **échoue
    permission stockée (leurs droits dérivent du rôle).
 6. **Comptes clients sans hôtel / rattachements incohérents** → **rapport de
    précontrôle** et **blocage** de la bascule tant que l'anomalie n'est pas corrigée.
+7. **Comptes créés *après* la bascule** (invitation acceptée, création par l'admin)
+   → **hors rattrapage** : `create_user_with_access`/`accept_invitation` posent le
+   marqueur `access_migrated_at` **dès la création**, donc un rejeu ne les touche
+   pas. Un invité limité au Dashboard, avec zéro boîte, **reste** limité au
+   Dashboard avec zéro boîte (il n'obtient ni les droits historiques, ni une boîte).
 
 Sont **préservés** : identifiants de compte, mots de passe hachés, boîtes et données
 de module. Les **sessions existantes** restent valides (l'`epoch` initial vaut `1`).
@@ -148,8 +160,9 @@ Marche arrière sûre :
 ## 8. Rejeu (idempotence)
 
 Relancer la migration **après** le premier passage est **sans danger** : seuls les
-comptes à `access_migrated_at IS NULL` sont traités. Les **révocations** et les
-**modifications de droits faites après** le premier passage sont **préservées**, et
-une **nouvelle boîte** créée après la bascule n'est **pas** automatiquement
-attribuée (elle relève d'une attribution explicite). Des tests le vérifient sur
+comptes **historiques** à `access_migrated_at IS NULL` sont traités. Les
+**révocations** et les **modifications de droits faites après** le premier passage
+sont **préservées**, une **nouvelle boîte** créée après la bascule n'est **pas**
+automatiquement attribuée, et un **compte créé après la bascule** n'est **jamais
+repris** (il porte le marqueur dès sa création). Des tests le vérifient sur
 **PostgreSQL 16 réel** (`services/api/tests/test_migration_pg.py`).

@@ -14,6 +14,7 @@ import psycopg2
 import pytest
 from fastapi.testclient import TestClient
 
+from app.db import InvitationConflict
 from app.deps import get_repo
 from app.main import app as fastapi_app
 from app.security import hash_password
@@ -302,6 +303,19 @@ class FakeRepo:
         invited_by=None,
         full_name="",
     ):
+        now = datetime.now(timezone.utc)
+        for existing in self.invitations.values():
+            if existing["org_id"] != org_id or existing["email"] != email:
+                continue
+            if existing["consumed_at"] is not None or existing["revoked_at"] is not None:
+                continue
+            if existing["expires_at"] <= now:
+                # Invitation expirée encore en attente : on la ferme (comme la
+                # migration/`PgRepo.create_invitation`) pour libérer l'adresse.
+                existing["revoked_at"] = now
+                continue
+            # Invitation réellement en attente : l'index unique partiel bloque.
+            raise InvitationConflict()
         invitation_id = self._next_invitation_id
         self._next_invitation_id += 1
         invitation = {

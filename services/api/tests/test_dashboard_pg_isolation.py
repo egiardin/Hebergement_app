@@ -48,6 +48,8 @@ TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL") or DATABASE_URL
 
 # Utilisateur simulé : on n'exerce que la lecture des sources du Dashboard, pas
 # l'authentification (les tables `users`/`mailboxes` ne sont pas nécessaires).
+# Lot 9 : `/api/dashboard/summary` exige désormais `dashboard.read`, porté par le
+# profil résolu — le membre simulé doit donc détenir ce droit.
 USER = {
     "id": 2,
     "email": "direction@hotel-a.localhost",
@@ -57,6 +59,8 @@ USER = {
     "org_name": "Hôtel A",
     "domain": "hotel-a.localhost",
     "plan": "heberge",
+    "org_role": "member",
+    "permissions": ["dashboard.read"],
     "impersonating": False,
 }
 

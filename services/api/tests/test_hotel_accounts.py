@@ -6,6 +6,8 @@ Ces tests exercent les routes réelles (contrôle d'accès centralisé dans
 dernier administrateur, invitations et révocation. Aucune base PostgreSQL n'est
 requise ; les tests sur base réelle (migration, transaction) sont ailleurs.
 """
+from datetime import datetime, timedelta, timezone
+
 from app import mailer
 from app.main import app as fastapi_app
 from app.routers import mail as mail_router
@@ -287,6 +289,24 @@ def test_duplicate_pending_invitation_is_refused(client, fake_repo):
     assert again.status_code == 409
 
 
+def test_invitation_after_expiry_is_created_again(client, fake_repo):
+    """Une invitation **expirée** ne bloque plus l'adresse : on peut réinviter."""
+    admin = _header(fake_repo.get_user_by_id(2))
+    payload = {"email": "collab@hotel-a.localhost", "permissions": ["mail.read"]}
+
+    first = client.post("/api/hotel/invitations", headers=admin, json=payload)
+    assert first.status_code == 201
+    # L'ancienne invitation dépasse son échéance.
+    stale = fake_repo.invitations[first.json()["id"]]
+    stale["expires_at"] = datetime.now(timezone.utc) - timedelta(hours=1)
+
+    again = client.post("/api/hotel/invitations", headers=admin, json=payload)
+    assert again.status_code == 201
+    # L'ancienne est fermée, la nouvelle reste en attente.
+    assert stale["revoked_at"] is not None
+    assert again.json()["state"] == "pending"
+
+
 def test_invitation_refuses_an_existing_account(client, fake_repo):
     resp = client.post(
         "/api/hotel/invitations",
@@ -334,6 +354,34 @@ def test_invitation_acceptance_creates_an_account_with_rights(client, fake_repo)
         json={"password": "motdepasse", "full_name": "Collab"},
     )
     assert replay.status_code == 410
+
+
+def test_acceptance_with_only_an_unrouted_right_has_no_landing(client, fake_repo):
+    """Un droit sans écran (Documents) ne peut pas servir de page d'arrivée."""
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "email": "compta@hotel-a.localhost",
+            "full_name": "Compta",
+            "permissions": ["documents.read"],
+            "mailbox_ids": [],
+        },
+    ).json()
+    token = _token(created["invitation_url"])
+
+    accepted = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Compta"},
+    )
+    assert accepted.status_code == 201
+    user = accepted.json()["user"]
+    # Le droit est conservé, mais son écran n'existe pas encore : `landing` reste
+    # nul et l'interface affiche l'écran « aucun module disponible ».
+    assert user["permissions"] == ["documents.read"]
+    assert [module["key"] for module in user["modules"]] == ["documents"]
+    assert user["landing"] is None
 
 
 def test_resend_rotates_the_token_and_invalidates_the_old_link(client, fake_repo):

@@ -25,13 +25,15 @@ Si aucun serveur n'est joignable, le module est **ignoré** (suite verte hors
 infrastructure).
 """
 import os
+import threading
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import psycopg2
 import pytest
 
 from app.config import DATABASE_URL
-from app.db import PgRepo
+from app.db import InvitationConflict, PgRepo
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL") or DATABASE_URL
 MIGRATION_PATH = os.path.join(
@@ -143,6 +145,36 @@ def pg():
         with conn.cursor() as cur:
             cur.execute(f'DROP SCHEMA "{schema}" CASCADE')
         conn.close()
+
+
+@pytest.fixture()
+def pg_conn_factory(pg):
+    """Ouvre d'autres connexions au **même schéma jetable** que `pg`.
+
+    Sert à provoquer deux transactions concurrentes. Ces connexions ne sont
+    **pas** en autocommit : deux `INSERT` simultanés pour la même adresse (hôtel,
+    e-mail) se bloquent puis l'un échoue sur l'index unique partiel — la
+    contrainte réelle, impossible à reproduire avec le `FakeRepo`.
+    """
+    connections = []
+
+    def make():
+        with pg.cursor() as cur:
+            cur.execute("SHOW search_path")
+            schema = cur.fetchone()[0]
+        conn = psycopg2.connect(TEST_DATABASE_URL, connect_timeout=3)
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {schema}")
+        conn.commit()
+        connections.append(conn)
+        return conn
+
+    try:
+        yield make
+    finally:
+        for conn in connections:
+            conn.close()
 
 
 def _seed(conn) -> None:
@@ -291,6 +323,46 @@ def test_replay_keeps_revocations_and_new_mailboxes(pg):
     assert _links(pg, 3) == {1}
 
 
+def test_replay_keeps_accounts_created_after_the_cutover(pg):
+    """Un compte créé **après** la bascule n'est jamais repris par un rejeu.
+
+    C'est le point bloquant : un invité limité au Dashboard, sans boîte, ne doit
+    pas hériter des droits historiques ni de toutes les boîtes de son hôtel
+    lorsqu'un rejeu de 003 se produit.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+
+    # Les comptes de `_seed` sont insérés avec des id explicites : on aligne la
+    # séquence pour que la création applicative ci-dessous n'entre pas en conflit.
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users))"
+        )
+
+    # Compte créé après la bascule par le chemin applicatif : marqueur posé à la
+    # création (`access_migrated_at`), droits explicites, **zéro** boîte.
+    repo = PgRepo(pg)
+    guest = repo.create_user_with_access(
+        org_id=1,
+        email="invite@hotel-a.localhost",
+        password_hash="hash-invite",
+        full_name="Invité",
+        role="client",
+        permissions=["dashboard.read"],
+        mailbox_ids=[],
+    )
+
+    _apply_migration(pg)  # rejeu
+
+    # Droits et boîtes **inchangés** : aucune reprise du rattrapage historique.
+    assert _permissions(pg, guest["id"]) == {"dashboard.read"}
+    assert _links(pg, guest["id"]) == set()
+    with pg.cursor() as cur:
+        cur.execute("SELECT access_migrated_at FROM users WHERE id = %s", (guest["id"],))
+        assert cur.fetchone()[0] is not None  # marqueur posé dès la création
+
+
 # --- 4. Précontrôles bloquants ---------------------------------------------
 
 def test_precheck_blocks_client_without_hotel(pg):
@@ -408,4 +480,135 @@ def test_invitation_acceptance_is_single_use(pg):
 
     with pg.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM users WHERE email = 'collab@hotel-a.localhost'")
+        assert cur.fetchone()[0] == 1
+
+
+# --- 6. Invitations : expiration et concurrence ----------------------------
+
+def _org_one(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO organizations (id, name, domain) VALUES (1, 'Hôtel A', 'hotel-a.localhost')"
+        )
+
+
+def _future(days: int = 7) -> datetime:
+    return datetime.now(timezone.utc) + timedelta(days=days)
+
+
+def test_expired_invitation_is_closed_and_replaced(pg):
+    """Réinviter une adresse dont l'invitation a expiré doit réussir.
+
+    L'index unique partiel ne tient pas compte de l'échéance : sans la clôture,
+    l'ancienne ligne **expirée** bloquerait la nouvelle (500). La clôture et
+    l'insertion se font dans la même transaction.
+    """
+    _apply_migration(pg)
+    _org_one(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO invitations (org_id, email, token_hash, permissions, mailbox_ids,"
+            " expires_at) VALUES (1, 'collab@hotel-a.localhost', 'old-token',"
+            " ARRAY['dashboard.read'], ARRAY[]::int[], NOW() - INTERVAL '1 day')"
+        )
+
+    repo = PgRepo(pg)
+    created = repo.create_invitation(
+        org_id=1,
+        email="collab@hotel-a.localhost",
+        token_hash="new-token",
+        permissions=["dashboard.read", "mail.read"],
+        mailbox_ids=[],
+        expires_at=_future(),
+    )
+    assert created["email"] == "collab@hotel-a.localhost"
+
+    with pg.cursor() as cur:
+        # L'ancienne invitation expirée est **fermée** (révoquée).
+        cur.execute("SELECT revoked_at FROM invitations WHERE token_hash = 'old-token'")
+        assert cur.fetchone()[0] is not None
+        # Une seule invitation reste en attente pour l'adresse.
+        cur.execute(
+            "SELECT COUNT(*) FROM invitations WHERE org_id = 1 AND email = 'collab@hotel-a.localhost'"
+            " AND consumed_at IS NULL AND revoked_at IS NULL"
+        )
+        assert cur.fetchone()[0] == 1
+
+
+def test_pending_invitation_conflict_is_raised(pg):
+    """Une invitation **réellement en attente** bloque la suivante (409 côté routeur)."""
+    _apply_migration(pg)
+    _org_one(pg)
+    repo = PgRepo(pg)
+    common = dict(
+        org_id=1,
+        email="collab@hotel-a.localhost",
+        permissions=["dashboard.read"],
+        mailbox_ids=[],
+        expires_at=_future(),
+    )
+    repo.create_invitation(token_hash="hash-1", **common)
+
+    with pytest.raises(InvitationConflict):
+        repo.create_invitation(token_hash="hash-2", **common)
+
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM invitations WHERE org_id = 1"
+            " AND consumed_at IS NULL AND revoked_at IS NULL"
+        )
+        assert cur.fetchone()[0] == 1
+
+
+def test_concurrent_invitation_creation_yields_a_single_pending(pg, pg_conn_factory):
+    """Deux demandes simultanées pour la même adresse : une seule passe.
+
+    Deux transactions concurrentes (pas d'autocommit) reproduisent la course
+    réelle : l'une insère, l'autre se heurte à l'index unique et reçoit
+    `InvitationConflict`. Le résultat est donc toujours un 201 et un 409 — jamais
+    deux invitations en attente.
+    """
+    _apply_migration(pg)
+    _org_one(pg)
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    errors: list[BaseException] = []
+
+    def attempt(conn, token_hash):
+        repo = PgRepo(conn)
+        barrier.wait()  # départ synchronisé, course réelle sur l'index
+        try:
+            repo.create_invitation(
+                org_id=1,
+                email="collab@hotel-a.localhost",
+                token_hash=token_hash,
+                permissions=["dashboard.read"],
+                mailbox_ids=[],
+                expires_at=_future(),
+            )
+            outcomes.append("created")
+        except InvitationConflict:
+            outcomes.append("conflict")
+        except BaseException as exc:  # pragma: no cover - signalé pour diagnostic
+            errors.append(exc)
+
+    conn_a = pg_conn_factory()
+    conn_b = pg_conn_factory()
+    threads = [
+        threading.Thread(target=attempt, args=(conn_a, "hash-a")),
+        threading.Thread(target=attempt, args=(conn_b, "hash-b")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert sorted(outcomes) == ["conflict", "created"]
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM invitations WHERE org_id = 1"
+            " AND consumed_at IS NULL AND revoked_at IS NULL"
+        )
         assert cur.fetchone()[0] == 1

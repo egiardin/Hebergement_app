@@ -18,7 +18,7 @@ import {
   replyRecipients,
   replySubject,
 } from "../lib/compose.js";
-import { clearLocalDraft, listLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
+import { clearLocalDraft, listLocalDrafts, purgeLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
 import {
   cacheStats,
   cacheThread,
@@ -251,6 +251,9 @@ export function MailProvider({ children }) {
   const [loadingScheduled, setLoadingScheduled] = useState(false);
   const [undoToast, setUndoToast] = useState(null);
   const accountsRequested = useRef(false);
+  // Vrai une fois la liste des boîtes accessibles **reçue** : la reprise des
+  // brouillons attend ce signal pour ne restaurer que les boîtes autorisées.
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
   // Synchronisation (T18) : états JMAP connus par adresse, et verrou pour ne pas
   // empiler deux rattrapages concurrents (sondage + push + réveil).
   const syncStatesRef = useRef(loadSyncStates(userId));
@@ -297,6 +300,18 @@ export function MailProvider({ children }) {
   );
 
   // --- Chargement initial des comptes --------------------------------------
+  /** Relit les boîtes accessibles (droits relus côté serveur). */
+  const refreshAccounts = useCallback(async () => {
+    try {
+      const list = await api.get("/mail/accounts");
+      setAccounts(list);
+      setAccountsLoaded(true);
+      return list;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     if (accountsRequested.current) return undefined;
     accountsRequested.current = true;
@@ -304,7 +319,10 @@ export function MailProvider({ children }) {
     (async () => {
       try {
         const list = await api.get("/mail/accounts");
-        if (active) setAccounts(list);
+        if (active) {
+          setAccounts(list);
+          setAccountsLoaded(true);
+        }
       } catch (failure) {
         if (active) setError(failure?.detail || "Impossible de charger les comptes.");
       }
@@ -1294,7 +1312,7 @@ export function MailProvider({ children }) {
         if (!compose || !hasContent(compose)) return null;
         // Copie locale récupérable écrite *avant* tout aller-retour : le texte
         // survit à un échec réseau, à une réponse devancée ou à une fermeture.
-        saveLocalDraft(compose);
+        saveLocalDraft(userId, compose);
         tracker.pending = false;
         const token = (tracker.token += 1);
         updateCompose(id, { status: "saving", error: "" });
@@ -1339,7 +1357,7 @@ export function MailProvider({ children }) {
       });
       return tracker.inflight;
     },
-    [updateCompose, queueOfflineAction]
+    [userId, updateCompose, queueOfflineAction]
   );
 
   /** Ferme la fenêtre après une tentative immédiate d'enregistrement. */
@@ -1406,7 +1424,7 @@ export function MailProvider({ children }) {
             return false;
           }
           // Envoi accepté : la copie locale n'a plus rien à reprendre.
-          clearLocalDraft(id);
+          clearLocalDraft(userId, id);
           removeCompose(id);
           setReloadToken((token) => token + 1);
           // Envoi **retenu** (T14) : la remise est différée côté serveur ; on
@@ -1435,7 +1453,7 @@ export function MailProvider({ children }) {
       sendTrackers.current.set(id, promise);
       return promise;
     },
-    [updateCompose, removeCompose]
+    [userId, updateCompose, removeCompose]
   );
 
   /** Remplace l'état d'une pièce jointe identifiée par sa clé. */
@@ -1614,13 +1632,19 @@ export function MailProvider({ children }) {
 
   // Reprise au chargement : les copies locales encore valides réapparaissent,
   // avec leur identifiant d'application stable, pour repartir de la dernière
-  // version écrite — confirmée par le serveur ou non.
+  // version écrite — confirmée par le serveur ou non. Les copies rattachées à
+  // une boîte **inaccessible** (compte ou boîte retirés) sont purgées : le texte
+  // d'une boîte à laquelle on n'a plus droit ne doit jamais réapparaître.
   const resumeRequested = useRef(false);
   useEffect(() => {
     if (resumeRequested.current) return;
+    if (!accountsLoaded) return; // on attend la liste des boîtes accessibles
     resumeRequested.current = true;
+    const allowed = new Set(accounts.map((box) => Number(box.id)));
+    purgeLocalDrafts(userId, accounts.map((box) => box.id));
     const known = new Set(composesRef.current.map((item) => item.id));
-    const restored = listLocalDrafts()
+    const restored = listLocalDrafts(userId)
+      .filter((entry) => allowed.has(Number(entry.mailboxId)))
       .filter((entry) => !known.has(entry.id) && hasContent(entry))
       .map((entry) => {
         const match = /^compose-(\d+)$/.exec(entry.id);
@@ -1649,7 +1673,29 @@ export function MailProvider({ children }) {
         };
       });
     if (restored.length) replaceComposes([...composesRef.current, ...restored]);
-  }, [replaceComposes]);
+  }, [accountsLoaded, accounts, userId, replaceComposes]);
+
+  // Retrait de boîte pendant une session : toute copie locale dont la boîte
+  // n'est plus accessible est purgée, et les fenêtres de composition liées à
+  // cette boîte sont fermées. Si la boîte affichée a disparu, on bascule sur une
+  // boîte encore autorisée (ou sur l'accueil messagerie s'il n'en reste aucune).
+  useEffect(() => {
+    if (!accountsLoaded) return;
+    const allowed = new Set(accounts.map((box) => Number(box.id)));
+    const purged = new Set(purgeLocalDrafts(userId, accounts.map((box) => box.id)));
+    const kept = composesRef.current.filter(
+      (compose) => allowed.has(Number(compose.mailboxId)) && !purged.has(compose.id)
+    );
+    if (kept.length !== composesRef.current.length) replaceComposes(kept);
+    if (
+      activeMailboxId !== null &&
+      activeMailboxId !== "all" &&
+      !allowed.has(Number(activeMailboxId))
+    ) {
+      const preferred = accounts.find((box) => box.is_default) || accounts[0];
+      navigate(preferred ? `/messagerie/${preferred.id}` : "/messagerie", { replace: true });
+    }
+  }, [accountsLoaded, accounts, userId, activeMailboxId, navigate, replaceComposes]);
 
   /** Change une préférence personnelle (persistée localement, par utilisateur). */
   const setPref = useCallback((key, value) => {

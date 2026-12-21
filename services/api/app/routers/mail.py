@@ -432,6 +432,17 @@ class MailContext:
         checker = getattr(self.repository, "session_revoked", None)
         return bool(checker()) if checker else False
 
+    def mailbox_visible(self, mailbox_id: int) -> bool:
+        """La **boîte précise** est-elle encore accessible ?
+
+        `revoked()` ne contrôle que l'état du compte et le droit de lire général :
+        un **retrait de la boîte** pendant une session ouverte laisse le compte
+        actif et le droit de lire intact. Un flux déjà ouvert doit donc revérifier
+        l'accès à la boîte visée, pas seulement le droit de lire.
+        """
+        checker = getattr(self.repository, "is_visible", None)
+        return bool(checker(mailbox_id)) if checker else True
+
     async def rows(self) -> dict[int, dict[str, Any]]:
         if self._rows is None:
             rows = await run_in_threadpool(self.repository.list)
@@ -3254,7 +3265,8 @@ async def read_sync_events(request: Request, mail: MailContext = Depends(get_mai
     d'ouvrir la réponse : une boîte sans `eventSourceUrl` répond **503**
     (`pushUnavailable`) et le client bascule immédiatement en sondage.
     """
-    client = await sync_client(request, mail)
+    mailbox_id = mailbox_selector(request, unified=False)
+    client = await mail.client(mailbox_id)
     url = await client.event_source_url(list(SYNC_TYPES))
 
     async def relay():
@@ -3264,8 +3276,8 @@ async def read_sync_events(request: Request, mail: MailContext = Depends(get_mai
             async for event, payload in client.stream_events(url):
                 # Revalidation avant **d'émettre** : un flux déjà ouvert cesse de
                 # livrer dès que l'accès est révoqué (désactivation ou retrait du
-                # droit de lire), sans attendre la reconnexion du client.
-                if mail.revoked():
+                # droit de lire) **ou** que la boîte précise est retirée du login.
+                if mail.revoked() or not mail.mailbox_visible(mailbox_id):
                     return
                 if event != "state":
                     yield ": ping\n\n"

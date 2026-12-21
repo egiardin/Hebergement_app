@@ -67,6 +67,14 @@ MODULES: tuple[dict[str, str], ...] = (
     {"key": "hotel", "path": "/mon-hotel", "permission": HOTEL_MANAGE},
 )
 
+# Modules **réellement livrés** par l'interface : une route React existe pour
+# leur `path` (voir `services/web/src/App.jsx`). Les autres entrées de `MODULES`
+# (Analytics, Documents) restent des **droits** servis par l'API, mais leur écran
+# n'existe pas encore : la page d'arrivée ne doit **jamais** y renvoyer, sinon le
+# navigateur boucle sur la route catch-all. Le menu, lui, ignore déjà une clé non
+# livrée (voir `destinationsFromModules`).
+DELIVERED_MODULES: frozenset[str] = frozenset({"dashboard", "messagerie", "hotel"})
+
 ADMIN_SECTION = {"key": "admin", "path": "/admin", "permission": PLATFORM_PERMISSION}
 
 # Raccourcis d'affichage pour le catalogue renvoyé à l'interface (« Gérer mon hôtel »).
@@ -171,10 +179,18 @@ def modules_for(user: Mapping | None) -> list[dict[str, str]]:
 
 
 def landing_path(user: Mapping | None) -> str | None:
-    """Première page autorisée (écran d'arrivée après connexion)."""
+    """Première page autorisée **réellement livrée** (écran d'arrivée après connexion).
+
+    Un droit dont l'écran n'existe pas encore (Analytics, Documents) ouvre bien la
+    permission correspondante, mais ne peut pas servir de page d'arrivée : on rend
+    alors `None`, et l'interface affiche l'écran « aucun module disponible » plutôt
+    que de renvoyer vers une route inexistante.
+    """
     if not user:
         return None
     if is_platform_admin(user):
         return "/dashboard"
-    modules = modules_for(user)
-    return modules[0]["path"] if modules else None
+    for module in modules_for(user):
+        if module["key"] in DELIVERED_MODULES:
+            return module["path"]
+    return None

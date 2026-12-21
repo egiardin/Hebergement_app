@@ -96,6 +96,9 @@ class FakeMailRepository:
         # exercé ici — il l'est par les tests dédiés aux permissions).
         self.permissions = None
         self.privileged = False
+        # Boîtes retirées du login **en cours de session** (retrait de droit) :
+        # elles restent listées (le compte est actif) mais deviennent invisibles.
+        self.invisible: set[int] = set()
 
     def require(self, permission):
         return None
@@ -105,6 +108,10 @@ class FakeMailRepository:
 
     def list(self):
         return self._mailboxes
+
+    def is_visible(self, mailbox_id):
+        """Revalide l'accès à une **boîte précise** (voir `MailContext.mailbox_visible`)."""
+        return mailbox_id not in self.invisible
 
     def update_settings(self, mailbox_id, values):
         self.updated = (mailbox_id, dict(values))
@@ -3602,4 +3609,20 @@ def test_sync_events_degrades_without_push(mail_app):
     client = mail_app.install(mail_transport({}, push=False))
     response = client.get("/api/mail/sync/events", params={"mailbox_id": 1})
     assert response.status_code == 503
+
+
+def test_sync_events_closes_when_the_mailbox_is_removed(mail_app):
+    """Boîte **retirée** pendant la session : le flux ouvert cesse d'émettre.
+
+    Le compte reste actif et garde le droit de lire — seul l'accès à la boîte
+    visée a été ôté. Le flux déjà ouvert doit se refermer sur une revalidation de
+    la boîte, pas seulement du droit de lire général.
+    """
+    mail_app.repository.invisible = {1}
+    client = mail_app.install(mail_transport({}))
+    response = client.get("/api/mail/sync/events", params={"mailbox_id": 1})
+    assert response.status_code == 200
+    body = response.text
+    assert ": connecté" in body  # le flux s'ouvre…
+    assert '"Email"' not in body  # … puis se ferme : plus aucun changement relayé
 

@@ -129,6 +129,19 @@ def test_a_member_without_rights_has_no_module_and_no_landing():
     assert access.landing_path(member()) is None
 
 
+def test_landing_never_points_to_a_module_without_a_screen():
+    # Analytics et Documents ouvrent un droit, mais n'ont **pas encore** d'écran
+    # dans l'interface : ils restent listés comme modules (droits conservés) sans
+    # jamais servir de page d'arrivée (aucune boucle sur une route inexistante).
+    modules = [m["key"] for m in access.modules_for(member("analytics.read", "documents.read"))]
+    assert modules == ["analytics", "documents"]
+    assert access.landing_path(member("analytics.read")) is None
+    assert access.landing_path(member("documents.read")) is None
+    # Dès qu'un module livré est accordé, il redevient la page d'arrivée.
+    assert access.landing_path(member("documents.read", "mail.read")) == "/messagerie"
+    assert access.landing_path(member("analytics.read", "dashboard.read")) == "/dashboard"
+
+
 def test_module_order_is_stable_and_platform_admin_sees_everything():
     both = member("mail.read", "dashboard.read")
     assert [m["key"] for m in access.modules_for(both)] == ["dashboard", "messagerie"]

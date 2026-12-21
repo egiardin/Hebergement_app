@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 
 import { ApiError, api, readToken, setUnauthorizedHandler, writeToken } from "../lib/api.js";
+import { forgetLocalDrafts } from "../lib/drafts.js";
 import { purgeUser } from "../lib/offline.js";
 import { forgetSyncStates } from "../lib/sync.js";
 
@@ -24,6 +25,7 @@ export function AuthProvider({ children }) {
     setUser((current) => {
       void purgeUser(current?.id ?? null);
       forgetSyncStates(current?.id ?? null);
+      forgetLocalDrafts(current?.id ?? null);
       return null;
     });
     writeToken(null);

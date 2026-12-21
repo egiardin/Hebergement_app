@@ -106,6 +106,28 @@ describe("App — droits renvoyés par le serveur pilotent le menu et les routes
     expect(await screen.findByText("Aucun module disponible")).toBeTruthy();
   });
 
+  it("ne renvoie jamais vers un onglet non livré (Analytics sans écran)", async () => {
+    // Le serveur liste le droit (analytics.read) mais `landing` reste `null` :
+    // l'arrivée ne doit pas pointer vers /analytics (route React inexistante).
+    auth.state.modules = [{ key: "analytics", path: "/analytics", permission: "analytics.read" }];
+    auth.state.landing = null;
+
+    renderApp("/");
+
+    expect(await screen.findByText("Aucun module disponible")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Analytics" })).toBeNull();
+  });
+
+  it("affiche l'écran explicite pour une URL d'un module non livré, sans boucler", async () => {
+    auth.state.modules = [{ key: "documents", path: "/documents", permission: "documents.read" }];
+    auth.state.landing = null;
+
+    // L'ancien comportement y redirigeait en boucle (catch-all → Landing → /documents).
+    renderApp("/documents");
+
+    expect(await screen.findByText("Aucun module disponible")).toBeTruthy();
+  });
+
   it("renvoie vers la connexion sans session", async () => {
     auth.state.user = null;
 

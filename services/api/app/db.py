@@ -13,6 +13,15 @@ import psycopg2.extras
 from .config import DATABASE_URL
 
 
+class InvitationConflict(Exception):
+    """Une invitation **en attente** existe déjà pour cette (hôtel, adresse).
+
+    Levée quand la création se heurte à l'index unique partiel
+    `idx_invitations_pending_email` — y compris lors de deux demandes
+    concurrentes pour la même adresse. Le routeur la traduit en **409**.
+    """
+
+
 def get_connection():
     """Ouvre une connexion PostgreSQL (utilisée en dépendance FastAPI)."""
     return psycopg2.connect(DATABASE_URL)
@@ -440,14 +449,20 @@ class PgRepo:
         L'ancien code écrivait le compte puis les boîtes en deux transactions : un
         échec au second écrit laissait un compte actif sans droit. Ici, toute
         erreur annule l'ensemble.
+
+        Le marqueur `access_migrated_at` est **posé à la création** : un compte né
+        après la bascule porte déjà ses droits explicites et ne doit **jamais**
+        être repris par le backfill d'un rejeu de la migration 003 (sinon il
+        hériterait des droits historiques et de toutes les boîtes de son hôtel).
         """
         with self.conn, self.conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor
         ) as cur:
             cur.execute(
                 """
-                INSERT INTO users (org_id, email, password_hash, full_name, role, org_role)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO users
+                    (org_id, email, password_hash, full_name, role, org_role, access_migrated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
                 RETURNING id, email, full_name, role, org_role, status
                 """,
                 (org_id, email, password_hash, full_name, role, org_role),
@@ -627,38 +642,61 @@ class PgRepo:
         invited_by: Optional[int] = None,
         full_name: str = "",
     ) -> dict:
-        with self.conn, self.conn.cursor(
-            cursor_factory=psycopg2.extras.RealDictCursor
-        ) as cur:
-            cur.execute(
-                """
-                INSERT INTO invitations
-                    (org_id, email, full_name, token_hash, permissions, mailbox_ids,
-                     expires_at, invited_by)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id, org_id, email, full_name, permissions, mailbox_ids,
-                          expires_at, consumed_at, revoked_at, delivery_status
-                """,
-                (
-                    org_id,
-                    email,
-                    full_name,
-                    token_hash,
-                    list(permissions),
-                    list(mailbox_ids),
-                    expires_at,
-                    invited_by,
-                ),
-            )
-            row = dict(cur.fetchone())
-            cur.execute(
-                """
-                INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
-                VALUES (%s, %s, 'invitation_created', NULL, %s::jsonb)
-                """,
-                (org_id, invited_by, json.dumps({"email": email})),
-            )
-            return row
+        """Crée une invitation **en attente** pour (hôtel, adresse).
+
+        L'index unique partiel `idx_invitations_pending_email` ne tient pas
+        compte de l'échéance : une invitation **expirée** encore non consommée
+        bloquerait l'adresse. On la ferme donc explicitement, puis on insère la
+        nouvelle — **dans la même transaction** (les deux réussissent ou sont
+        annulées ensemble). Si une invitation **réellement en attente** occupe
+        déjà la place — y compris l'INSERT concurrent d'une seconde demande —
+        l'index lève `UniqueViolation`, traduite en `InvitationConflict` (409).
+        """
+        try:
+            with self.conn, self.conn.cursor(
+                cursor_factory=psycopg2.extras.RealDictCursor
+            ) as cur:
+                cur.execute(
+                    """
+                    UPDATE invitations
+                       SET revoked_at = NOW()
+                     WHERE org_id = %s AND email = %s
+                       AND consumed_at IS NULL AND revoked_at IS NULL
+                       AND expires_at <= NOW()
+                    """,
+                    (org_id, email),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO invitations
+                        (org_id, email, full_name, token_hash, permissions, mailbox_ids,
+                         expires_at, invited_by)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id, org_id, email, full_name, permissions, mailbox_ids,
+                              expires_at, consumed_at, revoked_at, delivery_status
+                    """,
+                    (
+                        org_id,
+                        email,
+                        full_name,
+                        token_hash,
+                        list(permissions),
+                        list(mailbox_ids),
+                        expires_at,
+                        invited_by,
+                    ),
+                )
+                row = dict(cur.fetchone())
+                cur.execute(
+                    """
+                    INSERT INTO access_audit (org_id, actor_user_id, action, target_user_id, details)
+                    VALUES (%s, %s, 'invitation_created', NULL, %s::jsonb)
+                    """,
+                    (org_id, invited_by, json.dumps({"email": email})),
+                )
+                return row
+        except psycopg2.errors.UniqueViolation:
+            raise InvitationConflict()
 
     def list_org_invitations(self, org_id: int) -> list[dict]:
         return self._query(
@@ -778,8 +816,9 @@ class PgRepo:
             invitation = dict(row)
             cur.execute(
                 """
-                INSERT INTO users (org_id, email, password_hash, full_name, role, org_role)
-                VALUES (%s, %s, %s, %s, 'client', 'member')
+                INSERT INTO users
+                    (org_id, email, password_hash, full_name, role, org_role, access_migrated_at)
+                VALUES (%s, %s, %s, %s, 'client', 'member', NOW())
                 RETURNING id, email, full_name, role, org_role, status
                 """,
                 (

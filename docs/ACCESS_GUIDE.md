@@ -109,5 +109,11 @@ Le catalogue `services/api/app/access.py` est la **source unique** :
 3. L'interface lit `modules` / `permissions` renvoyés par l'API : **rien à coder
    côté menu** — il se dérive des droits.
 
+> Tant qu'un module listé dans `MODULES` n'a **pas de route React**, son `key`
+> reste absent de `access.DELIVERED_MODULES` : le droit est bien accordé, mais il
+> ne peut servir ni de page d'arrivée (`landing`) ni d'onglet au menu. Livrer
+> l'écran, c'est ajouter sa route dans `services/web/src/App.jsx`, puis son `key`
+> dans `DELIVERED_MODULES` — Analytics et Documents sont dans ce cas aujourd'hui.
+
 > Hors périmètre de ce lot (chantiers séparés) : clés d'accès, MCP, WhatsApp,
 > provisioning Stalwart, onglet Comptabilité.

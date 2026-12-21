@@ -26,6 +26,12 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS session_epoch INTEGER NOT NULL DEFAUL
 -- Marqueur de migration : renseigné pour chaque compte traité par le backfill.
 -- Sur un rejeu, un compte déjà marqué est **ignoré** (les révocations et
 -- modifications postérieures restent intactes).
+--
+-- IMPORTANT : tout compte **créé après** la bascule (via `create_user_with_access`
+-- ou `accept_invitation`) porte ce marqueur **dès sa création**. Il n'est donc
+-- jamais repris par un rejeu : un nouveau compte garde exactement les droits et
+-- les boîtes qu'on lui a explicitement attribués, sans hériter des droits
+-- historiques ni de toutes les boîtes de son hôtel.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS access_migrated_at TIMESTAMPTZ;
 
 DO $$
@@ -159,7 +165,9 @@ BEGIN
             'Corrige-les avant la bascule.', anomalies;
     END IF;
 
-    -- Backfill — uniquement les comptes **pas encore migrés**.
+    -- Backfill — uniquement les comptes **historiques pas encore migrés**
+    -- (`access_migrated_at IS NULL`). Les comptes créés après la bascule portent
+    -- déjà ce marqueur : ils sont donc exclus du rattrapage.
     FOR rec IN
         SELECT id, org_id, role
           FROM users

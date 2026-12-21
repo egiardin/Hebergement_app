@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import access, mailer, validation
-from ..db import PgRepo
+from ..db import InvitationConflict, PgRepo
 from ..deps import get_repo, hotel_scope, require_hotel_manage
 
 router = APIRouter()
@@ -173,29 +173,30 @@ def create_invitation(
         raise HTTPException(status_code=409, detail=detail)
 
     now = datetime.now(timezone.utc)
-    for invitation in repo.list_org_invitations(scope):
-        if invitation["email"] == email and _invitation_state(invitation, now) == INVITATION_PENDING:
-            raise HTTPException(
-                status_code=409,
-                detail="Une invitation est déjà en attente pour cette adresse.",
-            )
-
     permissions = _delegated(actor, body.permissions)
     mailbox_ids = _grantable_mailboxes(repo, scope, body.mailbox_ids)
     full_name = (body.full_name or "").strip()
 
     token, token_hash = mailer.issue_token()
     expires_at = mailer.invitation_expiry()
-    created = repo.create_invitation(
-        org_id=scope,
-        email=email,
-        token_hash=token_hash,
-        permissions=permissions,
-        mailbox_ids=mailbox_ids,
-        expires_at=expires_at,
-        invited_by=actor["id"],
-        full_name=full_name,
-    )
+    try:
+        created = repo.create_invitation(
+            org_id=scope,
+            email=email,
+            token_hash=token_hash,
+            permissions=permissions,
+            mailbox_ids=mailbox_ids,
+            expires_at=expires_at,
+            invited_by=actor["id"],
+            full_name=full_name,
+        )
+    except InvitationConflict:
+        # Une invitation **réellement en attente** existe déjà (l'ancienne
+        # invitation expirée, elle, a été fermée dans la même transaction).
+        raise HTTPException(
+            status_code=409,
+            detail="Une invitation est déjà en attente pour cette adresse.",
+        )
 
     url = mailer.invitation_url(token)
     subject, message = mailer.invitation_email(org["name"], url, expires_at)

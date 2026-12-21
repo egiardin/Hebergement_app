@@ -26,8 +26,13 @@ Format d'erreur standard : `{ "detail": "Message clair en français" }`.
 }
 ```
 - `modules` et `landing` découlent des droits **résolus côté serveur** : le menu
-  de l'interface n'en est qu'une **représentation**. `landing` = première page
-  autorisée (écran d'arrivée après connexion) ; `null` si **aucun** module.
+  de l'interface n'en est qu'une **représentation**. `modules` liste tous les
+  modules ouverts par les droits ; `landing` = première page **réellement livrée**
+  (écran d'arrivée après connexion), `null` si aucune. Un droit dont l'écran
+  n'existe pas encore côté React (`analytics.read`, `documents.read`) ouvre bien la
+  permission, mais n'est **jamais** une page d'arrivée : l'interface affiche alors
+  l'écran « Aucun module disponible » plutôt que de renvoyer vers une route
+  inexistante (`access.DELIVERED_MODULES`).
 
 ### Trois niveaux de rôle (indépendants)
 | Niveau | Détection | Portée |

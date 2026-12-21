@@ -24,7 +24,9 @@ vi.mock("../lib/api.js", () => ({
 }));
 vi.mock("../lib/offline.js", () => ({ purgeUser: vi.fn() }));
 vi.mock("../lib/sync.js", () => ({ forgetSyncStates: vi.fn() }));
+vi.mock("../lib/drafts.js", () => ({ forgetLocalDrafts: vi.fn() }));
 
+import { forgetLocalDrafts } from "../lib/drafts.js";
 import { AuthProvider, useAuth } from "./AuthProvider.jsx";
 
 function Probe() {
@@ -49,5 +51,8 @@ describe("AuthProvider — une révocation purge la session ouverte", () => {
     handlers.unauthorized();
 
     expect(await screen.findByText("deconnecte")).toBeTruthy();
+    // Rien ne survit à la révocation : les brouillons locaux du compte sont
+    // oubliés (le poste peut être partagé).
+    expect(forgetLocalDrafts).toHaveBeenCalledWith(3);
   });
 });
