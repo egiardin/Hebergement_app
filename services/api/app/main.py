@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -21,6 +22,41 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+# Les jetons d'invitation circulent dans le **chemin** de deux routes publiques
+# (`/api/invitations/{token}` et `/api/invitations/{token}/accept`). Le journal
+# d'accès d'uvicorn consigne l'URL telle quelle : un jeton valide y resterait
+# lisible et suffirait à créer un compte. On masque le segment avant écriture.
+INVITATION_TOKEN_SEGMENT = re.compile(r"(/api/invitations/)[^/?#\s]+")
+
+
+def mask_invitation_tokens(path: str) -> str:
+    """Remplace le jeton d'invitation d'une URL par `***` (suffixe conservé)."""
+    return INVITATION_TOKEN_SEGMENT.sub(r"\1***", path)
+
+
+class MaskInvitationTokens(logging.Filter):
+    """Retire le jeton d'invitation des lignes du journal d'accès uvicorn.
+
+    uvicorn journalise `(client_addr, method, full_path, http_version,
+    status_code)` dans `record.args` : on réécrit le chemin (3ᵉ champ) en
+    conservant la forme du message et le format `AccessFormatter`.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = (
+                args[0],
+                args[1],
+                mask_invitation_tokens(args[2]),
+                args[3],
+                args[4],
+            )
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(MaskInvitationTokens())
 
 
 @asynccontextmanager
