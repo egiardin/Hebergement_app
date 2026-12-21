@@ -9,6 +9,7 @@ l'authentification du courrier.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from app.security import hash_password
@@ -40,9 +41,9 @@ ADMIN_EMAIL = "admin@pierre-ai.fr"
 ADMIN_PASSWORD = "admin1234"
 
 # Domaine de chaque hôtel, surchargeable (« rattache le domaine réel du site à
-# l'hôtel pilote ») : en préproduction, `FIXTURE_HOTEL_A_DOMAIN=hotel-pilote.hotel-ai.com`
-# fait dériver la clé de collecte `site-hotel-pilote-hotel-ai-com` et les boîtes
-# `…@hotel-pilote.hotel-ai.com`. Les valeurs par défaut (`*.localhost`) gardent la
+# l'hôtel pilote ») : en préproduction, `FIXTURE_HOTEL_A_DOMAIN=hotel-pilote.pierre-ai.fr`
+# fait dériver la clé de collecte `site-hotel-pilote-pierre-ai-fr` et les boîtes
+# `…@hotel-pilote.pierre-ai.fr`. Les valeurs par défaut (`*.localhost`) gardent la
 # recette locale inchangée.
 HOTEL_A_DOMAIN = settings.HOTEL_A_DOMAIN
 HOTEL_B_DOMAIN = settings.HOTEL_B_DOMAIN
@@ -100,14 +101,31 @@ def upsert_org(cur, name: str, domain: str, plan: str) -> int:
     return cur.fetchone()[0]
 
 
-def upsert_user(cur, org_id, email: str, password: str, full_name: str, role: str) -> int:
+def upsert_user(
+    cur,
+    org_id,
+    email: str,
+    password: str,
+    full_name: str,
+    role: str,
+    *,
+    preserve_password: bool = False,
+) -> int:
+    """Crée ou met à jour un utilisateur.
+
+    `preserve_password=True` laisse **intact** le mot de passe déjà en base : un
+    rejeu de provisionnement (recette du pilote public) ne remet donc jamais un
+    mot de passe à sa valeur d'origine, et ne casse pas un compte dont le mot de
+    passe a été changé depuis.
+    """
+    password_update = "" if preserve_password else "password_hash = EXCLUDED.password_hash,"
     cur.execute(
-        """
+        f"""
         INSERT INTO users (org_id, email, password_hash, full_name, role)
         VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (email) DO UPDATE SET
             org_id = EXCLUDED.org_id,
-            password_hash = EXCLUDED.password_hash,
+            {password_update}
             full_name = EXCLUDED.full_name,
             role = EXCLUDED.role
         RETURNING id
@@ -137,11 +155,57 @@ def upsert_mailbox(cur, org_id: int, mailbox: Mailbox) -> int:
     return cur.fetchone()[0]
 
 
-def set_credentials(cur, mailbox_id: int, token: str) -> None:
+def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool = False) -> None:
+    """Pose les identifiants chiffrés d'une boîte.
+
+    `only_if_missing=True` n'écrit que sur une boîte qui n'en a pas encore (ligne
+    créée par `upsert_mailbox`, marquée `<a-chiffrer>`) : un rejeu préserve alors
+    les identifiants d'une boîte déjà en service.
+    """
+    condition = (
+        " AND (credentials_encrypted IS NULL OR credentials_encrypted = '<a-chiffrer>')"
+        if only_if_missing
+        else ""
+    )
     cur.execute(
-        "UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s",
+        f"UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s{condition}",
         (token, mailbox_id),
     )
+
+
+def site_key(domain: str) -> str:
+    """Clé de collecte dérivée du domaine — **même règle** que la migration 002."""
+    return "site-" + re.sub(r"[^a-z0-9]+", "-", domain.strip().lower())
+
+
+def ensure_site(cur, org_id: int, domain: str) -> str:
+    """Rattache un site (clé de collecte) à une organisation, comme la migration 002.
+
+    La migration 002 amorce les sites des organisations **déjà** en base. Un hôtel
+    créé **après** la migration — c'est le cas du pilote, provisionné après les
+    migrations — n'en a aucun : sans ce rattachement, la balise de mesure du site
+    serait refusée par la collecte (`get_site_by_key` ne trouverait rien).
+
+    Idempotent : la clé déjà attribuée est rendue telle quelle ; une collision de
+    « slug » est suffixée (`-2`, `-3`, …) sans jamais reprendre une clé existante.
+    """
+    cur.execute("SELECT site_key FROM sites WHERE domain = %s", (domain,))
+    existing = cur.fetchone()
+    if existing is not None:
+        return existing[0]
+
+    base = site_key(domain)
+    candidate, suffix = base, 2
+    while True:
+        cur.execute("SELECT 1 FROM sites WHERE site_key = %s", (candidate,))
+        if cur.fetchone() is None:
+            break
+        candidate, suffix = f"{base}-{suffix}", suffix + 1
+    cur.execute(
+        "INSERT INTO sites (org_id, domain, site_key) VALUES (%s, %s, %s)",
+        (org_id, domain, candidate),
+    )
+    return candidate
 
 
 def clear_organizations(conn) -> int:

@@ -20,7 +20,7 @@
 #   CADDY_BASE   base HTTP servie par Caddy (défaut http://localhost:8080)
 #   CADDY_HOST   hôte de l'application        (défaut app.localhost)
 #   HOTEL_A_DOMAIN  domaine de l'hôtel pilote (défaut hotel-a.localhost ; en
-#                   préprod, hotel-pilote.hotel-ai.com). La clé de collecte et les
+#                   préprod, hotel-pilote.pierre-ai.fr). La clé de collecte et les
 #                   adresses mail de l'hôtel en découlent.
 #   SITE_KEY     clé de collecte du site (défaut : dérivée du domaine de l'hôtel)
 #   ORIGIN_SITE  origine du site hôtel envoyée à la collecte
