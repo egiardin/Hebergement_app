@@ -12,11 +12,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from app import access
+from app import access, validation
 from app.security import hash_password
 from app.services.stalwart_admin import StalwartAdmin
 
 from . import settings
+
+# Palette des étiquettes de couleur : la **première** boîte (celle par défaut)
+# reçoit la première teinte, les suivantes tournent dans l'ordre.
+DEFAULT_MAILBOX_COLORS = ("#18181b", "#0f766e", "#7c3aed", "#b45309", "#0369a1", "#be123c")
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,54 @@ CAPTURE_DESCRIPTION = "Boîte de capture des envois de test"
 
 def mailbox_addresses() -> list[str]:
     return [mailbox.address for org in ORGANIZATIONS for mailbox in org.mailboxes]
+
+
+def parse_mailboxes(spec: str, domain: str) -> tuple[Mailbox, ...]:
+    """Analyse une liste de boîtes « adresse[:Nom affiché], ... » pour un domaine.
+
+    Le format, volontairement court, est celui d'une commande opérateur :
+
+    * `reservation` ou `reservation@hotel-pilote.pierre-ai.fr` →
+      `reservation@<domain>` (le domaine de l'hôtel est appliqué s'il manque) ;
+    * le **nom affiché** suit `:` (défaut : la partie locale capitalisée) ;
+    * l'adresse est **validée par `app.validation`** (même règle que l'API :
+      invitations, comptes) et normalisée en minuscules ; un **doublon** est
+      refusé ;
+    * la **première** boîte de la liste est la boîte **par défaut**.
+
+    Toute anomalie arrête l'opérateur avec un message précis (`SystemExit`),
+    comme `settings.pilot_env()` : rien n'est créé tant que la liste n'est pas
+    valide.
+    """
+    entries = [chunk.strip() for chunk in (spec or "").split(",")]
+    entries = [chunk for chunk in entries if chunk]
+    if not entries:
+        raise SystemExit("Aucune boîte demandée : renseigne au moins une adresse.")
+
+    mailboxes: list[Mailbox] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(entries):
+        local, _, name = entry.partition(":")
+        address = local.strip()
+        if "@" not in address:
+            address = f"{address}@{domain}"
+        address = validation.normalize_email(address)
+        error = validation.email_error(address)
+        if error:
+            raise SystemExit(f"Boîte invalide « {entry} » : {error}")
+        if address in seen:
+            raise SystemExit(f"Boîte en double dans la liste : {address}")
+        seen.add(address)
+        display = name.strip() or address.split("@", 1)[0].replace(".", " ").capitalize()
+        mailboxes.append(
+            Mailbox(
+                address,
+                display,
+                DEFAULT_MAILBOX_COLORS[index % len(DEFAULT_MAILBOX_COLORS)],
+                index == 0,
+            )
+        )
+    return tuple(mailboxes)
 
 
 # --- Accès PostgreSQL -------------------------------------------------------------
@@ -156,6 +208,19 @@ def upsert_mailbox(cur, org_id: int, mailbox: Mailbox) -> int:
     return cur.fetchone()[0]
 
 
+def mailbox_owner_org(cur, address: str) -> int | None:
+    """Hôtel (`org_id`) auquel une boîte est **déjà** rattachée, ou `None` si neuve.
+
+    Sert à **refuser** le rattachement d'une boîte qui appartient à un autre
+    hôtel : sans ce contrôle, l'`ON CONFLICT (address) DO UPDATE` de
+    `upsert_mailbox` déplacerait silencieusement la boîte d'une organisation à
+    l'autre.
+    """
+    cur.execute("SELECT org_id FROM mailboxes WHERE address = %s", (address,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool = False) -> None:
     """Pose les identifiants chiffrés d'une boîte.
 
@@ -172,6 +237,23 @@ def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool =
         f"UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s{condition}",
         (token, mailbox_id),
     )
+
+
+def is_hotel_admin(cur, user_id: int) -> bool:
+    """Le compte est-il **déjà** un admin d'hôtel provisionné (marqueur posé) ?
+
+    Sert au **rejeu** du pilote : `grant_hotel_admin` ne doit pas réattribuer les
+    boîtes à un compte déjà en service, sous peine de **rétablir** une boîte que
+    l'opérateur a retirée depuis Pierre. Le marqueur `access_migrated_at` est posé
+    à la **première** attribution : sa présence signe un compte déjà provisionné.
+    """
+    cur.execute(
+        "SELECT org_role, access_migrated_at FROM users WHERE id = %s", (user_id,)
+    )
+    row = cur.fetchone()
+    if row is None:
+        return False
+    return row[0] == access.ORG_ROLE_ADMIN and row[1] is not None
 
 
 def grant_hotel_admin(cur, user_id: int, mailbox_ids: list[int]) -> None:
