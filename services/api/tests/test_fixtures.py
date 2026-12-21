@@ -307,10 +307,15 @@ class FakeAdmin:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, bool]] = []
+        self.listeners: list[int] = []
 
     async def ensure_account(self, address, password, *, description=None, reset_password=True):
         self.calls.append((address, password, reset_password))
         return f"id-{address}"
+
+    async def ensure_submission_listener(self, port=587):
+        self.listeners.append(port)
+        return True
 
 
 @pytest.fixture()
@@ -454,4 +459,45 @@ def test_pilot_provision_preserves_existing_passwords(pilot_env):
         "IS NULL" in sql for sql, _ in cur.queries if sql.startswith("UPDATE mailboxes")
     )
     assert connection.commits == 1
+    # Le relais sortant (587, STARTTLS) est garanti à chaque provisionnement.
+    assert admin.listeners == [587]
     assert journal[-1].startswith("✅")
+
+
+def _admin_with(objects, record):
+    """`StalwartAdmin` dont l'API de gestion est remplacée par des doublures."""
+    from app.services.stalwart_admin import StalwartAdmin
+
+    admin = StalwartAdmin(httpx.AsyncClient(), "recovery", "secret", SESSION_URL)
+
+    async def fake_objects(object_type):
+        assert object_type == "NetworkListener"
+        return objects
+
+    async def fake_call(method, **arguments):
+        record.append((method, arguments))
+        return {}
+
+    admin._objects = fake_objects
+    admin.admin_call = fake_call
+    return admin
+
+
+def test_ensure_submission_listener_creates_on_587():
+    record: list = []
+    admin = _admin_with([{"bind": {"[::]:465": True}}, {"bind": {"[::]:25": True}}], record)
+    assert asyncio.run(admin.ensure_submission_listener()) is True
+    method, arguments = record[-1]
+    assert method == "x:NetworkListener/set"
+    created = arguments["create"]["new"]
+    assert created["bind"] == {"[::]:587": True}
+    assert created["protocol"] == "smtp"
+    assert created["useTls"] is True
+    assert created["implicitTls"] is False
+
+
+def test_ensure_submission_listener_is_idempotent():
+    record: list = []
+    admin = _admin_with([{"bind": {"[::]:587": True}}], record)
+    assert asyncio.run(admin.ensure_submission_listener()) is False
+    assert all(method != "x:NetworkListener/set" for method, _ in record)

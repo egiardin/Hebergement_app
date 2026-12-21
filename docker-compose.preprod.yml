@@ -57,7 +57,10 @@ services:
 
   # Profil **public** : l'API, PostgreSQL et l'administration Stalwart ne sont
   # **pas** publiés sur l'hôte — ils restent sur le réseau interne du projet.
-  # Seul Caddy (80/443) expose la pile ; l'API est jointe via `/api/*`.
+  # Caddy (80/443) expose l'application et le site ; le **courrier** publie en plus
+  # la **réception SMTP** (25) du sous-domaine de recette (les MX de §3 pointent
+  # ici). Le **relais sortant** (587) et l'**administration** Stalwart (8080)
+  # restent **internes** : l'API joint le relais par `stalwart:587`.
   api:
     ports: !override []
     environment:
@@ -81,7 +84,10 @@ services:
       STALWART_ADMIN_URL: http://stalwart:8080/jmap/session
 
   stalwart:
-    ports: !override []
+    # Réception SMTP publique du **sous-domaine de recette** (MX → cette machine).
+    # 587 (relais sortant) et 8080 (administration) restent **internes**.
+    ports: !override
+      - "25:25"
     environment:
       STALWART_PUBLIC_URL: ${PREPROD_APP_URL:-https://app-test.pierre-ai.fr}
       STALWART_RECOVERY_ADMIN: ${PREPROD_STALWART_RECOVERY_ADMIN:?Définir PREPROD_STALWART_RECOVERY_ADMIN pour la préproduction}
