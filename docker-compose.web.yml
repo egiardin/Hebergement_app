@@ -1,0 +1,14 @@
+# Recette locale reproductible : sert le build React (`services/web/dist`) depuis
+# Caddy, **sans modifier `docker-compose.yml`** (protégé par AGENTS.md).
+#
+# À lancer après avoir construit le front :
+#
+#   cd services/web && npm run build && cd ../..
+#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d
+#
+# Le bloc `app.localhost` du Caddyfile sert alors le SPA (`/srv/app`) et garde
+# `/api/*` vers FastAPI. Le volume est **ajouté** à ceux de `docker-compose.yml`.
+services:
+  caddy:
+    volumes:
+      - ./services/web/dist:/srv/app:ro
