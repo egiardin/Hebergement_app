@@ -50,6 +50,7 @@ vi.mock("../auth/AuthProvider.jsx", () => ({
 
 import { api, ApiError } from "../lib/api.js";
 import { MailProvider, useMail } from "./MailProvider.jsx";
+import ComposeWindow from "./ComposeWindow.jsx";
 
 /** Sonde : fenêtres ouvertes, copies récupérables et commandes associées. */
 function Probe() {
@@ -60,6 +61,7 @@ function Probe() {
     resumeDraft,
     openCompose,
     closeCompose,
+    saveCompose,
     sendCompose,
     openReply,
     openForward,
@@ -74,6 +76,9 @@ function Probe() {
       <p data-testid="composes">{String(composes.length)}</p>
       <p data-testid="accounts">{String(accounts.length)}</p>
       <p data-testid="resumables">{String(resumableDrafts.length)}</p>
+      <p data-testid="resumableIds">
+        {resumableDrafts.map((entry) => `${entry.id}:${entry.draftId ?? ""}`).join(",")}
+      </p>
       <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
       <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
       <p data-testid="attachments">
@@ -135,6 +140,16 @@ function Probe() {
       ))}
       {composes.map((compose) => (
         <button
+          key={`save-${compose.id}`}
+          type="button"
+          data-testid={`save-${compose.id}`}
+          onClick={() => saveCompose(compose.id)}
+        >
+          Enregistrer
+        </button>
+      ))}
+      {composes.map((compose) => (
+        <button
           key={`send-${compose.id}`}
           type="button"
           data-testid={`send-${compose.id}`}
@@ -166,6 +181,82 @@ function mailTree(entry = "/messagerie/1/inbox") {
 
 function renderMail(entry = "/messagerie/1/inbox") {
   return render(mailTree(entry));
+}
+
+/**
+ * Sonde de **rédaction** : monte le vrai `ComposeWindow` pour exercer la
+ * synchronisation du corps au démontage (changement de boîte **immédiat**) et
+ * l'affichage des pièces jointes (récupération d'un `.eml`, échec, nouvelle
+ * tentative). Les fenêtres d'une boîte non active sont rangées hors de vue,
+ * comme dans `ComposeDock`.
+ */
+function ComposeHarness() {
+  const { composes, accounts, activeMailboxId, activeThread, openCompose, openForwardAsAttachment, sendCompose } =
+    useMail();
+  const navigate = useNavigate();
+  const visible = composes.filter(
+    (compose) =>
+      activeMailboxId === "all" || Number(compose.mailboxId) === Number(activeMailboxId)
+  );
+  return (
+    <div>
+      <p data-testid="accounts">{String(accounts.length)}</p>
+      <p data-testid="composes">{String(composes.length)}</p>
+      <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
+      <p data-testid="activeMailbox">{String(activeMailboxId)}</p>
+      <p data-testid="threadSubject">{activeThread?.subject || ""}</p>
+      <p data-testid="bodies">{composes.map((entry) => entry.htmlBody || "").join("|")}</p>
+      <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
+      <p data-testid="attachmentStatuses">
+        {composes
+          .flatMap((entry) => entry.attachments || [])
+          .map((file) => `${file.name}:${file.status}`)
+          .join("|")}
+      </p>
+      <button type="button" onClick={() => openCompose()}>
+        Nouveau
+      </button>
+      <button type="button" onClick={() => openForwardAsAttachment()}>
+        Transférer en pièce jointe
+      </button>
+      <button type="button" onClick={() => navigate("/messagerie/1/inbox")}>
+        Boite 1
+      </button>
+      <button type="button" onClick={() => navigate("/messagerie/2/inbox")}>
+        Boite 2
+      </button>
+      {composes.map((compose) => (
+        <button
+          key={`send-${compose.id}`}
+          type="button"
+          data-testid={`send-${compose.id}`}
+          onClick={() => sendCompose(compose.id)}
+        >
+          Envoi sonde
+        </button>
+      ))}
+      {visible.map((compose) => (
+        <ComposeWindow key={compose.id} compose={compose} />
+      ))}
+    </div>
+  );
+}
+
+function composeHarnessTree(entry = "/messagerie/1/inbox") {
+  return (
+    <MemoryRouter initialEntries={[entry]}>
+      <Routes>
+        <Route
+          path="/messagerie/:mailboxId?/:folderId?"
+          element={
+            <MailProvider>
+              <ComposeHarness />
+            </MailProvider>
+          }
+        />
+      </Routes>
+    </MemoryRouter>
+  );
 }
 
 /** Deux boîtes autorisées sur la même organisation. */
@@ -625,5 +716,171 @@ describe("MailProvider — pièces jointes d'un transfert sous le corps", () => 
     const sent = form?.get?.("file");
     expect(sent?.name).toBe("message.eml");
     expect(sent?.type).toBe("message/rfc822");
+  });
+});
+
+describe("MailProvider — correctifs de parcours messagerie Pierre", () => {
+  it("conserve le texte saisi (riche et texte simple) lors d'un changement immédiat de boîte", async () => {
+    apiState.accounts = TWO_BOXES;
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("2"));
+
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+
+    // Mode **riche** : saisie dans l'éditeur, puis changement de boîte **immédiat**,
+    // sans attendre — la fenêtre est rangée hors de vue (démontée).
+    const editor = screen.getByRole("textbox", { name: "Corps du message" });
+    editor.innerHTML = "<p>Bonjour riche boîte 1</p>";
+    fireEvent.input(editor);
+
+    fireEvent.click(screen.getByText("Boite 2"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("2"));
+    // Le corps a été synchronisé **avant le démontage** : rien n'est perdu.
+    await waitFor(() =>
+      expect(screen.getByTestId("bodies").textContent).toContain("Bonjour riche boîte 1")
+    );
+    // L'expéditeur d'origine (boîte 1) est conservé.
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+
+    // Retour dans la boîte 1 : le texte est retrouvé.
+    fireEvent.click(screen.getByText("Boite 1"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("1"));
+    const restored = await screen.findByRole("textbox", { name: "Corps du message" });
+    expect(restored.innerHTML).toContain("Bonjour riche boîte 1");
+
+    // Mode **texte simple** : même parcours sur le `<textarea>`.
+    fireEvent.click(screen.getByRole("button", { name: "Texte simple" }));
+    const area = await screen.findByRole("textbox", {
+      name: "Corps du message en texte simple",
+    });
+    expect(area.value).toContain("Bonjour riche boîte 1");
+    area.value = "Bonjour texte simple boîte 1";
+    fireEvent.input(area);
+
+    fireEvent.click(screen.getByText("Boite 2"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("2"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bodies").textContent).toContain("Bonjour texte simple boîte 1")
+    );
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+
+    fireEvent.click(screen.getByText("Boite 1"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("1"));
+    const areaBack = await screen.findByRole("textbox", {
+      name: "Corps du message en texte simple",
+    });
+    expect(areaBack.value).toBe("Bonjour texte simple boîte 1");
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+  });
+
+  it("met à jour la copie récupérable avec le draft_id confirmé et sérialise fermeture/reprise", async () => {
+    seedDrafts([draft("compose-1", 1, "Brouillon 1"), draft("compose-2", 1, "Brouillon 2")]);
+    // Faux serveur de brouillons : chaque sauvegarde sans `draft_id` crée un
+    // brouillon ; avec `draft_id`, elle **remplace** le brouillon confirmé.
+    const server = { drafts: [], posts: [] };
+    const releases = [];
+    api.post.mockImplementation((path, body) => {
+      if (path !== "/mail/drafts") return Promise.resolve({ states: {}, changed: {} });
+      const id = body.draft_id || `srv-${server.drafts.length + 1}`;
+      if (!body.draft_id) server.drafts.push({ clientKey: body.client_key, id });
+      server.posts.push(body);
+      return new Promise((resolve) => releases.push(() => resolve({ draft_id: id })));
+    });
+
+    renderMail();
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("2"));
+
+    // Fenêtre **fermée pendant la sauvegarde** : la confirmation met quand même à
+    // jour la copie récupérable, sans laisser un brouillon orphelin.
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("close-compose-1"));
+    await waitFor(() => expect(server.posts.length).toBe(1));
+    expect(screen.getByTestId("composes").textContent).toBe("0");
+    releases.shift()();
+    await waitFor(() =>
+      expect(screen.getByTestId("resumableIds").textContent).toContain("compose-1:srv-1")
+    );
+
+    // Fermeture puis **reprise rapide** : la seconde sauvegarde est **sérialisée**.
+    fireEvent.click(screen.getByTestId("resume-compose-2"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("close-compose-2"));
+    await waitFor(() => expect(server.posts.length).toBe(2));
+    fireEvent.click(screen.getByTestId("resume-compose-2"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Seconde sauvegarde pendant que la première est en vol : aucun POST doublé.
+    fireEvent.click(screen.getByTestId("save-compose-2"));
+    expect(server.posts.length).toBe(2);
+
+    // La confirmation libère la seconde, qui transmet l'identifiant confirmé et la
+    // **même** `clientKey` — un seul brouillon reste côté serveur.
+    releases.shift()();
+    await waitFor(() => expect(server.posts.length).toBe(3));
+    expect(server.posts[2].draft_id).toBe("srv-2");
+    expect(server.posts[2].client_key).toBe(server.posts[1].client_key);
+    expect(
+      server.drafts.filter((entry) => entry.clientKey === server.posts[1].client_key)
+    ).toHaveLength(1);
+    releases.shift()();
+  });
+
+  it("bloque l'envoi pendant la récupération du .eml, puis l'envoie avec sa référence", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1");
+    // La réponse source est **volontairement retardée** : on la libère à la main.
+    let releaseSource;
+    api.downloadBlob.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseSource = () =>
+            resolve({
+              blob: new Blob(["From: marc@ex.fr\r\n"], { type: "message/rfc822" }),
+              filename: "message.eml",
+            });
+        })
+    );
+    api.uploadFile.mockResolvedValue({
+      blob_id: "b-eml",
+      name: "message.eml",
+      size: 2048,
+      type: "message/rfc822",
+    });
+
+    render(composeHarnessTree("/messagerie/2/inbox?thread=t1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    fireEvent.click(screen.getByText("Transférer en pièce jointe"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    // Le `.eml` est en cours de récupération : état clair et envoi bloqué.
+    await waitFor(() =>
+      expect(screen.getByTestId("attachmentStatuses").textContent).toBe("message.eml:preparing")
+    );
+    expect(screen.getByText("Récupération…")).toBeTruthy();
+
+    // Tenter d'envoyer pendant l'attente : **aucun** /mail/send.
+    fireEvent.click(screen.getByTestId(/^send-/));
+    await waitFor(() => expect(screen.getByTestId("statuses").textContent).toBe("error"));
+    expect(api.post).not.toHaveBeenCalledWith("/mail/send", expect.anything());
+
+    // La réponse source arrive : le `.eml` est déposé et devient prêt.
+    releaseSource();
+    await waitFor(() =>
+      expect(screen.getByTestId("attachmentStatuses").textContent).toBe("message.eml:done")
+    );
+
+    // L'envoi reprend et contient la référence du `.eml`.
+    fireEvent.click(screen.getByTestId(/^send-/));
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        "/mail/send",
+        expect.objectContaining({ attachment_ids: ["b-eml"] })
+      )
+    );
   });
 });

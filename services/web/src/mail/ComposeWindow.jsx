@@ -262,6 +262,10 @@ export default function ComposeWindow({ compose }) {
   } = useMail();
   const editorRef = useRef(null);
   const textRef = useRef(null);
+  // Dernier corps **canonique** (HTML), tenu à jour à chaque frappe sans jamais
+  // réécrire le DOM : le curseur ne bouge donc pas. Il sert au nettoyage de
+  // démontage, où les `ref` DOM peuvent déjà être détachés.
+  const bodyRef = useRef(compose.htmlBody);
   const fileRef = useRef(null);
   const imageRef = useRef(null);
   const paneRef = useRef(null);
@@ -307,11 +311,27 @@ export default function ComposeWindow({ compose }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compose.id, compose.textMode]);
 
-  /** Corps courant, dans son format canonique HTML. */
-  const readBody = () =>
-    compose.textMode
+  /** Corps courant, dans son format canonique HTML ; mémorisé pour le démontage. */
+  const readBody = () => {
+    const html = compose.textMode
       ? textToHtml(textRef.current?.value ?? "")
       : editorRef.current?.innerHTML ?? "";
+    bodyRef.current = html;
+    return html;
+  };
+
+  // Synchronise le corps avec la composition **avant le démontage** : changer de
+  // boîte range la fenêtre hors de vue sans passer par « Fermer », le texte saisi
+  // serait sinon perdu. On lit `bodyRef` (à jour à chaque frappe) et non le DOM,
+  // car les `ref` peuvent déjà être détachés au moment du nettoyage ; aucune
+  // écriture n'a lieu pendant la frappe, le curseur reste donc stable.
+  useEffect(() => {
+    return () => {
+      const html = bodyRef.current;
+      if (html && html !== compose.htmlBody) updateCompose(compose.id, { htmlBody: html });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Autosauvegarde périodique tant que la fenêtre n'est pas en cours d'envoi.
   useEffect(() => {
@@ -579,6 +599,7 @@ export default function ComposeWindow({ compose }) {
             key="text"
             ref={textRef}
             defaultValue={htmlToText(compose.htmlBody)}
+            onInput={readBody}
             aria-label="Corps du message en texte simple"
             className="scroll-thin min-h-0 flex-1 resize-none px-5 py-4 font-sans text-sm leading-relaxed text-ink outline-none"
           />
@@ -588,6 +609,7 @@ export default function ComposeWindow({ compose }) {
             ref={editorRef}
             contentEditable
             suppressContentEditableWarning
+            onInput={readBody}
             role="textbox"
             aria-multiline="true"
             aria-label="Corps du message"
@@ -603,6 +625,7 @@ export default function ComposeWindow({ compose }) {
           <div className="scroll-thin flex max-h-28 flex-none flex-wrap gap-2 overflow-y-auto border-t border-[#dadce0] bg-white px-5 py-2">
             {compose.attachments.map((file) => {
               const uploading = file.status === "uploading";
+              const preparing = file.status === "preparing";
               const failed = file.status === "error" || file.status === "canceled";
               const ready = !file.status || file.status === "done";
               const kind = ready ? previewKind(file.type) : null;
@@ -624,6 +647,9 @@ export default function ComposeWindow({ compose }) {
                       <span className="flex-none text-forest">incorporée</span>
                     ) : null}
                     {uploading ? <span className="flex-none text-muted">{percent} %</span> : null}
+                    {preparing ? (
+                      <span className="flex-none text-muted">Récupération…</span>
+                    ) : null}
                     {kind ? (
                       <button
                         type="button"

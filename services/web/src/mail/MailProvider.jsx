@@ -169,6 +169,10 @@ function asAttachment(item) {
     blobId: item.blobId,
     cid: item.cid || null,
     inline: Boolean(item.inline),
+    // Pièce « message d'origine » (`.eml`) : la référence du message à récupérer
+    // est conservée le temps du dépôt (état `preparing`), puis devient un
+    // fichier ordinaire. Les pièces ordinaires n'ont pas de `source`.
+    source: item.source || null,
   };
 }
 
@@ -1336,7 +1340,10 @@ export function MailProvider({ children }) {
 
   const removeCompose = useCallback(
     (id) => {
-      saveTrackers.current.delete(id);
+      // Le **suivi de sauvegarde** est conservé : une sauvegarde peut être encore
+      // en vol quand la fenêtre se ferme. Le garder vivant **sérialise** une
+      // fermeture suivie d'une reprise rapide — la seconde sauvegarde attend la
+      // confirmation du `draft_id` de la première au lieu de créer un doublon.
       sendTrackers.current.delete(id);
       replaceComposes(composesRef.current.filter((compose) => compose.id !== id));
     },
@@ -1406,7 +1413,18 @@ export function MailProvider({ children }) {
           const result = await api.post("/mail/drafts", composePayload(compose));
           if (tracker.token !== token) return result.draft_id; // réponse dépassée
           updateCompose(id, { draftId: result.draft_id });
-          if (!composesRef.current.some((item) => item.id === id)) return result.draft_id;
+          const open = composesRef.current.find((item) => item.id === id);
+          // La fenêtre a pu être fermée pendant la requête : la copie
+          // **récupérable** — en mémoire comme dans le stockage local — reçoit
+          // l'identifiant confirmé. Sans lui, une reprise repartirait sur un
+          // nouveau brouillon au lieu de remplacer celui-ci.
+          saveLocalDraft(userId, { ...(open || compose), draftId: result.draft_id });
+          setResumableDrafts((current) =>
+            current.map((entry) =>
+              entry.id === id ? { ...entry, draftId: result.draft_id } : entry
+            )
+          );
+          if (!open) return result.draft_id;
           if (tracker.pending) return run(); // édition pendant l'enregistrement
           updateCompose(id, { status: "saved" });
           return result.draft_id;
@@ -1683,11 +1701,75 @@ export function MailProvider({ children }) {
   );
 
   /**
+   * Ajoute une pièce « message d'origine » **en attente de récupération** :
+   * elle porte sa référence (`source`) et n'est **pas** prête, ce qui **bloque
+   * l'envoi** dès le premier instant et jusqu'à la fin du dépôt du `.eml`.
+   * Renvoie la clé de la pièce (pour la convertir ensuite en fichier réel).
+   */
+  const prepareForwardSource = useCallback(
+    (id, { name, source }) => {
+      const compose = composesRef.current.find((item) => item.id === id);
+      if (!compose) return null;
+      const item = asAttachment({
+        name: name || "message.eml",
+        size: 0,
+        type: "message/rfc822",
+        status: "preparing",
+        source,
+      });
+      updateCompose(id, { attachments: [...(compose.attachments || []), item], error: "" });
+      return item.key;
+    },
+    [updateCompose]
+  );
+
+  /**
+   * Récupère l'octet-source d'un message puis le dépose comme pièce jointe
+   * ordinaire (`blob_id`). Tant que la promesse n'est pas résolue, la pièce
+   * reste en attente et bloque l'envoi ; en cas d'échec elle passe en `error`
+   * avec un message clair, ce qui laisse « Réessayer » (relance via `source`)
+   * ou « Retirer » à la fenêtre de rédaction.
+   */
+  const resolveForwardSource = useCallback(
+    async (id, key, source, name) => {
+      try {
+        const { blob, filename } = await fetchMessageSource(source.messageId, source.mailboxId);
+        const compose = composesRef.current.find((item) => item.id === id);
+        const item = (compose?.attachments || []).find((entry) => entry.key === key);
+        // La pièce a pu être retirée pendant la récupération : on abandonne.
+        if (!item) return null;
+        const fileName = filename || name || "message.eml";
+        const file = new File([blob], fileName, { type: "message/rfc822" });
+        patchAttachment(id, key, {
+          file,
+          name: fileName,
+          size: file.size,
+          type: file.type,
+          // La référence n'est utile que le temps de la récupération.
+          source: null,
+          status: "uploading",
+          progress: 0,
+          error: "",
+        });
+        return startUpload(id, { ...item, file, name: fileName });
+      } catch (failure) {
+        patchAttachment(id, key, {
+          status: "error",
+          error: failure?.detail || "Le message d’origine n’a pas pu être joint.",
+        });
+        return null;
+      }
+    },
+    [patchAttachment, startUpload]
+  );
+
+  /**
    * Transfert **en pièce jointe** (T20) : le message d'origine (`message/rfc822`)
-   * est joint tel quel à une nouvelle composition, sans citation inline. On
-   * récupère l'octet-source par le flux authentifié puis on le dépose comme une
-   * pièce jointe ordinaire : même chemin d'envoi que les autres pièces, aucun
-   * schéma nouveau.
+   * est joint tel quel à une nouvelle composition, sans citation inline. Une
+   * pièce en attente est posée **dès l'ouverture** : elle porte la référence du
+   * message à récupérer et **bloque l'envoi** tant que le `.eml` n'est pas
+   * récupéré puis déposé. On récupère ensuite l'octet-source par le flux
+   * authentifié et on le dépose comme une pièce jointe ordinaire.
    */
   const openForwardAsAttachment = useCallback(
     async (message = null) => {
@@ -1704,16 +1786,20 @@ export function MailProvider({ children }) {
         subject: replySubject(activeThread?.subject, "Fwd"),
         htmlBody: "",
       });
-      try {
-        const { blob, filename } = await fetchMessageSource(target.id, threadMailboxId);
-        const name = filename || "message.eml";
-        addAttachments(id, [new File([blob], name, { type: "message/rfc822" })]);
-      } catch (failure) {
-        setError(failure?.detail || "Le message d’origine n’a pas pu être joint.");
-      }
+      const source = { messageId: target.id, mailboxId: threadMailboxId };
+      const key = prepareForwardSource(id, { name: "message.eml", source });
+      if (key) resolveForwardSource(id, key, source, "message.eml");
       return id;
     },
-    [activeThread, threadMailboxId, openCompose, addAttachments, activeMailboxId, navigate]
+    [
+      activeThread,
+      threadMailboxId,
+      openCompose,
+      activeMailboxId,
+      navigate,
+      prepareForwardSource,
+      resolveForwardSource,
+    ]
   );
 
   /** Interrompt un dépôt en cours ; la pièce reste en place, annulée. */
@@ -1734,11 +1820,18 @@ export function MailProvider({ children }) {
     (id, key) => {
       const compose = composesRef.current.find((item) => item.id === id);
       const item = (compose?.attachments || []).find((entry) => entry.key === key);
-      if (!item?.file) return Promise.resolve(null);
+      if (!item) return Promise.resolve(null);
+      // Pièce « message d'origine » en échec : on relance la **récupération** du
+      // `.eml` (elle n'a pas encore de `File`), puis son dépôt.
+      if (item.source) {
+        patchAttachment(id, key, { status: "preparing", progress: 0, error: "" });
+        return resolveForwardSource(id, key, item.source, item.name);
+      }
+      if (!item.file) return Promise.resolve(null);
       patchAttachment(id, key, { status: "uploading", progress: 0, error: "" });
       return startUpload(id, item);
     },
-    [patchAttachment, startUpload]
+    [patchAttachment, startUpload, resolveForwardSource]
   );
 
   /** Retire une pièce jointe (interrompt le dépôt s'il est encore en cours). */
