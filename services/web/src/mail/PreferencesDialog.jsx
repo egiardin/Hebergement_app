@@ -18,6 +18,10 @@ function AddressForm({ account, onSave }) {
   const [name, setName] = useState(account.display_name || "");
   const [color, setColor] = useState(account.color_tag || "#18181b");
   const [signature, setSignature] = useState(account.signature_html || "");
+  // Photo de signature : réglage **absent** pour un hôtel client (`eligible`
+  // faux) — le champ n'est alors pas rendu du tout.
+  const photoEligible = Boolean(account.signature_photo?.eligible);
+  const [photoId, setPhotoId] = useState(account.signature_photo?.file_id || "");
   const [status, setStatus] = useState("idle");
   const [message, setMessage] = useState("");
 
@@ -26,17 +30,27 @@ function AddressForm({ account, onSave }) {
     setName(account.display_name || "");
     setColor(account.color_tag || "#18181b");
     setSignature(account.signature_html || "");
+    setPhotoId(account.signature_photo?.file_id || "");
     setStatus("idle");
     setMessage("");
-  }, [account.id, account.display_name, account.color_tag, account.signature_html]);
+  }, [
+    account.id,
+    account.display_name,
+    account.color_tag,
+    account.signature_html,
+    account.signature_photo?.file_id,
+  ]);
 
   const currentName = account.display_name || "";
   const currentColor = (account.color_tag || "").toLowerCase();
   const currentSignature = account.signature_html || "";
+  const currentPhotoId = account.signature_photo?.file_id || "";
+  const photoDirty = photoEligible && photoId.trim() !== currentPhotoId;
   const dirty =
     name !== currentName ||
     color.toLowerCase() !== currentColor ||
-    signature !== currentSignature;
+    signature !== currentSignature ||
+    photoDirty;
 
   const save = async (event) => {
     event.preventDefault();
@@ -48,11 +62,15 @@ function AddressForm({ account, onSave }) {
     setStatus("saving");
     setMessage("");
     try {
-      await onSave(account.id, {
+      const values = {
         display_name: name.trim(),
         color_tag: color,
         signature_html: signature,
-      });
+      };
+      // La référence photo n'est envoyée que si elle a changé — une valeur vide
+      // **retire** la photo. On évite ainsi de solliciter Drive inutilement.
+      if (photoDirty) values.signature_photo_file_id = photoId.trim();
+      await onSave(account.id, values);
       setStatus("saved");
     } catch (failure) {
       setStatus("error");
@@ -106,6 +124,48 @@ function AddressForm({ account, onSave }) {
           className="mt-1 w-full rounded-input border border-border-input bg-surface-warm px-3 py-2 text-sm font-normal normal-case tracking-normal text-ink outline-none focus:border-forest"
         />
       </label>
+
+      {photoEligible ? (
+        <div className="mt-3">
+          <span className="block text-[11px] font-bold uppercase tracking-wide text-muted">
+            Photo de signature (référence Drive)
+          </span>
+          <div className="mt-1 flex items-center gap-3">
+            {currentPhotoId ? (
+              <img
+                src={
+                  account.signature_photo?.preview_url ||
+                  `/api/mail/accounts/${account.id}/signature-photo`
+                }
+                alt="Aperçu de la photo de signature"
+                className="h-12 w-12 flex-none rounded-input border border-line bg-surface-warm object-cover"
+              />
+            ) : null}
+            <input
+              value={photoId}
+              onChange={(event) => setPhotoId(event.target.value)}
+              placeholder="Identifiant du fichier Drive"
+              aria-label={`Photo de signature de ${account.address}`}
+              className="min-w-0 flex-1 rounded-input border border-border-input bg-surface-warm px-3 py-2 font-mono text-xs font-normal normal-case tracking-normal text-ink outline-none focus:border-forest"
+            />
+            {photoId ? (
+              <button
+                type="button"
+                onClick={() => setPhotoId("")}
+                className="flex-none rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
+              >
+                Retirer
+              </button>
+            ) : null}
+          </div>
+          <p className="mt-1 text-[11px] text-muted">
+            Fichier PNG ou JPEG du dossier Drive privé de l’organisation. La photo part
+            <span className="font-bold text-ink"> inline </span>
+            dans les messages&nbsp;: le destinataire la voit sans accès au dossier. Laisser vide
+            retire la photo.
+          </p>
+        </div>
+      ) : null}
 
       <div className="mt-3 flex items-center gap-2">
         <button

@@ -46,3 +46,16 @@ DEFAULT_TIMEZONE = os.environ.get("DEFAULT_TIMEZONE", "Europe/Paris")
 # nombre maximal d'événements acceptés par minute et par site (débit borné).
 DASHBOARD_MAX_BATCH = _int_env("DASHBOARD_MAX_BATCH", 50)
 DASHBOARD_RATE_PER_MINUTE = _int_env("DASHBOARD_RATE_PER_MINUTE", 600)
+
+# Photo de signature (Google Drive) — **organisation interne de Pierre**
+# uniquement. L'organisation **éligible** est désignée explicitement par son
+# identifiant (`0` = fonctionnalité absente : aucun réglage n'est exposé). La
+# photo est un fichier d'un **dossier Drive privé dédié**, lu par une **identité
+# de lecture autorisée** sur ce dossier ; l'API résout le fichier par son
+# **identifiant Drive**. Aucune valeur en dur : tout vient de l'environnement
+# (l'identité de lecture — un compte de service — reste un secret d'exécution).
+SIGNATURE_PHOTO_ORG_ID = _int_env("SIGNATURE_PHOTO_ORG_ID", 0)
+SIGNATURE_PHOTO_DRIVE_FOLDER_ID = os.environ.get("SIGNATURE_PHOTO_DRIVE_FOLDER_ID", "")
+SIGNATURE_PHOTO_DRIVE_CREDENTIALS = os.environ.get("SIGNATURE_PHOTO_DRIVE_CREDENTIALS", "")
+# Borne de taille de la photo (l'original déposé dans le dossier privé).
+SIGNATURE_PHOTO_MAX_BYTES = _int_env("SIGNATURE_PHOTO_MAX_BYTES", 2_000_000)

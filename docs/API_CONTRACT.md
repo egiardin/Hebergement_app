@@ -109,7 +109,7 @@ une session d'assistance (JWT d'impersonation) en est **exclue** (403).
 - `PUT /api/admin/users/{user_id}/mailboxes` -> remplace les adresses autorisées d'un compte. Corps : `{ "mailbox_ids": [int] }`. **Liste vide = zéro boîte.** Réponses : `200` `{ "id", "mailbox_ids" }`, `404` compte inconnu, `422` adresse hors organisation.
 - `PUT /api/admin/users/{user_id}/org-role` -> **désigne ou retire** un administrateur d'hôtel (`org_role`). Corps : `{ "org_role": "admin|member" }`. Réponses : `200` `{ "id", "email", "org_id", "org_role" }`, `404` compte inconnu, `422` rôle invalide, **409** si l'on retire le rôle au **dernier** administrateur de l'hôtel (protection contre la suppression du dernier admin).
 
-## 5. Messagerie JMAP Multi-Comptes (Lot 3 — ChatGPT ; permissions — TRAE)
+## 5. Messagerie JMAP Multi-Comptes (Lot 3 — ChatGPT ; permissions & photo de signature — TRAE)
 Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `?mailbox_id=all` (boîte unifiée).
 
 - **Permissions** (exigées à chaque requête) : `mail.read` pour lire (listes, fils,
@@ -126,7 +126,8 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   relu en base à chaque émission).
 
 - `GET /api/mail/accounts`
-  - Réponse 200 : `[{ "id": 1, "address": "contact@hotel-a.fr", "display_name": "Réception", "color_tag": "#18181b", "unread_count": 3, "signature_html": "<p>...</p>", "is_default": true }]`
+  - Réponse 200 : `[{ "id": 1, "address": "contact@hotel-a.fr", "display_name": "Réception", "color_tag": "#18181b", "unread_count": 3, "signature_html": "<p>...</p>", "signature_photo": { "eligible": true, "file_id": "1AbC…", "preview_url": "/api/mail/accounts/1/signature-photo" }, "is_default": true }]`
+  - `signature_photo` : réglage **photo de signature** de l'adresse. `eligible` vaut `true` **uniquement** pour l'organisation interne de Pierre (désignée par configuration serveur) ; sinon `eligible: false`, `file_id: null` et **aucune** `preview_url` — le réglage est **absent** pour un hôtel client. `file_id` est la **référence du fichier Drive** (dossier privé dédié), `preview_url` l'aperçu servi par l'API (jamais l'URL Drive).
 - `GET /api/mail/folders?mailbox_id=1`
   - Réponse 200 : `[{ "id": "inbox_id", "name": "Boîte de réception", "role": "inbox|snoozed|sent|drafts|trash|junk|custom|starred|all-mail|scheduled", "unread_count": 3, "total_count": 42 }]`
   - « En attente » (`role: "snoozed"`) est un **dossier JMAP réel** (rôle standard `snoozed`) créé au premier usage : un fil mis en attente y est rangé et quitte la Réception. Il est absent tant qu'aucun fil n'a été mis en attente.
@@ -179,9 +180,15 @@ Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `
   - **413** si le fichier dépasse `MAIL_MAX_ATTACHMENT_BYTES` (défaut 50 Mo) ; **415** hors multipart ; **422** si le champ `file` est absent ou multiple.
 - `GET /api/mail/attachments/{blob_id}?mailbox_id=1[&inline=1]` -> flux du fichier (`Content-Disposition: inline` et `Content-Type` réel si `inline=1` pour un format de la liste blanche image/PDF/texte, `attachment` sinon) ; **404** si la référence ne concerne pas la boîte.
 - `PATCH /api/mail/accounts/{mailbox_id}/settings`
-  - Body : `{ "display_name": "Direction Hôtel A", "signature_html": "<p>Cordialement...</p>", "color_tag": "#0f766e" }`
+  - Body : `{ "display_name": "Direction Hôtel A", "signature_html": "<p>Cordialement...</p>", "color_tag": "#0f766e", "signature_photo_file_id": "1AbC…" }`
   - Réglages **propres à l'adresse** : modifier une adresse est **sans effet** sur les autres (la signature de `reservation@` ne touche pas `contact@`). `display_name` non vide, `color_tag` au format `#RRGGBB` (sinon **422**). `signature_html` sert de bloc de signature à la rédaction (T10). Réponse **204**.
+  - `signature_photo_file_id` : référence du fichier **Drive** de la photo de signature, réservée à une boîte **éligible** (organisation interne). Une **chaîne vide** retire la photo (`NULL`). Le serveur vérifie que le fichier appartient bien au **dossier privé dédié** et qu'il est **PNG/JPEG** de taille bornée (sinon **422**) ; une organisation non éligible ne peut pas poser de référence (**404**/**422**). Absent du body ⇒ le réglage photo est **laissé inchangé**. Sous `mail.manage`, boîte **revérifiée** dans le périmètre du login (**404** sinon).
   - Les préférences **personnelles** d'affichage (tri de la liste : `standard` / `unread` / `starred`) ne passent pas par l'API : elles sont conservées **côté client, par utilisateur** (T16).
+- `GET /api/mail/accounts/{mailbox_id}/signature-photo` — **aperçu** de la photo de signature (octets lus par l'identité de lecture autorisée). Sert l'aperçu local du navigateur (réglages et rédaction) sans jamais exposer le dossier Drive.
+  - Réponse 200 : flux image (`Content-Type` réel, `Content-Disposition: inline`, `Cache-Control: private, no-store`). **404** si la boîte n'est pas visible dans le périmètre, si l'organisation n'est pas éligible ou si la boîte n'a pas de photo.
+- `POST /api/mail/accounts/{mailbox_id}/signature-photo/prepare` — **prépare** la photo comme image **incorporée** (`inline` + `cid`), **une seule fois par rédaction**. Sous `mail.send` (même droit que l'envoi), boîte **revérifiée** dans le périmètre (**404** sinon).
+  - Réponse 200 : `{ "blob_id": "b1", "cid": "b1", "name": "signature.png", "size": 2048, "type": "image/png" }`. Le client renvoie `blob_id` dans `attachment_ids` **et** `inline_ids`, et insère `cid:<cid>` dans le corps : le destinataire voit alors la photo **par le message**, sans accès au dossier Drive. **404** si l'organisation n'est pas éligible ou si la boîte n'a pas de photo ; erreur Drive traduite en réponse HTTP explicite (le client propose « Réessayer » ou « Envoyer sans photo »).
+  - **Configuration Drive** (aucune valeur en dur, tout par l'environnement ; l'identité de lecture est un **secret d'exécution**) : `SIGNATURE_PHOTO_ORG_ID` (organisation éligible ; `0` ⇒ fonctionnalité absente, réglage non exposé), `SIGNATURE_PHOTO_DRIVE_FOLDER_ID` (dossier privé dédié), `SIGNATURE_PHOTO_DRIVE_CREDENTIALS` (identité de lecture autorisée — compte de service), `SIGNATURE_PHOTO_MAX_BYTES` (borne de taille de l'original).
 - `GET /api/mail/labels?mailbox_id=1` — libellés de la boîte (union des adresses, ids préfixés `"<mailbox_id>:"`, en vue unifiée).
   - Réponse 200 : `[{ "id": "l1", "name": "Clients", "parent_id": null, "color": "#568b47", "unread_count": 2, "total_count": 12 }]`
   - Un libellé est une boîte JMAP sans rôle standard ; `parent_id` porte l'imbrication. La **couleur est déduite du nom** (Stalwart n'en persiste aucune) : stable, jamais modifiable.

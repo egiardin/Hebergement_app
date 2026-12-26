@@ -259,6 +259,8 @@ export default function ComposeWindow({ compose }) {
     cancelAttachment,
     retryAttachment,
     removeAttachment,
+    prepareSignaturePhoto,
+    sendWithoutSignaturePhoto,
   } = useMail();
   const editorRef = useRef(null);
   const textRef = useRef(null);
@@ -345,6 +347,14 @@ export default function ComposeWindow({ compose }) {
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compose.id, compose.status, compose.textMode, saveCompose, updateCompose]);
+
+  // Photo de signature : dès qu'une composition attend sa préparation, on la
+  // lance **une seule fois** (le fournisseur absorbe les appels concurrents).
+  useEffect(() => {
+    const photo = compose.signaturePhoto;
+    if (photo?.status === "preparing" && !photo.cid) prepareSignaturePhoto(compose.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compose.id, compose.signaturePhoto?.status, compose.signaturePhoto?.cid]);
 
   const onSend = async () => {
     updateCompose(compose.id, { htmlBody: readBody() });
@@ -930,6 +940,32 @@ export default function ComposeWindow({ compose }) {
             >
               Revérifier l’envoi
             </button>
+          ) : null}
+          {compose.signaturePhoto?.status === "preparing" ? (
+            <span className="flex items-center gap-1">
+              <Icon.Clock size={12} /> Préparation de la photo de signature…
+            </span>
+          ) : null}
+          {compose.signaturePhoto?.status === "error" ? (
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="text-[#b45309]">
+                {compose.signaturePhoto.error || "La photo de signature n’a pas pu être préparée."}
+              </span>
+              <button
+                type="button"
+                onClick={() => prepareSignaturePhoto(compose.id)}
+                className="font-bold text-forest hover:underline"
+              >
+                Réessayer
+              </button>
+              <button
+                type="button"
+                onClick={() => sendWithoutSignaturePhoto(compose.id)}
+                className="font-bold text-forest hover:underline"
+              >
+                Envoyer sans photo
+              </button>
+            </span>
           ) : null}
         </span>
       </footer>

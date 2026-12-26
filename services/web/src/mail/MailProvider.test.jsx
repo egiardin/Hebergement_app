@@ -82,6 +82,15 @@ function Probe() {
       </p>
       <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
       <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
+      <p data-testid="photoStatuses">
+        {composes
+          .map((entry) =>
+            entry.signaturePhoto
+              ? `${entry.signaturePhoto.status}:${entry.signaturePhoto.cid ?? ""}`
+              : "-"
+          )
+          .join(",")}
+      </p>
       <p data-testid="attachmentStatuses">
         {composes
           .flatMap((entry) => entry.attachments || [])
@@ -218,8 +227,17 @@ function renderMail(entry = "/messagerie/1/inbox") {
  * comme dans `ComposeDock`.
  */
 function ComposeHarness() {
-  const { composes, accounts, activeMailboxId, activeThread, openCompose, openForwardAsAttachment, sendCompose } =
-    useMail();
+  const {
+    composes,
+    accounts,
+    resumableDrafts,
+    resumeDraft,
+    activeMailboxId,
+    activeThread,
+    openCompose,
+    openForwardAsAttachment,
+    sendCompose,
+  } = useMail();
   const navigate = useNavigate();
   const visible = composes.filter(
     (compose) =>
@@ -229,11 +247,21 @@ function ComposeHarness() {
     <div>
       <p data-testid="accounts">{String(accounts.length)}</p>
       <p data-testid="composes">{String(composes.length)}</p>
+      <p data-testid="resumables">{String(resumableDrafts.length)}</p>
       <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
       <p data-testid="activeMailbox">{String(activeMailboxId)}</p>
       <p data-testid="threadSubject">{activeThread?.subject || ""}</p>
       <p data-testid="bodies">{composes.map((entry) => entry.htmlBody || "").join("|")}</p>
       <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
+      <p data-testid="photoStatuses">
+        {composes
+          .map((entry) =>
+            entry.signaturePhoto
+              ? `${entry.signaturePhoto.status}:${entry.signaturePhoto.cid ?? ""}`
+              : "-"
+          )
+          .join(",")}
+      </p>
       <p data-testid="attachmentStatuses">
         {composes
           .flatMap((entry) => entry.attachments || [])
@@ -252,6 +280,16 @@ function ComposeHarness() {
       <button type="button" onClick={() => navigate("/messagerie/2/inbox")}>
         Boite 2
       </button>
+      {resumableDrafts.map((entry) => (
+        <button
+          key={`resume-${entry.id}`}
+          type="button"
+          data-testid={`resume-${entry.id}`}
+          onClick={() => resumeDraft(entry.id)}
+        >
+          {entry.subject}
+        </button>
+      ))}
       {composes.map((compose) => (
         <button
           key={`send-${compose.id}`}
@@ -1134,3 +1172,306 @@ describe("MailProvider — correctifs de parcours messagerie Pierre", () => {
     );
   });
 });
+
+/** Chemin de préparation d'une photo de signature (fin d'URL stable). */
+const PREPARE_PHOTO = /\/signature-photo\/prepare$/;
+
+/** Trois boîtes internes distinctes, chacune avec sa signature et sa photo Drive. */
+const PHOTO_BOXES = [
+  {
+    id: 1,
+    address: "dany@hotel-a.localhost",
+    is_default: true,
+    signature_html: "<strong>Dany</strong>",
+    signature_photo: { eligible: true, file_id: "drive-dany" },
+  },
+  {
+    id: 2,
+    address: "ilyas@hotel-a.localhost",
+    signature_html: "<strong>Ilyas</strong>",
+    signature_photo: { eligible: true, file_id: "drive-ilyas" },
+  },
+  {
+    id: 3,
+    address: "enzo@hotel-a.localhost",
+    signature_html: "<strong>Enzo</strong>",
+    signature_photo: { eligible: true, file_id: "drive-enzo" },
+  },
+];
+
+/** Dernier corps HTML posé par la sonde `Probe` (marqueur photo compris). */
+function lastProbeHtml() {
+  const nodes = screen.getAllByTestId(/^compose-/);
+  return nodes[nodes.length - 1].getAttribute("data-html") || "";
+}
+
+describe("MailProvider — photo de signature par boîte", () => {
+  it("pose la signature et l'aperçu photo de la boîte éligible, jamais ceux d'une autre boîte", async () => {
+    apiState.accounts = PHOTO_BOXES;
+    const view = renderMail("/messagerie/1/inbox");
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("3"));
+
+    // Boîte de Dany : son texte et son aperçu photo, préparé en attente.
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(lastProbeHtml()).toContain("data-signature-photo");
+    expect(lastProbeHtml()).toContain("/api/mail/accounts/1/signature-photo");
+    expect(lastProbeHtml()).toContain("Dany");
+    expect(screen.getByTestId("photoStatuses").textContent).toBe("preparing:");
+
+    // Boîte d'Enzo : sa propre signature et son propre aperçu, sans trace de Dany.
+    view.unmount();
+    renderMail("/messagerie/3/inbox");
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("3"));
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(lastProbeHtml()).toContain("/api/mail/accounts/3/signature-photo");
+    expect(lastProbeHtml()).toContain("Enzo");
+    expect(lastProbeHtml()).not.toContain("/api/mail/accounts/1/signature-photo");
+  });
+
+  it("n'ajoute ni aperçu ni état photo pour une boîte non éligible (hôtel client)", async () => {
+    apiState.accounts = [
+      {
+        id: 1,
+        address: "contact@client.localhost",
+        is_default: true,
+        signature_html: "<strong>Réception</strong>",
+        // Organisation cliente : la photo de signature n'est pas ouverte.
+        signature_photo: { eligible: false },
+      },
+    ];
+    const prepares = [];
+    api.post.mockImplementation((path) => {
+      if (PREPARE_PHOTO.test(path)) {
+        prepares.push(path);
+        return Promise.resolve({});
+      }
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("1"));
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Le texte de signature reste, mais aucune image n'est injectée…
+    expect(screen.getByTestId("bodies").textContent).toContain("Réception");
+    expect(screen.getByTestId("bodies").textContent).not.toContain("data-signature-photo");
+    expect(screen.getByTestId("photoStatuses").textContent).toBe("-");
+    // …et aucune préparation n'est déclenchée côté serveur.
+    expect(prepares).toHaveLength(0);
+  });
+
+  it("prépare la photo une seule fois par rédaction et l'envoie inline sous sa référence cid:", async () => {
+    apiState.accounts = PHOTO_BOXES;
+    let prepares = 0;
+    api.post.mockImplementation((path) => {
+      if (PREPARE_PHOTO.test(path)) {
+        prepares += 1;
+        return Promise.resolve({
+          cid: "cid-1",
+          blob_id: "b-photo",
+          name: "signature.png",
+          size: 1024,
+          type: "image/png",
+        });
+      }
+      if (path === "/mail/send") return Promise.resolve({ status: "sent" });
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("3"));
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // La préparation aboutit : l'attente disparaît, un seul appel au serveur.
+    await waitFor(() => expect(prepares).toBe(1));
+    await waitFor(() =>
+      expect(screen.queryByText(/Préparation de la photo de signature/)).toBeNull()
+    );
+    expect(prepares).toBe(1);
+
+    // Envoi : le corps porte la référence `cid:` durable ; la photo voyage inline.
+    fireEvent.click(screen.getByTestId(/^send-/));
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        "/mail/send",
+        expect.objectContaining({
+          attachment_ids: ["b-photo"],
+          inline_ids: ["b-photo"],
+        })
+      )
+    );
+    const payload = api.post.mock.calls.find(([path]) => path === "/mail/send")[1];
+    expect(payload.html_body).toContain("cid:cid-1");
+    expect(payload.html_body).toContain("Dany");
+    // L'URL d'aperçu locale n'est jamais transmise au destinataire.
+    expect(payload.html_body).not.toContain("/api/mail/accounts/1/signature-photo");
+  });
+
+  it("reprend un brouillon photo sans doubler la signature ni le dépôt", async () => {
+    apiState.accounts = [PHOTO_BOXES[0]];
+    seedDrafts([
+      draft(
+        "compose-1",
+        1,
+        "Brouillon photo",
+        '<p>Bonjour</p><div class="pw-signature"><img data-signature-photo="1"' +
+          ' src="/api/mail/accounts/1/signature-photo" alt="Photo de signature">' +
+          "<strong>Dany</strong></div>"
+      ),
+    ]);
+    let prepares = 0;
+    api.post.mockImplementation((path) => {
+      if (PREPARE_PHOTO.test(path)) {
+        prepares += 1;
+        return Promise.resolve({
+          cid: "cid-1",
+          blob_id: "b-photo",
+          name: "signature.png",
+          size: 1024,
+          type: "image/png",
+        });
+      }
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Le corps repris garde **une seule** image de signature : pas de doublon.
+    const body = screen.getByTestId("bodies").textContent;
+    expect(body.match(/data-signature-photo/g) || []).toHaveLength(1);
+    expect(body).toContain("Dany");
+    expect(body).toContain("Bonjour");
+    // Le dépôt est relancé une seule fois pour cette reprise.
+    await waitFor(() => expect(prepares).toBe(1));
+  });
+
+  it("conserve la photo préparée lors d'un changement rapide de boîte", async () => {
+    apiState.accounts = [PHOTO_BOXES[0], PHOTO_BOXES[1]];
+    const prepareCalls = [];
+    api.post.mockImplementation((path) => {
+      const match = /\/mail\/accounts\/(\d+)\/signature-photo\/prepare$/.exec(path);
+      if (match) {
+        prepareCalls.push(match[1]);
+        return Promise.resolve({
+          cid: `cid-${match[1]}`,
+          blob_id: `b-${match[1]}`,
+          name: "signature.png",
+          size: 1024,
+          type: "image/png",
+        });
+      }
+      if (path === "/mail/send") return Promise.resolve({ status: "sent" });
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("2"));
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await waitFor(() => expect(prepareCalls).toEqual(["1"]));
+
+    // Changement immédiat : la rédaction de la boîte 1 est rangée hors de vue.
+    fireEvent.click(screen.getByText("Boite 2"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("2"));
+    expect(screen.getByTestId("composes").textContent).toBe("1");
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+
+    // Nouvelle rédaction dans la boîte 2 : sa **propre** photo est préparée.
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("2"));
+    await waitFor(() => expect(prepareCalls).toEqual(["1", "2"]));
+
+    // Retour boîte 1 : la composition d'origine et sa photo sont intactes,
+    // sans nouvelle préparation (le résultat est conservé en mémoire).
+    fireEvent.click(screen.getByText("Boite 1"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("1"));
+    expect(screen.getByTestId("bodies").textContent).toContain(
+      "/api/mail/accounts/1/signature-photo"
+    );
+    expect(prepareCalls.filter((id) => id === "1")).toHaveLength(1);
+  });
+});
+
+describe("MailProvider — photo de signature indisponible (Drive en panne)", () => {
+  /** Préparation pilotable : `driveDown` fait échouer le prochain appel. */
+  function driveThatFailsOnce() {
+    const state = { down: true, prepares: 0 };
+    api.post.mockImplementation((path) => {
+      if (PREPARE_PHOTO.test(path)) {
+        state.prepares += 1;
+        if (state.down) return Promise.reject(new ApiError(502, "Drive indisponible"));
+        return Promise.resolve({
+          cid: "cid-1",
+          blob_id: "b-photo",
+          name: "signature.png",
+          size: 1024,
+          type: "image/png",
+        });
+      }
+      if (path === "/mail/send") return Promise.resolve({ status: "sent" });
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+    return state;
+  }
+
+  it("signale l'échec, relance sur « Réessayer » et envoie alors avec la photo", async () => {
+    apiState.accounts = [PHOTO_BOXES[0]];
+    const drive = driveThatFailsOnce();
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("1"));
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Échec clair : message + deux issues proposées.
+    await screen.findByText("Drive indisponible");
+    expect(screen.getByText("Réessayer")).toBeTruthy();
+    expect(screen.getByText("Envoyer sans photo")).toBeTruthy();
+
+    // Drive revient : « Réessayer » relance une préparation et aboutit.
+    drive.down = false;
+    fireEvent.click(screen.getByText("Réessayer"));
+    await waitFor(() =>
+      expect(screen.queryByText(/Préparation de la photo de signature/)).toBeNull()
+    );
+    expect(screen.queryByText("Réessayer")).toBeNull();
+
+    fireEvent.click(screen.getByTestId(/^send-/));
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        "/mail/send",
+        expect.objectContaining({ attachment_ids: ["b-photo"], inline_ids: ["b-photo"] })
+      )
+    );
+    const payload = api.post.mock.calls.find(([path]) => path === "/mail/send")[1];
+    expect(payload.html_body).toContain("cid:cid-1");
+  });
+
+  it("« Envoyer sans photo » retire l'image et conserve le texte de signature", async () => {
+    apiState.accounts = [PHOTO_BOXES[0]];
+    driveThatFailsOnce();
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("1"));
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await screen.findByText("Drive indisponible");
+
+    fireEvent.click(screen.getByText("Envoyer sans photo"));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/mail/send", expect.anything()));
+    const payload = api.post.mock.calls.find(([path]) => path === "/mail/send")[1];
+    // L'image part sans photo, mais le texte de signature est préservé.
+    expect(payload.html_body).not.toContain("data-signature-photo");
+    expect(payload.html_body).toContain("Dany");
+    expect(payload.attachment_ids).toEqual([]);
+    expect(payload.inline_ids).toEqual([]);
+  });
+});
+
