@@ -262,6 +262,10 @@ export default function ComposeWindow({ compose }) {
   } = useMail();
   const editorRef = useRef(null);
   const textRef = useRef(null);
+  // Dernier corps **canonique** (HTML), tenu à jour à chaque frappe sans jamais
+  // réécrire le DOM : le curseur ne bouge donc pas. Il sert au nettoyage de
+  // démontage, où les `ref` DOM peuvent déjà être détachés.
+  const bodyRef = useRef(compose.htmlBody);
   const fileRef = useRef(null);
   const imageRef = useRef(null);
   const paneRef = useRef(null);
@@ -307,11 +311,27 @@ export default function ComposeWindow({ compose }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compose.id, compose.textMode]);
 
-  /** Corps courant, dans son format canonique HTML. */
-  const readBody = () =>
-    compose.textMode
+  /** Corps courant, dans son format canonique HTML ; mémorisé pour le démontage. */
+  const readBody = () => {
+    const html = compose.textMode
       ? textToHtml(textRef.current?.value ?? "")
       : editorRef.current?.innerHTML ?? "";
+    bodyRef.current = html;
+    return html;
+  };
+
+  // Synchronise le corps avec la composition **avant le démontage** : changer de
+  // boîte range la fenêtre hors de vue sans passer par « Fermer », le texte saisi
+  // serait sinon perdu. On lit `bodyRef` (à jour à chaque frappe) et non le DOM,
+  // car les `ref` peuvent déjà être détachés au moment du nettoyage ; aucune
+  // écriture n'a lieu pendant la frappe, le curseur reste donc stable.
+  useEffect(() => {
+    return () => {
+      const html = bodyRef.current;
+      if (html && html !== compose.htmlBody) updateCompose(compose.id, { htmlBody: html });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Autosauvegarde périodique tant que la fenêtre n'est pas en cours d'envoi.
   useEffect(() => {
@@ -473,8 +493,6 @@ export default function ComposeWindow({ compose }) {
   }
 
   const sending = compose.status === "sending";
-  const senderKnown = accounts.some((box) => box.id === compose.mailboxId);
-  const canChangeSender = compose.mode === "new";
 
   return (
     <div
@@ -532,28 +550,6 @@ export default function ComposeWindow({ compose }) {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <label
-          data-compose-field
-          className="flex items-center gap-3 border-b border-[#dadce0] px-5 py-2.5"
-        >
-          <span className="w-[42px] flex-none text-sm text-[#5f6368]">De</span>
-          <select
-            value={senderKnown ? compose.mailboxId : ""}
-            disabled={!canChangeSender}
-            onChange={(event) =>
-              updateCompose(compose.id, { mailboxId: Number(event.target.value) })
-            }
-            title={canChangeSender ? "Adresse d’expédition" : "Expéditeur imposé par la conversation"}
-            className="min-w-0 flex-1 truncate bg-transparent text-sm text-[#202124] outline-none disabled:text-[#9aa0a6]"
-          >
-            {!senderKnown ? <option value="">Adresse d’expédition indisponible</option> : null}
-            {accounts.map((box) => (
-              <option key={box.id} value={box.id}>
-                {box.display_name ? `${box.display_name} <${box.address}>` : box.address}
-              </option>
-            ))}
-          </select>
-        </label>
         <RecipientField
           label="À"
           value={compose.to}
@@ -598,10 +594,38 @@ export default function ComposeWindow({ compose }) {
           placeholder="Objet du message"
         />
 
+        {compose.textMode ? (
+          <textarea
+            key="text"
+            ref={textRef}
+            defaultValue={htmlToText(compose.htmlBody)}
+            onInput={readBody}
+            aria-label="Corps du message en texte simple"
+            className="scroll-thin min-h-0 flex-1 resize-none px-5 py-4 font-sans text-sm leading-relaxed text-ink outline-none"
+          />
+        ) : (
+          <div
+            key="html"
+            ref={editorRef}
+            contentEditable
+            suppressContentEditableWarning
+            onInput={readBody}
+            role="textbox"
+            aria-multiline="true"
+            aria-label="Corps du message"
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
+          />
+        )}
+
+        {/* Pièces jointes sous le corps et le message cité, juste au-dessus de la
+            barre de mise en forme : la liste reste visible pendant que le corps
+            défile (ordinateur et mobile), pour le nouveau message comme pour les
+            deux transferts. */}
         {compose.attachments?.length ? (
-          <div className="flex flex-wrap gap-2 px-5 pb-2 pt-2">
+          <div className="scroll-thin flex max-h-28 flex-none flex-wrap gap-2 overflow-y-auto border-t border-[#dadce0] bg-white px-5 py-2">
             {compose.attachments.map((file) => {
               const uploading = file.status === "uploading";
+              const preparing = file.status === "preparing";
               const failed = file.status === "error" || file.status === "canceled";
               const ready = !file.status || file.status === "done";
               const kind = ready ? previewKind(file.type) : null;
@@ -623,6 +647,9 @@ export default function ComposeWindow({ compose }) {
                       <span className="flex-none text-forest">incorporée</span>
                     ) : null}
                     {uploading ? <span className="flex-none text-muted">{percent} %</span> : null}
+                    {preparing ? (
+                      <span className="flex-none text-muted">Récupération…</span>
+                    ) : null}
                     {kind ? (
                       <button
                         type="button"
@@ -674,27 +701,6 @@ export default function ComposeWindow({ compose }) {
             })}
           </div>
         ) : null}
-
-        {compose.textMode ? (
-          <textarea
-            key="text"
-            ref={textRef}
-            defaultValue={htmlToText(compose.htmlBody)}
-            aria-label="Corps du message en texte simple"
-            className="scroll-thin min-h-0 flex-1 resize-none px-5 py-4 font-sans text-sm leading-relaxed text-ink outline-none"
-          />
-        ) : (
-          <div
-            key="html"
-            ref={editorRef}
-            contentEditable
-            suppressContentEditableWarning
-            role="textbox"
-            aria-multiline="true"
-            aria-label="Corps du message"
-            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
-          />
-        )}
       </div>
 
       <footer className="flex flex-col gap-2 border-t border-[#dadce0] px-3 pb-3 pt-2">

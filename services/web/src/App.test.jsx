@@ -72,8 +72,8 @@ describe("App — droits renvoyés par le serveur pilotent le menu et les routes
 
     expect(await screen.findByText("page-messagerie")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Messagerie" })).toBeTruthy();
-    // Le Dashboard n'est pas un droit de cette personne : il n'apparaît pas.
-    expect(screen.queryByRole("link", { name: "Dashboard" })).toBeNull();
+    // Le Tableau de bord n'est pas un droit de cette personne : il n'apparaît pas.
+    expect(screen.queryByRole("link", { name: "Tableau de bord" })).toBeNull();
   });
 
   it("refuse une URL directe d'un module non autorisé et renvoie vers la page d'arrivée", async () => {

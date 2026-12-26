@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "../components/Icon.jsx";
 import { api } from "../lib/api.js";
 import { useFocusScope } from "../lib/focus.js";
+import { folderLabel } from "./FolderList.jsx";
 import {
   ACTION_TYPES,
   BLOCK_SCOPES,
@@ -107,7 +108,7 @@ function ActionRow({ action, folders, onPatch, onRemove, canRemove }) {
           <option value="">Choisir un dossier…</option>
           {folders.map((folder) => (
             <option key={folder.id} value={folder.id}>
-              {folder.name}
+              {folderLabel(folder)}
             </option>
           ))}
         </select>

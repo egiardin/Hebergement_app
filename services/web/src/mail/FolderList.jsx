@@ -17,15 +17,30 @@ const ROLE_ICON = {
   archive: Icon.Archive,
 };
 
-const ROLE_LABEL = {
+/**
+ * Libellés français des dossiers **par rôle JMAP** : quel que soit le nom
+ * renvoyé par le serveur (souvent l'anglais), un dossier de rôle connu porte
+ * toujours son libellé français. Un dossier `custom` ou inconnu garde le nom
+ * personnalisé par l'utilisateur, tel quel.
+ */
+export const ROLE_LABEL = {
+  inbox: "Boîte de réception",
+  sent: "Envoyés",
+  drafts: "Brouillons",
+  trash: "Corbeille",
   snoozed: "En attente",
   junk: "Indésirables",
   archive: "Archives",
 };
 
+/** Libellé affichable d'un dossier : rôle connu → français, sinon nom serveur. */
+export function folderLabel(folder) {
+  return ROLE_LABEL[folder?.role] || folder?.name || "";
+}
+
 function FolderButton({ folder, active, onSelect }) {
   const Component = ROLE_ICON[folder.role] || Icon.Archive;
-  const label = ROLE_LABEL[folder.role] || folder.name;
+  const label = folderLabel(folder);
   return (
     <button
       type="button"

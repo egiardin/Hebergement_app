@@ -413,7 +413,7 @@ export default function DashboardPage() {
       <header className="flex flex-wrap items-center gap-x-4 gap-y-3 border-b border-line bg-white px-6 py-4">
         <div className="min-w-0">
           <h1 className="truncate text-lg font-extrabold tracking-[-0.03em] text-ink">
-            {summary?.scope.hotel || user?.org_name || "Dashboard"}
+            {summary?.scope.hotel || user?.org_name || "Tableau de bord"}
           </h1>
           <p className="text-xs text-muted">Activité du site et services IA.</p>
         </div>
@@ -485,7 +485,7 @@ function PeriodSelector({ value, onChange }) {
   return (
     <div
       role="group"
-      aria-label="Période du Dashboard"
+      aria-label="Période du Tableau de bord"
       className="flex items-center gap-1 rounded-full border border-line bg-cream p-1"
     >
       {PERIODS.map((item) => {
@@ -524,7 +524,7 @@ function GlobalError({ error, onRetry }) {
   const message =
     error?.status === 400
       ? "Choisis un hôtel pour afficher son activité."
-      : error?.detail || "Le résumé du Dashboard n'a pas pu être chargé.";
+      : error?.detail || "Le résumé du Tableau de bord n'a pas pu être chargé.";
   return (
     <div
       role="alert"
