@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 
 /**
  * Tests — cycle de vie des **copies locales de brouillons**.
@@ -18,7 +18,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
  * copies récupérables et les commandes « Reprendre » / « Fermer ».
  */
 const { apiState, auth } = vi.hoisted(() => ({
-  apiState: { accounts: [], failWith: null },
+  apiState: { accounts: [], failWith: null, thread: null },
   auth: { user: { id: 3, org_id: 1, org_name: "Hôtel A" }, refreshUser: null },
 }));
 
@@ -53,15 +53,45 @@ import { MailProvider, useMail } from "./MailProvider.jsx";
 
 /** Sonde : fenêtres ouvertes, copies récupérables et commandes associées. */
 function Probe() {
-  const { composes, accounts, resumableDrafts, resumeDraft, openCompose, closeCompose } =
-    useMail();
+  const {
+    composes,
+    accounts,
+    resumableDrafts,
+    resumeDraft,
+    openCompose,
+    closeCompose,
+    sendCompose,
+    openReply,
+    openForward,
+    activeThread,
+    activeMailboxId,
+    error,
+  } = useMail();
+  const navigate = useNavigate();
   return (
     <div>
       <p data-testid="composes">{String(composes.length)}</p>
       <p data-testid="accounts">{String(accounts.length)}</p>
       <p data-testid="resumables">{String(resumableDrafts.length)}</p>
+      <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
+      <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
+      <p data-testid="activeMailbox">{String(activeMailboxId)}</p>
+      <p data-testid="threadSubject">{activeThread?.subject || ""}</p>
+      <p data-testid="error">{error}</p>
       <button type="button" onClick={() => openCompose()}>
         Nouveau
+      </button>
+      <button type="button" onClick={() => openReply()}>
+        Répondre
+      </button>
+      <button type="button" onClick={() => openForward()}>
+        Transférer
+      </button>
+      <button type="button" onClick={() => navigate("/messagerie/1/inbox")}>
+        Aller boîte 1
+      </button>
+      <button type="button" onClick={() => navigate("/messagerie/2/inbox")}>
+        Aller boîte 2
       </button>
       {resumableDrafts.map((entry) => (
         <button
@@ -88,6 +118,16 @@ function Probe() {
           Fermer
         </button>
       ))}
+      {composes.map((compose) => (
+        <button
+          key={`send-${compose.id}`}
+          type="button"
+          data-testid={`send-${compose.id}`}
+          onClick={() => sendCompose(compose.id)}
+        >
+          Envoyer
+        </button>
+      ))}
     </div>
   );
 }
@@ -111,6 +151,32 @@ function mailTree(entry = "/messagerie/1/inbox") {
 
 function renderMail(entry = "/messagerie/1/inbox") {
   return render(mailTree(entry));
+}
+
+/** Deux boîtes autorisées sur la même organisation. */
+const TWO_BOXES = [
+  { id: 1, address: "contact@hotel-a.localhost", is_default: true },
+  { id: 2, address: "reservation@hotel-a.localhost" },
+];
+
+/** Fil minimal reçu du serveur, avec un message à qui répondre/transférer. */
+function threadDetail(threadId = "t1", subject = "Réservation groupe") {
+  return {
+    thread_id: threadId,
+    subject,
+    messages: [
+      {
+        id: "m1",
+        from: { name: "Marc", email: "marc@ex.fr" },
+        to: [{ name: "Hôtel", email: "contact@hotel-a.localhost" }],
+        cc: [],
+        date: "2026-12-07T10:15:00Z",
+        html_body: "<p>Bonjour</p>",
+        text_body: "Bonjour",
+        attachments: [],
+      },
+    ],
+  };
 }
 
 const DRAFT_STORE_KEY = "pierre.workspace.drafts";
@@ -152,6 +218,7 @@ beforeEach(() => {
   vi.stubGlobal("localStorage", fakeStorage());
   apiState.accounts = [{ id: 1, address: "contact@hotel-a.localhost", is_default: true }];
   apiState.failWith = null;
+  apiState.thread = null;
   auth.user = { id: 3, org_id: 1, org_name: "Hôtel A" };
   auth.refreshUser = vi.fn(() => Promise.resolve(auth.user));
 
@@ -161,6 +228,7 @@ beforeEach(() => {
       return Promise.resolve(apiState.accounts);
     }
     if (path.startsWith("/mail/folders")) return Promise.resolve([]);
+    if (path.startsWith("/mail/threads/")) return Promise.resolve(apiState.thread);
     if (path.startsWith("/mail/threads")) return Promise.resolve({ total: 0, items: [] });
     if (path.startsWith("/mail/scheduled")) return Promise.resolve({ items: [] });
     return Promise.resolve(null);
@@ -283,6 +351,110 @@ describe("MailProvider — reprise des brouillons sur demande", () => {
     // La copie du premier compte n'est ni reprise ni purgée par le second.
     const store = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
     expect(store["3"]["compose-1"]).toBeTruthy();
+  });
+});
+
+describe("MailProvider — expéditeur fixé à la boîte de rédaction", () => {
+  it("fixe mailboxId à la boîte active pour un nouveau message", async () => {
+    apiState.accounts = TWO_BOXES;
+    renderMail("/messagerie/2/inbox");
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("2"));
+
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("2");
+  });
+
+  it("range la rédaction d'une autre boîte hors de vue sans perdre le texte", async () => {
+    apiState.accounts = TWO_BOXES;
+    renderMail("/messagerie/1/inbox");
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("2"));
+
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("mailboxIds").textContent).toBe("1"));
+
+    // Passage à l'autre boîte : la rédaction de la boîte 1 est conservée telle quelle.
+    fireEvent.click(screen.getByText("Aller boîte 2"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("2"));
+    expect(screen.getByTestId("composes").textContent).toBe("1");
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+
+    // Retour dans la boîte 1 : la rédaction d'origine est toujours là.
+    fireEvent.click(screen.getByText("Aller boîte 1"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("1"));
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+  });
+
+  it("invite à choisir une boîte au lieu de replier silencieusement sur accounts[0]", async () => {
+    apiState.accounts = TWO_BOXES;
+    renderMail("/messagerie/all/inbox");
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("2"));
+
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() =>
+      expect(screen.getByTestId("error").textContent).toMatch(/Choisis une boîte/)
+    );
+    expect(screen.getByTestId("composes").textContent).toBe("0");
+  });
+
+  it("rattache une réponse à la boîte du fil en mono-boîte", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1");
+    renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    fireEvent.click(screen.getByText("Répondre"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("2");
+  });
+
+  it("ouvre la boîte propriétaire du fil pour répondre depuis la vue agrégée", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("1:t1");
+    renderMail("/messagerie/all/inbox?thread=1:t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    fireEvent.click(screen.getByText("Répondre"));
+    await waitFor(() => expect(screen.getByTestId("activeMailbox").textContent).toBe("1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("1");
+  });
+
+  it("rattache un transfert à la boîte du fil", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1");
+    renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    fireEvent.click(screen.getByText("Transférer"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("2");
+  });
+
+  it("conserve le message quand le serveur refuse l'envoi (compte en lecture seule)", async () => {
+    apiState.accounts = TWO_BOXES;
+    renderMail("/messagerie/1/inbox");
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("2"));
+
+    fireEvent.click(screen.getByText("Nouveau"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Le contrôle serveur de `mail.send` refuse : le message reste pour reprise.
+    api.post.mockImplementation((path) => {
+      if (path === "/mail/send") {
+        return Promise.reject(new ApiError(403, "Ton accès ne couvre pas cette fonction."));
+      }
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+    fireEvent.click(screen.getByTestId(/^send-/));
+    await waitFor(() => expect(screen.getByTestId("statuses").textContent).toBe("error"));
+    expect(screen.getByTestId("composes").textContent).toBe("1");
   });
 });
 

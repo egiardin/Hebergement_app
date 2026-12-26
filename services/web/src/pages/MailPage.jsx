@@ -16,11 +16,18 @@ import ComposeWindow from "../mail/ComposeWindow.jsx";
 import RulesDialog from "../mail/RulesDialog.jsx";
 
 function ComposeDock() {
-  const { composes } = useMail();
-  if (!composes.length) return null;
+  const { composes, activeMailboxId } = useMail();
+  // Dans une boîte donnée, seules les rédactions de **cette** boîte sont visibles :
+  // celle d'une autre boîte est rangée hors de vue et retrouvée en y revenant.
+  // La vue agrégée « Toutes les boîtes » les montre toutes.
+  const visible = composes.filter(
+    (compose) =>
+      activeMailboxId === "all" || Number(compose.mailboxId) === Number(activeMailboxId)
+  );
+  if (!visible.length) return null;
   return (
     <div className="pointer-events-none fixed bottom-0 right-0 z-40 flex items-end gap-3 sm:right-5">
-      {composes.map((compose) => (
+      {visible.map((compose) => (
         <ComposeWindow key={compose.id} compose={compose} />
       ))}
     </div>

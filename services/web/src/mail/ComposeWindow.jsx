@@ -473,8 +473,6 @@ export default function ComposeWindow({ compose }) {
   }
 
   const sending = compose.status === "sending";
-  const senderKnown = accounts.some((box) => box.id === compose.mailboxId);
-  const canChangeSender = compose.mode === "new";
 
   return (
     <div
@@ -532,28 +530,6 @@ export default function ComposeWindow({ compose }) {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <label
-          data-compose-field
-          className="flex items-center gap-3 border-b border-[#dadce0] px-5 py-2.5"
-        >
-          <span className="w-[42px] flex-none text-sm text-[#5f6368]">De</span>
-          <select
-            value={senderKnown ? compose.mailboxId : ""}
-            disabled={!canChangeSender}
-            onChange={(event) =>
-              updateCompose(compose.id, { mailboxId: Number(event.target.value) })
-            }
-            title={canChangeSender ? "Adresse d’expédition" : "Expéditeur imposé par la conversation"}
-            className="min-w-0 flex-1 truncate bg-transparent text-sm text-[#202124] outline-none disabled:text-[#9aa0a6]"
-          >
-            {!senderKnown ? <option value="">Adresse d’expédition indisponible</option> : null}
-            {accounts.map((box) => (
-              <option key={box.id} value={box.id}>
-                {box.display_name ? `${box.display_name} <${box.address}>` : box.address}
-              </option>
-            ))}
-          </select>
-        </label>
         <RecipientField
           label="À"
           value={compose.to}

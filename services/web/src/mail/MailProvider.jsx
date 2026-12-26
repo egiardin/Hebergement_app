@@ -1220,8 +1220,16 @@ export function MailProvider({ children }) {
 
   const openCompose = useCallback(
     (partial = {}) => {
+      // Boîte de rédaction **figée à la création** : une réponse ou un transfert
+      // impose la boîte du fil ; un nouveau message prend la boîte active. Dans
+      // « Toutes les boîtes », aucun repli silencieux : on invite à en choisir une
+      // dans le sélecteur du haut (la rédaction n'est rattachée à aucune adresse).
       const mailboxId =
-        partial.mailboxId ?? (activeMailboxId === "all" ? accounts[0]?.id : activeMailboxId);
+        partial.mailboxId ?? (activeMailboxId === "all" ? null : activeMailboxId);
+      if (mailboxId === null || mailboxId === undefined) {
+        setError("Choisis une boîte dans le sélecteur du haut pour rédiger un message.");
+        return null;
+      }
       const account = accounts.find((box) => box.id === mailboxId);
       const compose = {
         ...emptyCompose(mailboxId),
@@ -1235,10 +1243,13 @@ export function MailProvider({ children }) {
     [accounts, activeMailboxId, replaceComposes]
   );
 
-  /** Boîte d'un fil affiché : déduite de l'identifiant en vue unifiée. */
+  /**
+   * Boîte d'un fil affiché : déduite de l'identifiant en vue unifiée (`boîte:msg`).
+   * Nulle si le fil n'expose pas de boîte propriétaire exploitable.
+   */
   const threadMailboxId =
     activeMailboxId === "all"
-      ? Number((activeThread?.thread_id || "").split(":")[0])
+      ? mailboxFromParam(String((activeThread?.thread_id || "").split(":")[0]))
       : activeMailboxId;
 
   /**
@@ -1252,6 +1263,11 @@ export function MailProvider({ children }) {
       const messages = activeThread?.messages || [];
       const target = message || messages[messages.length - 1];
       if (!target) return null;
+      // Vue agrégée : on ouvre la boîte propriétaire du fil avant d'afficher la
+      // rédaction, pour qu'elle y soit rattachée et visible.
+      if (activeMailboxId === "all" && threadMailboxId) {
+        navigate(`/messagerie/${threadMailboxId}`);
+      }
       const own = accounts.map((box) => box.address);
       const { to, cc } = replyRecipients(target, { all, own });
       return openCompose({
@@ -1265,7 +1281,7 @@ export function MailProvider({ children }) {
         htmlBody: quoteReply(target),
       });
     },
-    [activeThread, accounts, threadMailboxId, openCompose]
+    [activeThread, accounts, threadMailboxId, openCompose, activeMailboxId, navigate]
   );
 
   /** Prépare un transfert : objet, citation et pièces jointes d'origine repris (T19). */
@@ -1274,6 +1290,10 @@ export function MailProvider({ children }) {
       const messages = activeThread?.messages || [];
       const target = message || messages[messages.length - 1];
       if (!target) return null;
+      // Vue agrégée : on ouvre la boîte propriétaire du fil avant la rédaction.
+      if (activeMailboxId === "all" && threadMailboxId) {
+        navigate(`/messagerie/${threadMailboxId}`);
+      }
       return openCompose({
         mailboxId: threadMailboxId,
         mode: "forward",
@@ -1286,7 +1306,7 @@ export function MailProvider({ children }) {
         })),
       });
     },
-    [activeThread, threadMailboxId, openCompose]
+    [activeThread, threadMailboxId, openCompose, activeMailboxId, navigate]
   );
 
   const updateCompose = useCallback(
@@ -1669,6 +1689,10 @@ export function MailProvider({ children }) {
       const messages = activeThread?.messages || [];
       const target = message || messages[messages.length - 1];
       if (!target) return null;
+      // Vue agrégée : on ouvre la boîte propriétaire du fil avant la rédaction.
+      if (activeMailboxId === "all" && threadMailboxId) {
+        navigate(`/messagerie/${threadMailboxId}`);
+      }
       const id = openCompose({
         mailboxId: threadMailboxId,
         mode: "forward",
@@ -1684,7 +1708,7 @@ export function MailProvider({ children }) {
       }
       return id;
     },
-    [activeThread, threadMailboxId, openCompose, addAttachments]
+    [activeThread, threadMailboxId, openCompose, addAttachments, activeMailboxId, navigate]
   );
 
   /** Interrompt un dépôt en cours ; la pièce reste en place, annulée. */
