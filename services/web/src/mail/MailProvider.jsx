@@ -1664,6 +1664,9 @@ export function MailProvider({ children }) {
             status: "done",
             progress: 1,
             error: "",
+            // Dépôt **confirmé** : la référence du message d'origine a rempli son
+            // rôle (elle n'est plus utile pour relancer une récupération).
+            source: null,
           };
           patchAttachment(id, item.key, done);
           return done;
@@ -1767,8 +1770,10 @@ export function MailProvider({ children }) {
             name: fileName,
             size: file.size,
             type: file.type,
-            // La référence n'est utile que le temps de la récupération.
-            source: null,
+            // La référence est **conservée pendant le dépôt** : tant que la pièce
+            // n'est pas confirmée (`done`), une actualisation doit pouvoir relancer
+            // sa récupération. Elle n'est effacée qu'au dépôt réussi.
+            source,
             status: "uploading",
             progress: 0,
             error: "",
@@ -1881,14 +1886,18 @@ export function MailProvider({ children }) {
   );
 
   // Récupération d'un `.eml` **relancée** pour toute composition exposée portant
-  // une pièce encore « en préparation » avec sa `source` : couvre l'ouverture,
-  // la reprise après fermeture **ou** actualisation, et une éventuelle réponse
-  // perdue. La garde `recoveriesRef` empêche un double lancement ; l'envoi reste
-  // bloqué (`attachmentReady`) jusqu'au dépôt réussi ou au retrait explicite.
+  // une pièce non prête encore porteuse de sa `source` : `preparing`
+  // (récupération) comme `uploading` (dépôt) sont des états **interrompus** par
+  // une actualisation — on relance sa récupération, qui redépose ensuite. Couvre
+  // l'ouverture, la reprise après fermeture **ou** actualisation, et une éventuelle
+  // réponse perdue. Un **échec** (`error`) n'est pas relancé d'office — la fenêtre
+  // propose « Réessayer ». La garde `recoveriesRef` empêche un double lancement ;
+  // l'envoi reste bloqué (`attachmentReady`) jusqu'au dépôt **confirmé** ou au
+  // retrait explicite.
   useEffect(() => {
     for (const compose of composes) {
       for (const item of compose.attachments || []) {
-        if (item.status === "preparing" && item.source) {
+        if (item.source && (item.status === "preparing" || item.status === "uploading")) {
           resolveForwardSource(compose.id, item.key, item.source, item.name);
         }
       }

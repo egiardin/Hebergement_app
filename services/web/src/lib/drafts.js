@@ -97,19 +97,16 @@ export function saveLocalDraft(userId, compose) {
     sendAt: compose.sendAt ?? null,
     // Pièces jointes conservées sous forme de références : un dépôt en cours
     // (avec son `File`) ne survit pas au rechargement et ne doit pas bloquer la
-    // reprise. On garde les pièces **déposées** (`done`) et, surtout, la pièce
-    // « message d'origine » (`preparing`) **porteuse de sa `source`** : sans
-    // elle, une reprise perdrait le `.eml` en préparation — plus rien ne
-    // relancerait sa récupération et l'envoi resterait bloqué.
+    // reprise. On garde les pièces **déposées** (`done`) et **toute pièce non
+    // prête encore porteuse de sa `source`** (`.eml` en récupération `preparing`,
+    // en dépôt `uploading`, ou en échec `error`/`canceled`) : sans elle, une
+    // reprise perdrait le message d'origine — plus rien ne relancerait sa
+    // récupération et l'envoi resterait bloqué. La référence n'est effacée qu'à
+    // la **confirmation du dépôt**.
     attachments: (compose.attachments || [])
-      .filter(
-        (item) =>
-          !item.status ||
-          item.status === "done" ||
-          (item.status === "preparing" && Boolean(item.source))
-      )
+      .filter((item) => !item.status || item.status === "done" || Boolean(item.source))
       .map((item) => {
-        const preparing = item.status === "preparing" && Boolean(item.source);
+        const pending = item.status !== "done" && Boolean(item.source);
         return {
           key: item.key,
           name: item.name,
@@ -119,9 +116,9 @@ export function saveLocalDraft(userId, compose) {
           blobId: item.blobId,
           cid: item.cid || null,
           inline: Boolean(item.inline),
-          // Référence du message à récupérer : conservée pour `preparing` seul.
-          source: preparing ? item.source : null,
-          status: preparing ? "preparing" : "done",
+          // Référence du message à récupérer, tant que la pièce n'est pas prête.
+          source: pending ? item.source : null,
+          status: pending ? item.status : "done",
         };
       }),
     textMode: compose.textMode,

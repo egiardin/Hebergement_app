@@ -1050,4 +1050,87 @@ describe("MailProvider — correctifs de parcours messagerie Pierre", () => {
       )
     );
   });
+
+  it("conserve la source du .eml pendant le dépôt et reprend le dépôt après actualisation", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1");
+    // Récupération **immédiate**, **dépôt retardé** : la pièce reste `uploading`.
+    api.downloadBlob.mockResolvedValue({
+      blob: new Blob(["From: marc@ex.fr\r\n"], { type: "message/rfc822" }),
+      filename: "message.eml",
+    });
+    const uploadReleases = [];
+    api.uploadFile.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          uploadReleases.push(() =>
+            resolve({
+              blob_id: "b-eml-2",
+              name: "message.eml",
+              size: 2048,
+              type: "message/rfc822",
+            })
+          );
+        })
+    );
+    api.post.mockImplementation((path) => {
+      if (path === "/mail/drafts") return Promise.resolve({ draft_id: "srv-eml" });
+      if (path === "/mail/send") return Promise.resolve({ status: "sent" });
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    const view = renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    // Transfert : la récupération aboutit, le **dépôt** reste en vol (`uploading`).
+    fireEvent.click(screen.getByText("Transférer en pièce jointe"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await waitFor(() => expect(uploadReleases.length).toBe(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("attachmentStatuses").textContent).toBe("message.eml:uploading")
+    );
+
+    const composeId = screen
+      .getByTestId(/^close-compose-/)
+      .getAttribute("data-testid")
+      .replace("close-", "");
+
+    // Fermeture **pendant le dépôt** : la source est persistée (pièce non prête).
+    fireEvent.click(screen.getByTestId(`close-${composeId}`));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("0"));
+    const stored = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
+    const kept = stored["3"][composeId].attachments[0];
+    expect(kept.status).toBe("uploading");
+    expect(kept.source).toEqual({ messageId: "m1", mailboxId: 2 });
+
+    // Actualisation, puis reprise : la récupération **et** le dépôt sont relancés.
+    view.unmount();
+    renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("2"));
+    fireEvent.click(screen.getByTestId(`resume-${composeId}`));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await waitFor(() => expect(uploadReleases.length).toBe(2));
+
+    // Pendant cette reprise, l'envoi reste **bloqué** : il attend le dépôt en vol,
+    // aucun `/mail/send` ne part sans le `.eml`.
+    fireEvent.click(screen.getByTestId(`send-${composeId}`));
+    await waitFor(() => expect(screen.getByTestId("statuses").textContent).toBe("sending"));
+    expect(api.post).not.toHaveBeenCalledWith("/mail/send", expect.anything());
+
+    // Le dépôt se confirme : l'envoi retenu part et transmet la référence du `.eml`.
+    uploadReleases.at(-1)();
+    await waitFor(() =>
+      expect(screen.getByTestId("attachments").textContent).toContain(
+        "message.eml:message/rfc822:2048:b-eml-2"
+      )
+    );
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        "/mail/send",
+        expect.objectContaining({ attachment_ids: ["b-eml-2"] })
+      )
+    );
+  });
 });
