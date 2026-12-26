@@ -44,10 +44,6 @@ CHANNEL_LABELS = dict(CHANNELS)
 # Le libellé décrit **exactement** le signal observé : pour le pilote, Appeler et
 # Réserver s'arrêtent au clic (aucun retour du moteur de réservation n'est reçu).
 ACTIONS: dict[str, dict[str, str]] = {
-    "form": {
-        "label": "Formulaire de contact",
-        "measure": "envoi confirmé par le serveur du formulaire",
-    },
     "call": {
         "label": "Appeler",
         "measure": "clic sur le lien téléphonique",
@@ -55,6 +51,10 @@ ACTIONS: dict[str, dict[str, str]] = {
     "book": {
         "label": "Réserver",
         "measure": "clic vers le moteur de réservation",
+    },
+    "form": {
+        "label": "Formulaire envoyé",
+        "measure": "envoi confirmé par le serveur du formulaire",
     },
 }
 ACTION_IDS = tuple(ACTIONS)
@@ -325,6 +325,77 @@ def count_sources(events: list[dict], own_host: str = "") -> dict:
     ]
     rows.sort(key=lambda item: (-item["sessions"], item["label"]))
     return {"total_sessions": total, "channels": rows}
+
+
+def count_series(events: list[dict], window: dict, first_ts: Optional[datetime] = None) -> dict:
+    """Carte A (courbe) — un point par jour, deux séries « visites » et
+    « visites avec action ».
+
+    Les bornes et le fuseau viennent du `window` déjà résolu côté serveur : il y
+    a **exactement un point par jour calendaire** de la période, dans le fuseau
+    de l'hôtel. Les `session_id` sont **dédupliqués au niveau de chaque jour** ;
+    une session à cheval sur deux jours compte donc une fois par jour, mais une
+    seule fois dans les **totaux de la période** (fournis à part, jamais la somme
+    des points).
+
+    Un jour **antérieur à la première mesure observée** (`first_ts`) est marqué
+    `covered: False` et porte des valeurs `null` : la mesure ne couvrait pas
+    encore ce jour. Un jour **couvert et sans activité observée** porte `0` — un
+    zéro mesuré ne se confond pas avec une absence de mesure.
+    """
+    zone = window["start"].tzinfo or timezone.utc
+    days = [window["start"] + timedelta(days=offset) for offset in range(window["days"])]
+    index_by_day = {day.date().isoformat(): i for i, day in enumerate(days)}
+    visits: list[set[str]] = [set() for _ in days]
+    action_visits: list[set[str]] = [set() for _ in days]
+
+    for event in events:
+        session_id = event.get("session_id")
+        ts = event.get("ts")
+        if not session_id or ts is None:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        index = index_by_day.get(ts.astimezone(zone).date().isoformat())
+        if index is None:
+            continue  # hors fenêtre : la borne est exclusive côté lecture
+        visits[index].add(session_id)
+        if event.get("event_type") == "action":
+            action_visits[index].add(session_id)
+
+    if first_ts is None:
+        covered_from = None
+    else:
+        if first_ts.tzinfo is None:
+            first_ts = first_ts.replace(tzinfo=timezone.utc)
+        covered_from = first_ts.astimezone(zone).date()
+
+    points = []
+    for i, day in enumerate(days):
+        covered = covered_from is not None and day.date() >= covered_from
+        points.append(
+            {
+                "day": day.date().isoformat(),
+                "covered": covered,
+                "visits": len(visits[i]) if covered else None,
+                "action_visits": len(action_visits[i]) if covered else None,
+            }
+        )
+
+    return {
+        "unit": "visites",
+        "totals": {
+            "visits": len({e["session_id"] for e in events if e.get("session_id")}),
+            "action_visits": len(
+                {
+                    e["session_id"]
+                    for e in events
+                    if e.get("event_type") == "action" and e.get("session_id")
+                }
+            ),
+        },
+        "points": points,
+    }
 
 
 def _normalize_path(path: str) -> str:

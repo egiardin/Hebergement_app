@@ -173,8 +173,17 @@ def summary(
 
     # Chaque carte est calculée en isolation : si une source tombe (ex. table des
     # bots indisponible), les cartes des autres sources restent lisibles.
+    def _audience_card():
+        # La série journalière (courbe) réutilise les événements de la source
+        # « audience » déjà chargée : aucune lecture de base supplémentaire. Elle
+        # porte sa propre couverture (jours avant la première mesure « non
+        # couverts »), déduplique par jour et conserve les totaux de la période.
+        data = dashboard.count_visits(audience(), previous())
+        data["series"] = dashboard.count_series(audience(), window, first_ts)
+        return data
+
     cards = {
-        "visits": _card(lambda: dashboard.count_visits(audience(), previous())),
+        "visits": _card(_audience_card),
         "actions": _card(lambda: dashboard.count_actions(audience())),
         # `own_host = target` : une navigation interne n'est pas une provenance.
         "sources": _card(lambda: dashboard.count_sources(audience(), target)),

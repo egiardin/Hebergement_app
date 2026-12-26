@@ -84,6 +84,85 @@ function percent(share) {
 }
 
 // ---------------------------------------------------------------------------
+// Série journalière (courbe de la carte Audience)
+// ---------------------------------------------------------------------------
+/**
+ * Les deux séries tracées. Elles se distinguent par le **tracé** (plein vs
+ * tireté) et le **marqueur** (disque vs anneau), pas par la seule couleur : la
+ * lecture tient sans percevoir les couleurs.
+ */
+const SERIES = [
+  { key: "visits", label: "Visites", stroke: "#568B47", dash: undefined },
+  { key: "action_visits", label: "Visites avec action", stroke: "#103d2c", dash: "5 4" },
+];
+
+/**
+ * Indices des jours qui reçoivent un libellé de date. Une période **courte**
+ * (7 j) affiche tous ses jours ; une période **longue** (1 mois, 3 mois) n'en
+ * affiche qu'une poignée, régulièrement espacés, en gardant **toujours** le
+ * premier et le dernier — jamais deux libellés sur le même jour.
+ */
+export function selectLabelIndices(total, max = 8) {
+  if (total <= 0) return [];
+  if (total <= max) return Array.from({ length: total }, (_, i) => i);
+  const step = (total - 1) / (max - 1);
+  const chosen = new Set();
+  for (let i = 0; i < max; i += 1) chosen.add(Math.round(i * step));
+  return [...chosen].sort((a, b) => a - b);
+}
+
+/** « AAAA-MM-JJ » → « JJ/MM » (jour civil, sans glissement de fuseau). */
+export function formatSeriesDay(day) {
+  if (!day) return "";
+  const date = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return day;
+  return new Intl.DateTimeFormat("fr-FR", {
+    day: "2-digit",
+    month: "2-digit",
+    timeZone: "UTC",
+  }).format(date);
+}
+
+function formatSeriesDayLong(day) {
+  if (!day) return "";
+  const [year, month, dayOfMonth] = String(day).split("-").map(Number);
+  if (!year || !month || !dayOfMonth) return day;
+  return new Intl.DateTimeFormat("fr-FR", {
+    day: "2-digit",
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(year, month - 1, dayOfMonth)));
+}
+
+/** Libellé accessible d'un point : la valeur exacte, jamais la seule couleur. */
+export function seriesPointLabel(point) {
+  const day = formatSeriesDayLong(point.day);
+  if (!point.covered) return `${day} : non couvert (mesure non démarrée)`;
+  const visits = point.visits ?? 0;
+  const actions = point.action_visits ?? 0;
+  return `${day} : ${numberFmt.format(visits)} visite${visits > 1 ? "s" : ""}, ${numberFmt.format(
+    actions
+  )} avec action`;
+}
+
+/** Suites de jours couverts consécutifs : une ligne ne relie jamais un jour non couvert. */
+function coveredRuns(points) {
+  const runs = [];
+  let run = [];
+  points.forEach((point, index) => {
+    if (point.covered) {
+      run.push(index);
+    } else if (run.length) {
+      runs.push(run);
+      run = [];
+    }
+  });
+  if (run.length) runs.push(run);
+  return runs;
+}
+
+// ---------------------------------------------------------------------------
 // Primitives de présentation
 // ---------------------------------------------------------------------------
 function CardShell({ title, children }) {
@@ -150,20 +229,210 @@ function MiniRow({ label, value, hint }) {
   );
 }
 
+/**
+ * Barre horizontale d'un graphique. **Décorative** (`aria-hidden`) : la valeur
+ * chiffrée est toujours rendue en texte à côté, jamais portée par la couleur ni
+ * par la longueur seule. `width` est un pourcentage déjà borné.
+ */
+function Bar({ width, tone = "bg-forest" }) {
+  return (
+    <div className="h-2.5 w-full overflow-hidden rounded-full bg-soft" aria-hidden="true">
+      <div className={`h-full rounded-full ${tone}`} style={{ width: `${width}%` }} />
+    </div>
+  );
+}
+
+/** Pourcentage d'une barre : jamais 0 visible quand la valeur est non nulle. */
+function barWidth(value, max) {
+  if (!value || !max) return 0;
+  return Math.max(3, Math.round((value / max) * 100));
+}
+
+/**
+ * Courbe journalière de la carte Audience : deux séries (« Visites » et
+ * « Visites avec action »), un point par jour. Les jours **non couverts** (avant
+ * la première mesure) interrompent le tracé — une ligne ne relie jamais un jour
+ * mesuré à une zone non mesurée. La valeur exacte de chaque point reste lisible
+ * au clavier et au lecteur d'écran via une liste équivalente `sr-only`.
+ */
+function SeriesChart({ series }) {
+  const points = series?.points ?? [];
+  if (!points.length) return null;
+
+  const covered = points.filter((point) => point.covered);
+  if (!covered.length) {
+    return (
+      <p className="mt-4 rounded-input border border-line bg-cream px-3 py-4 text-xs text-muted">
+        Aucune journée couverte sur cette période : la mesure n'a pas encore
+        démarré.
+      </p>
+    );
+  }
+
+  const width = 480;
+  const height = 168;
+  const padLeft = 26;
+  const padRight = 16;
+  const padTop = 14;
+  const padBottom = 26;
+  const innerW = width - padLeft - padRight;
+  const innerH = height - padTop - padBottom;
+  const maxValue = Math.max(
+    1,
+    ...covered.flatMap((point) => [point.visits ?? 0, point.action_visits ?? 0])
+  );
+  const stepX = points.length > 1 ? innerW / (points.length - 1) : 0;
+  const xAt = (index) => padLeft + index * stepX;
+  const yAt = (value) => padTop + innerH - (value / maxValue) * innerH;
+  const runs = coveredRuns(points);
+  const labelIndices = selectLabelIndices(points.length);
+  const firstCovered = points.findIndex((point) => point.covered);
+  // Bande des jours non couverts en tête de période (avant la première mesure).
+  const uncoveredEdge = firstCovered > 0 ? xAt(firstCovered) - stepX / 2 : 0;
+
+  return (
+    <figure className="mt-4 flex flex-col">
+      <figcaption className="sr-only">
+        Courbe journalière des visites et des visites avec action, un point par
+        jour. Les jours non couverts sont détaillés dans la liste ci-dessous.
+      </figcaption>
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-bold text-muted">
+        {SERIES.map((item) => (
+          <span key={item.key} className="inline-flex items-center gap-1.5">
+            <svg width="20" height="8" aria-hidden="true">
+              <line
+                x1="0"
+                y1="4"
+                x2="20"
+                y2="4"
+                stroke={item.stroke}
+                strokeWidth="2"
+                strokeDasharray={item.dash}
+                strokeLinecap="round"
+              />
+            </svg>
+            {item.label}
+          </span>
+        ))}
+      </div>
+
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="mt-2 w-full"
+        role="img"
+        aria-label="Courbe journalière des visites et des visites avec action"
+      >
+        {firstCovered > 0 ? (
+          <rect
+            x="0"
+            y={padTop}
+            width={uncoveredEdge}
+            height={innerH}
+            fill="#f6faf7"
+          />
+        ) : null}
+        <line
+          x1={padLeft}
+          y1={yAt(0)}
+          x2={width - padRight}
+          y2={yAt(0)}
+          stroke="#eaeae5"
+          strokeWidth="1"
+        />
+        {firstCovered > 0 ? (
+          <line
+            x1={uncoveredEdge}
+            y1={padTop}
+            x2={uncoveredEdge}
+            y2={padTop + innerH}
+            stroke="#eaeae5"
+            strokeWidth="1"
+            strokeDasharray="4 3"
+          />
+        ) : null}
+
+        {SERIES.map((item) => (
+          <g key={item.key}>
+            {runs.map((run) => (
+              <polyline
+                key={`${item.key}-${run[0]}`}
+                fill="none"
+                stroke={item.stroke}
+                strokeWidth="2"
+                strokeDasharray={item.dash}
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                points={run
+                  .map((index) => `${xAt(index)},${yAt(points[index][item.key] ?? 0)}`)
+                  .join(" ")}
+              />
+            ))}
+          </g>
+        ))}
+
+        {points.map((point, index) =>
+          point.covered
+            ? SERIES.map((item) => {
+                const value = point[item.key] ?? 0;
+                return (
+                  <circle
+                    key={`${item.key}-${point.day}`}
+                    cx={xAt(index)}
+                    cy={yAt(value)}
+                    r="3.4"
+                    fill={item.key === "action_visits" ? "#ffffff" : item.stroke}
+                    stroke={item.stroke}
+                    strokeWidth="2"
+                  >
+                    <title>
+                      {`${formatSeriesDayLong(point.day)} — ${item.label} : ${numberFmt.format(
+                        value
+                      )}`}
+                    </title>
+                  </circle>
+                );
+              })
+            : null
+        )}
+
+        {labelIndices.map((index) => (
+          <text
+            key={points[index].day}
+            x={xAt(index)}
+            y={height - 6}
+            textAnchor={
+              index === 0 ? "start" : index === points.length - 1 ? "end" : "middle"
+            }
+            fontSize="11"
+            fill="#656e65"
+          >
+            {formatSeriesDay(points[index].day)}
+          </text>
+        ))}
+      </svg>
+
+      {/* Valeur exacte de chaque point, sans dépendre de la couleur ni du survol. */}
+      <ul className="sr-only">
+        {points.map((point) => (
+          <li key={point.day}>{seriesPointLabel(point)}</li>
+        ))}
+      </ul>
+    </figure>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Cartes
 // ---------------------------------------------------------------------------
 function VisitsCard({ card, period, onRetry }) {
   if (card.status !== "ok") return <CardUnavailable onRetry={onRetry} />;
   if (period.coverage === "none") return <NotConnected />;
-  if (!card.sessions) {
-    return <EmptyMeasure message="Aucune visite mesurée sur cette période." />;
-  }
 
   return (
     <div className="flex flex-1 flex-col">
       <p className="text-3xl font-extrabold tracking-[-0.03em] text-ink">
-        {numberFmt.format(card.sessions)}
+        {numberFmt.format(card.sessions ?? 0)}
       </p>
       <p className="text-xs text-muted">visites mesurées</p>
       {typeof card.delta === "number" ? (
@@ -177,6 +446,16 @@ function VisitsCard({ card, period, onRetry }) {
           Comparaison indisponible : période précédente non couverte.
         </p>
       )}
+
+      {/* Courbe journalière : deux séries, un point par jour. Un échec de la
+          série laisse la carte IA indépendante (isolée côté serveur). */}
+      <SeriesChart series={card.series} />
+      {card.series?.totals ? (
+        <p className="mt-2 text-[11px] text-muted">
+          Totaux de la période : {numberFmt.format(card.series.totals.visits)} visites,{" "}
+          {numberFmt.format(card.series.totals.action_visits)} avec action.
+        </p>
+      ) : null}
 
       <p className="pierre-eyebrow mt-4 text-muted">Pages après l'accueil</p>
       {card.top_pages.length ? (
@@ -200,28 +479,33 @@ function VisitsCard({ card, period, onRetry }) {
 function ActionsCard({ card, period, onRetry }) {
   if (card.status !== "ok") return <CardUnavailable onRetry={onRetry} />;
   if (period.coverage === "none") return <NotConnected />;
-  if (!card.sessions) {
-    return <EmptyMeasure message="Aucune visite mesurée sur cette période." />;
-  }
+
+  const maxLine = Math.max(1, ...card.lines.map((line) => line.sessions));
 
   return (
     <div className="flex flex-1 flex-col">
       <p className="text-3xl font-extrabold tracking-[-0.03em] text-ink">
-        {numberFmt.format(card.action_sessions)}
+        {numberFmt.format(card.action_sessions ?? 0)}
       </p>
       <p className="text-xs text-muted">
         visites avec action — {percent(card.share)} des visites
       </p>
 
-      <ul className="mt-4">
+      <ul className="mt-4 flex flex-col gap-3">
         {card.lines.map((line) => (
-          <li key={line.action} className="border-b border-line py-2 last:border-b-0">
+          <li key={line.action} className="flex flex-col gap-1">
             <div className="flex items-baseline justify-between gap-3">
-              <span className="text-sm font-bold text-ink">{line.label}</span>
-              <span className="text-sm font-bold text-ink">
+              <span className="min-w-0 truncate text-sm font-bold text-ink" title={line.label}>
+                {line.label}
+              </span>
+              <span className="flex-none text-sm font-bold text-ink">
                 {numberFmt.format(line.sessions)}
+                <span className="ml-1 text-xs font-normal text-muted">
+                  visite{line.sessions > 1 ? "s" : ""}
+                </span>
               </span>
             </div>
+            <Bar width={barWidth(line.sessions, maxLine)} />
             {/* Libellé honnête : décrit *exactement* le signal observé. */}
             <p className="text-xs text-muted">{line.measure}</p>
           </li>
@@ -242,10 +526,37 @@ function SourcesCard({ card, period, onRetry }) {
 
   // Canaux non vides uniquement, déjà triés par volume côté serveur.
   const channels = card.channels.filter((row) => row.sessions > 0);
+  const onlyDirect = channels.length === 1 && channels[0].channel === "direct";
+
+  // Cas d'une provenance unique et indéterminée : une seule ligne lisible vaut
+  // mieux qu'une barre à 100 % qui n'apprend rien.
+  if (onlyDirect) {
+    const row = channels[0];
+    return (
+      <div className="flex flex-1 flex-col">
+        <p className="text-sm font-bold text-ink">
+          {numberFmt.format(row.sessions)} visites · {percent(row.share)} —{" "}
+          {row.label}
+        </p>
+        {row.action_sessions > 0 ? (
+          <p className="mt-1 text-xs text-muted">
+            {numberFmt.format(row.action_sessions)} avec action
+            {row.paid_sessions > 0
+              ? ` · dont ${numberFmt.format(row.paid_sessions)} payantes`
+              : ""}
+          </p>
+        ) : null}
+        <p className="mt-3 text-[11px] text-muted">
+          Une seule source par visite. Total : {numberFmt.format(card.total_sessions)}{" "}
+          visites.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-1 flex-col">
-      <ul className="flex flex-col gap-2">
+      <ul className="flex flex-col gap-3">
         {channels.map((row) => (
           <li key={row.channel} className="flex flex-col gap-1">
             <div className="flex items-baseline justify-between gap-3">
@@ -259,18 +570,15 @@ function SourcesCard({ card, period, onRetry }) {
                 </span>
               </span>
             </div>
-            <div className="flex items-center gap-2">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-soft">
-                <div
-                  className="h-full rounded-full bg-forest"
-                  style={{ width: `${Math.max(3, Math.round(row.share * 100))}%` }}
-                />
-              </div>
-              <span className="flex-none text-xs text-muted">
+            <Bar width={Math.max(3, barWidth(row.sessions, card.total_sessions))} />
+            {row.action_sessions > 0 ? (
+              <span className="text-xs text-muted">
                 {numberFmt.format(row.action_sessions)} avec action
-                {row.paid_sessions > 0 ? ` · dont ${numberFmt.format(row.paid_sessions)} payantes` : ""}
+                {row.paid_sessions > 0
+                  ? ` · dont ${numberFmt.format(row.paid_sessions)} payantes`
+                  : ""}
               </span>
-            </div>
+            ) : null}
           </li>
         ))}
       </ul>
@@ -287,17 +595,27 @@ function AiCard({ card, onRetry }) {
     return <EmptyMeasure message="Aucun service IA observé sur cette période." />;
   }
 
+  const maxRequests = Math.max(1, ...card.services.map((service) => service.requests));
+
   return (
     <div className="flex flex-1 flex-col">
       <p className="pierre-eyebrow text-muted">Services observés</p>
-      <ul className="mt-2">
+      {/* Barres triées par nombre de requêtes ; nom, valeur et catégorie de l'API. */}
+      <ul className="mt-2 flex flex-col gap-3">
         {card.services.map((service) => (
-          <MiniRow
-            key={service.name}
-            label={service.name}
-            value={numberFmt.format(service.requests)}
-            hint={`req. · ${service.category_label}`}
-          />
+          <li key={service.name} className="flex flex-col gap-1">
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="min-w-0 truncate text-sm font-bold text-ink" title={service.name}>
+                {service.name}
+              </span>
+              <span className="flex-none text-sm font-bold text-ink">
+                {numberFmt.format(service.requests)}
+                <span className="ml-1 text-xs font-normal text-muted">requêtes</span>
+              </span>
+            </div>
+            <Bar width={barWidth(service.requests, maxRequests)} />
+            <span className="text-xs text-muted">{service.category_label}</span>
+          </li>
         ))}
       </ul>
 
