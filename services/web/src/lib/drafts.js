@@ -95,26 +95,55 @@ export function saveLocalDraft(userId, compose) {
     // que la reprise reparte du même réglage.
     undoDelay: compose.undoDelay ?? 5,
     sendAt: compose.sendAt ?? null,
-    // Seules les pièces jointes **déposées** sont conservées, sous forme de
-    // références : un dépôt en cours (avec son `File`) ne survit pas au
-    // rechargement et ne doit pas bloquer la reprise.
+    // Pièces jointes conservées sous forme de références : un dépôt en cours
+    // (avec son `File`) ne survit pas au rechargement et ne doit pas bloquer la
+    // reprise. On garde les pièces **déposées** (`done`) et, surtout, la pièce
+    // « message d'origine » (`preparing`) **porteuse de sa `source`** : sans
+    // elle, une reprise perdrait le `.eml` en préparation — plus rien ne
+    // relancerait sa récupération et l'envoi resterait bloqué.
     attachments: (compose.attachments || [])
-      .filter((item) => !item.status || item.status === "done")
-      .map((item) => ({
-        key: item.key,
-        name: item.name,
-        size: item.size,
-        type: item.type,
-        blob_id: item.blob_id,
-        blobId: item.blobId,
-        cid: item.cid || null,
-        inline: Boolean(item.inline),
-        status: "done",
-      })),
+      .filter(
+        (item) =>
+          !item.status ||
+          item.status === "done" ||
+          (item.status === "preparing" && Boolean(item.source))
+      )
+      .map((item) => {
+        const preparing = item.status === "preparing" && Boolean(item.source);
+        return {
+          key: item.key,
+          name: item.name,
+          size: item.size,
+          type: item.type,
+          blob_id: item.blob_id,
+          blobId: item.blobId,
+          cid: item.cid || null,
+          inline: Boolean(item.inline),
+          // Référence du message à récupérer : conservée pour `preparing` seul.
+          source: preparing ? item.source : null,
+          status: preparing ? "preparing" : "done",
+        };
+      }),
     textMode: compose.textMode,
     savedAt: Date.now(),
   };
   store[key] = map;
+  writeStore(store);
+}
+
+/**
+ * Applique le `draft_id` confirmé par le serveur à la copie locale **la plus
+ * récente**, sans toucher à son contenu : une fermeture a pu enregistrer un
+ * texte plus récent pendant que la requête était en vol. On ne réécrit donc que
+ * l'identifiant — le corps, les destinataires et les pièces d'une version
+ * postérieure sont préservés. Sans entrée existante, rien à faire.
+ */
+export function markLocalDraftConfirmed(userId, id, draftId) {
+  if (userId === null || userId === undefined) return;
+  const store = readStore();
+  const entry = store[String(userId)]?.[id];
+  if (!entry || typeof entry !== "object") return;
+  entry.draftId = draftId;
   writeStore(store);
 }
 

@@ -18,7 +18,13 @@ import {
   replyRecipients,
   replySubject,
 } from "../lib/compose.js";
-import { clearLocalDraft, listLocalDrafts, purgeLocalDrafts, saveLocalDraft } from "../lib/drafts.js";
+import {
+  clearLocalDraft,
+  listLocalDrafts,
+  markLocalDraftConfirmed,
+  purgeLocalDrafts,
+  saveLocalDraft,
+} from "../lib/drafts.js";
 import {
   cacheStats,
   cacheThread,
@@ -289,6 +295,10 @@ export function MailProvider({ children }) {
   // Dépôts de pièces jointes en vol, par clé de pièce jointe : permet
   // l'annulation (AbortController) et l'attente avant envoi.
   const uploadsRef = useRef(new Map());
+  // Récupérations d'un `.eml` en vol, par composition+clé de pièce : garantit
+  // qu'une pièce « en préparation » n'est récupérée **qu'une fois**, que la
+  // relance vienne de l'ouverture, d'une reprise ou d'une nouvelle tentative.
+  const recoveriesRef = useRef(new Map());
   const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState([]);
   const [undo, setUndo] = useState(null);
@@ -1414,11 +1424,13 @@ export function MailProvider({ children }) {
           if (tracker.token !== token) return result.draft_id; // réponse dépassée
           updateCompose(id, { draftId: result.draft_id });
           const open = composesRef.current.find((item) => item.id === id);
-          // La fenêtre a pu être fermée pendant la requête : la copie
-          // **récupérable** — en mémoire comme dans le stockage local — reçoit
-          // l'identifiant confirmé. Sans lui, une reprise repartirait sur un
-          // nouveau brouillon au lieu de remplacer celui-ci.
-          saveLocalDraft(userId, { ...(open || compose), draftId: result.draft_id });
+          // La fenêtre a pu être fermée pendant la requête. Si elle est encore
+          // ouverte, la copie récupérable reprend son contenu courant ; sinon on
+          // n'applique **que** le `draft_id` confirmé à la copie locale la plus
+          // récente — la fermeture a pu y écrire un texte postérieur à celui
+          // capturé au lancement, qu'il ne faut pas remplacer.
+          if (open) saveLocalDraft(userId, { ...open, draftId: result.draft_id });
+          else markLocalDraftConfirmed(userId, id, result.draft_id);
           setResumableDrafts((current) =>
             current.map((entry) =>
               entry.id === id ? { ...entry, draftId: result.draft_id } : entry
@@ -1473,6 +1485,10 @@ export function MailProvider({ children }) {
   const closeCompose = useCallback(
     (id) => {
       const compose = composesRef.current.find((item) => item.id === id);
+      // La dernière version du texte est **toujours** écrite en local, même si une
+      // sauvegarde serveur est déjà en vol : la frappe la plus récente ne doit
+      // jamais dépendre de la réponse en cours pour survivre à l'actualisation.
+      if (compose && hasContent(compose)) saveLocalDraft(userId, compose);
       saveCompose(id);
       removeCompose(id);
       if (compose && hasContent(compose)) {
@@ -1483,7 +1499,7 @@ export function MailProvider({ children }) {
         );
       }
     },
-    [saveCompose, removeCompose]
+    [saveCompose, removeCompose, userId]
   );
 
   /**
@@ -1731,34 +1747,45 @@ export function MailProvider({ children }) {
    * ou « Retirer » à la fenêtre de rédaction.
    */
   const resolveForwardSource = useCallback(
-    async (id, key, source, name) => {
-      try {
-        const { blob, filename } = await fetchMessageSource(source.messageId, source.mailboxId);
-        const compose = composesRef.current.find((item) => item.id === id);
-        const item = (compose?.attachments || []).find((entry) => entry.key === key);
-        // La pièce a pu être retirée pendant la récupération : on abandonne.
-        if (!item) return null;
-        const fileName = filename || name || "message.eml";
-        const file = new File([blob], fileName, { type: "message/rfc822" });
-        patchAttachment(id, key, {
-          file,
-          name: fileName,
-          size: file.size,
-          type: file.type,
-          // La référence n'est utile que le temps de la récupération.
-          source: null,
-          status: "uploading",
-          progress: 0,
-          error: "",
-        });
-        return startUpload(id, { ...item, file, name: fileName });
-      } catch (failure) {
-        patchAttachment(id, key, {
-          status: "error",
-          error: failure?.detail || "Le message d’origine n’a pas pu être joint.",
-        });
-        return null;
-      }
+    (id, key, source, name) => {
+      // Une même pièce n'est jamais récupérée deux fois en parallèle : la relance
+      // (ouverture, reprise, « Réessayer ») réutilise la récupération en vol.
+      const recoveryKey = `${id}:${key}`;
+      const existing = recoveriesRef.current.get(recoveryKey);
+      if (existing) return existing;
+      const promise = (async () => {
+        try {
+          const { blob, filename } = await fetchMessageSource(source.messageId, source.mailboxId);
+          const compose = composesRef.current.find((item) => item.id === id);
+          const item = (compose?.attachments || []).find((entry) => entry.key === key);
+          // La pièce a pu être retirée pendant la récupération : on abandonne.
+          if (!item) return null;
+          const fileName = filename || name || "message.eml";
+          const file = new File([blob], fileName, { type: "message/rfc822" });
+          patchAttachment(id, key, {
+            file,
+            name: fileName,
+            size: file.size,
+            type: file.type,
+            // La référence n'est utile que le temps de la récupération.
+            source: null,
+            status: "uploading",
+            progress: 0,
+            error: "",
+          });
+          return startUpload(id, { ...item, file, name: fileName });
+        } catch (failure) {
+          patchAttachment(id, key, {
+            status: "error",
+            error: failure?.detail || "Le message d’origine n’a pas pu être joint.",
+          });
+          return null;
+        }
+      })().finally(() => {
+        recoveriesRef.current.delete(recoveryKey);
+      });
+      recoveriesRef.current.set(recoveryKey, promise);
+      return promise;
     },
     [patchAttachment, startUpload]
   );
@@ -1852,6 +1879,21 @@ export function MailProvider({ children }) {
     },
     [replaceComposes]
   );
+
+  // Récupération d'un `.eml` **relancée** pour toute composition exposée portant
+  // une pièce encore « en préparation » avec sa `source` : couvre l'ouverture,
+  // la reprise après fermeture **ou** actualisation, et une éventuelle réponse
+  // perdue. La garde `recoveriesRef` empêche un double lancement ; l'envoi reste
+  // bloqué (`attachmentReady`) jusqu'au dépôt réussi ou au retrait explicite.
+  useEffect(() => {
+    for (const compose of composes) {
+      for (const item of compose.attachments || []) {
+        if (item.status === "preparing" && item.source) {
+          resolveForwardSource(compose.id, item.key, item.source, item.name);
+        }
+      }
+    }
+  }, [composes, resolveForwardSource]);
 
   // Brouillons **récupérables** : au chargement — et à chaque changement de
   // compte — les copies locales encore valides sont **listées**, jamais ouvertes

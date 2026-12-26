@@ -63,6 +63,7 @@ function Probe() {
     closeCompose,
     saveCompose,
     sendCompose,
+    updateCompose,
     openReply,
     openForward,
     openForwardAsAttachment,
@@ -81,6 +82,12 @@ function Probe() {
       </p>
       <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
       <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
+      <p data-testid="attachmentStatuses">
+        {composes
+          .flatMap((entry) => entry.attachments || [])
+          .map((file) => `${file.name}:${file.status}`)
+          .join("|")}
+      </p>
       <p data-testid="attachments">
         {composes
           .flatMap((entry) => entry.attachments || [])
@@ -146,6 +153,26 @@ function Probe() {
           onClick={() => saveCompose(compose.id)}
         >
           Enregistrer
+        </button>
+      ))}
+      {composes.map((compose) => (
+        <button
+          key={`verA-${compose.id}`}
+          type="button"
+          data-testid={`verA-${compose.id}`}
+          onClick={() => updateCompose(compose.id, { htmlBody: "<p>Version A</p>" })}
+        >
+          Version A
+        </button>
+      ))}
+      {composes.map((compose) => (
+        <button
+          key={`verB-${compose.id}`}
+          type="button"
+          data-testid={`verB-${compose.id}`}
+          onClick={() => updateCompose(compose.id, { htmlBody: "<p>Version B</p>" })}
+        >
+          Version B
         </button>
       ))}
       {composes.map((compose) => (
@@ -876,6 +903,146 @@ describe("MailProvider — correctifs de parcours messagerie Pierre", () => {
 
     // L'envoi reprend et contient la référence du `.eml`.
     fireEvent.click(screen.getByTestId(/^send-/));
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        "/mail/send",
+        expect.objectContaining({ attachment_ids: ["b-eml"] })
+      )
+    );
+  });
+
+  it("conserve la dernière version locale à la fermeture et n'applique que le draft_id confirmé", async () => {
+    seedDrafts([draft("compose-1", 1, "Brouillon 1", "<p>Version A</p>")]);
+    // Faux serveur de brouillons : la réponse est **retardée** et libérée à la main.
+    const server = { posts: [], releases: [] };
+    api.post.mockImplementation((path, body) => {
+      if (path !== "/mail/drafts") return Promise.resolve({ states: {}, changed: {} });
+      server.posts.push(body);
+      const id = body.draft_id || "srv-1";
+      return new Promise((resolve) => server.releases.push(() => resolve({ draft_id: id })));
+    });
+
+    const view = renderMail();
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+
+    // Version A : reprise, saisie, puis fermeture **pendant** une sauvegarde en vol.
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("verA-compose-1"));
+    fireEvent.click(screen.getByTestId("close-compose-1"));
+    await waitFor(() => expect(server.posts.length).toBe(1));
+    expect(screen.getByTestId("composes").textContent).toBe("0");
+
+    // Version B : reprise puis fermeture, la sauvegarde précédente est toujours en vol.
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("verB-compose-1"));
+    fireEvent.click(screen.getByTestId("close-compose-1"));
+    // Sauvegarde **sérialisée** : aucun second POST tant que le premier est en vol.
+    expect(server.posts.length).toBe(1);
+
+    // La réponse tardive arrive : le `draft_id` confirmé est appliqué à la copie
+    // la plus récente (Version B) sans remplacer son contenu.
+    server.releases.shift()();
+    await waitFor(() =>
+      expect(screen.getByTestId("resumableIds").textContent).toContain("compose-1:srv-1")
+    );
+
+    // Actualisation : le stockage local porte Version B, le `draft_id` et la `clientKey`.
+    view.unmount();
+    renderMail();
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    expect(screen.getByTestId("resumableIds").textContent).toContain("compose-1:srv-1");
+
+    const store = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
+    const saved = store["3"]["compose-1"];
+    expect(saved.htmlBody).toContain("Version B");
+    expect(saved.draftId).toBe("srv-1");
+    // Même intention d'envoi : la `clientKey` persistée est celle transmise au serveur.
+    expect(saved.clientKey).toBe(server.posts[0].client_key);
+
+    // Reprise : la fenêtre retrouve Version B, avec le bon `draft_id`.
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("compose-1").getAttribute("data-html")).toContain("Version B");
+  });
+
+  it("conserve la source du .eml en préparation, relance sa récupération à la reprise et bloque l'envoi", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1");
+    // Récupérations **retardées** : chaque appel garde son propre libérateur.
+    const sourceReleases = [];
+    api.downloadBlob.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          sourceReleases.push(() =>
+            resolve({
+              blob: new Blob(["From: marc@ex.fr\r\n"], { type: "message/rfc822" }),
+              filename: "message.eml",
+            })
+          );
+        })
+    );
+    api.uploadFile.mockResolvedValue({
+      blob_id: "b-eml",
+      name: "message.eml",
+      size: 2048,
+      type: "message/rfc822",
+    });
+    api.post.mockImplementation((path) => {
+      if (path === "/mail/drafts") return Promise.resolve({ draft_id: "srv-eml" });
+      if (path === "/mail/send") return Promise.resolve({ status: "sent" });
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    const view = renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    // Transfert en pièce jointe : le `.eml` est en préparation (référence posée).
+    fireEvent.click(screen.getByText("Transférer en pièce jointe"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await waitFor(() => expect(sourceReleases.length).toBe(1));
+
+    // `composeSeed` est global au fichier : on lit l'identifiant réel.
+    const closeButton = screen.getByTestId(/^close-compose-/);
+    const composeId = closeButton.getAttribute("data-testid").replace("close-", "");
+
+    // Fermeture : la pièce en préparation **et sa source** sont conservées en local.
+    fireEvent.click(closeButton);
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("0"));
+    const stored = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
+    const kept = stored["3"][composeId].attachments[0];
+    expect(kept.status).toBe("preparing");
+    expect(kept.source).toEqual({ messageId: "m1", mailboxId: 2 });
+
+    // Actualisation : la copie reste récupérable, aucune récupération relancée d'office.
+    view.unmount();
+    renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("2"));
+    expect(sourceReleases.length).toBe(1);
+
+    // Reprise : la récupération du `.eml` est **relancée** automatiquement.
+    fireEvent.click(screen.getByTestId(`resume-${composeId}`));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await waitFor(() => expect(sourceReleases.length).toBe(2));
+
+    // Envoi tenté pendant la récupération : bloqué, **aucun** /mail/send.
+    fireEvent.click(screen.getByTestId(`send-${composeId}`));
+    await waitFor(() => expect(screen.getByTestId("statuses").textContent).toBe("error"));
+    expect(api.post).not.toHaveBeenCalledWith("/mail/send", expect.anything());
+
+    // La réponse source arrive : le `.eml` est déposé et devient prêt.
+    sourceReleases.at(-1)();
+    await waitFor(() =>
+      expect(screen.getByTestId("attachments").textContent).toContain(
+        "message.eml:message/rfc822:2048:b-eml"
+      )
+    );
+
+    // L'envoi reprend et contient la référence du `.eml`.
+    fireEvent.click(screen.getByTestId(`send-${composeId}`));
     await waitFor(() =>
       expect(api.post).toHaveBeenCalledWith(
         "/mail/send",
