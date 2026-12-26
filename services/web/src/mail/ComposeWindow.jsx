@@ -574,8 +574,33 @@ export default function ComposeWindow({ compose }) {
           placeholder="Objet du message"
         />
 
+        {compose.textMode ? (
+          <textarea
+            key="text"
+            ref={textRef}
+            defaultValue={htmlToText(compose.htmlBody)}
+            aria-label="Corps du message en texte simple"
+            className="scroll-thin min-h-0 flex-1 resize-none px-5 py-4 font-sans text-sm leading-relaxed text-ink outline-none"
+          />
+        ) : (
+          <div
+            key="html"
+            ref={editorRef}
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-multiline="true"
+            aria-label="Corps du message"
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
+          />
+        )}
+
+        {/* Pièces jointes sous le corps et le message cité, juste au-dessus de la
+            barre de mise en forme : la liste reste visible pendant que le corps
+            défile (ordinateur et mobile), pour le nouveau message comme pour les
+            deux transferts. */}
         {compose.attachments?.length ? (
-          <div className="flex flex-wrap gap-2 px-5 pb-2 pt-2">
+          <div className="scroll-thin flex max-h-28 flex-none flex-wrap gap-2 overflow-y-auto border-t border-[#dadce0] bg-white px-5 py-2">
             {compose.attachments.map((file) => {
               const uploading = file.status === "uploading";
               const failed = file.status === "error" || file.status === "canceled";
@@ -650,27 +675,6 @@ export default function ComposeWindow({ compose }) {
             })}
           </div>
         ) : null}
-
-        {compose.textMode ? (
-          <textarea
-            key="text"
-            ref={textRef}
-            defaultValue={htmlToText(compose.htmlBody)}
-            aria-label="Corps du message en texte simple"
-            className="scroll-thin min-h-0 flex-1 resize-none px-5 py-4 font-sans text-sm leading-relaxed text-ink outline-none"
-          />
-        ) : (
-          <div
-            key="html"
-            ref={editorRef}
-            contentEditable
-            suppressContentEditableWarning
-            role="textbox"
-            aria-multiline="true"
-            aria-label="Corps du message"
-            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed text-ink outline-none [&_a]:text-forest [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5"
-          />
-        )}
       </div>
 
       <footer className="flex flex-col gap-2 border-t border-[#dadce0] px-3 pb-3 pt-2">

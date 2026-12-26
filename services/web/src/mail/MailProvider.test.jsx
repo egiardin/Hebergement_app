@@ -41,7 +41,7 @@ vi.mock("../lib/api.js", () => {
     uploadFile: vi.fn(),
     downloadBlob: vi.fn(),
   };
-  return { api, ApiError, readToken: () => "jeton", uploadFile: api.uploadFile };
+  return { api, ApiError, readToken: () => "jeton", uploadFile: api.uploadFile, downloadBlob: api.downloadBlob };
 });
 
 vi.mock("../auth/AuthProvider.jsx", () => ({
@@ -63,6 +63,7 @@ function Probe() {
     sendCompose,
     openReply,
     openForward,
+    openForwardAsAttachment,
     activeThread,
     activeMailboxId,
     error,
@@ -75,6 +76,17 @@ function Probe() {
       <p data-testid="resumables">{String(resumableDrafts.length)}</p>
       <p data-testid="mailboxIds">{composes.map((entry) => entry.mailboxId).join(",")}</p>
       <p data-testid="statuses">{composes.map((entry) => entry.status).join(",")}</p>
+      <p data-testid="attachments">
+        {composes
+          .flatMap((entry) => entry.attachments || [])
+          .map(
+            (file) =>
+              `${file.name}:${file.type || ""}:${file.size ?? ""}:${
+                file.blob_id ?? file.blobId ?? ""
+              }`
+          )
+          .join("|")}
+      </p>
       <p data-testid="activeMailbox">{String(activeMailboxId)}</p>
       <p data-testid="threadSubject">{activeThread?.subject || ""}</p>
       <p data-testid="error">{error}</p>
@@ -86,6 +98,9 @@ function Probe() {
       </button>
       <button type="button" onClick={() => openForward()}>
         Transférer
+      </button>
+      <button type="button" onClick={() => openForwardAsAttachment()}>
+        Transférer en pièce jointe
       </button>
       <button type="button" onClick={() => navigate("/messagerie/1/inbox")}>
         Aller boîte 1
@@ -160,7 +175,7 @@ const TWO_BOXES = [
 ];
 
 /** Fil minimal reçu du serveur, avec un message à qui répondre/transférer. */
-function threadDetail(threadId = "t1", subject = "Réservation groupe") {
+function threadDetail(threadId = "t1", subject = "Réservation groupe", attachments = []) {
   return {
     thread_id: threadId,
     subject,
@@ -173,7 +188,7 @@ function threadDetail(threadId = "t1", subject = "Réservation groupe") {
         date: "2026-12-07T10:15:00Z",
         html_body: "<p>Bonjour</p>",
         text_body: "Bonjour",
-        attachments: [],
+        attachments,
       },
     ],
   };
@@ -549,5 +564,66 @@ describe("MailProvider — assainissement des insertions dans l'éditeur", () =>
     expect(html).not.toContain("__xss");
     expect(html).not.toContain("pistage.test");
     expect(html).toContain("<strong>Pierre</strong>");
+  });
+});
+
+describe("MailProvider — pièces jointes d'un transfert sous le corps", () => {
+  it("reprend les fichiers d'origine : référence, nom, taille et type MIME conservés", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1", "Réservation groupe", [
+      { blob_id: "b-devis", name: "devis.pdf", type: "application/pdf", size: 45120 },
+    ]);
+    renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    fireEvent.click(screen.getByText("Transférer"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Le PDF transféré garde sa référence autorisée, son nom, sa taille et son
+    // type MIME : il reste donc prévisualisable et retirable sous le corps.
+    expect(screen.getByTestId("attachments").textContent).toBe(
+      "devis.pdf:application/pdf:45120:b-devis"
+    );
+    // Le transfert reste rattaché à la boîte du fil.
+    expect(screen.getByTestId("mailboxIds").textContent).toBe("2");
+  });
+
+  it("place le message d'origine .eml dans le même bloc que les pièces transférées", async () => {
+    apiState.accounts = TWO_BOXES;
+    apiState.thread = threadDetail("t1");
+    // Le contenu d'origine est servi par le flux authentifié puis déposé tel quel.
+    api.downloadBlob.mockResolvedValue({
+      blob: new Blob(["From: marc@ex.fr\r\nSubject: Réservation groupe\r\n"], {
+        type: "message/rfc822",
+      }),
+      filename: "message.eml",
+    });
+    api.uploadFile.mockResolvedValue({
+      blob_id: "b-eml",
+      name: "message.eml",
+      size: 2048,
+      type: "message/rfc822",
+    });
+
+    renderMail("/messagerie/2/inbox?thread=t1");
+    await waitFor(() =>
+      expect(screen.getByTestId("threadSubject").textContent).toBe("Réservation groupe")
+    );
+
+    fireEvent.click(screen.getByText("Transférer en pièce jointe"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("attachments").textContent).toBe(
+        "message.eml:message/rfc822:2048:b-eml"
+      )
+    );
+
+    // Le fichier déposé conserve son nom et son type d'origine (`.eml`).
+    const form = api.uploadFile.mock.calls.at(-1)?.[1];
+    const sent = form?.get?.("file");
+    expect(sent?.name).toBe("message.eml");
+    expect(sent?.type).toBe("message/rfc822");
   });
 });

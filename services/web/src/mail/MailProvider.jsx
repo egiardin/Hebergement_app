@@ -1299,10 +1299,14 @@ export function MailProvider({ children }) {
         mode: "forward",
         subject: replySubject(activeThread?.subject, "Fwd"),
         htmlBody: quoteForward(target, activeThread?.subject),
+        // Les fichiers d'origine sont repris tels quels : référence autorisée
+        // (`blob_id`), nom, taille et type MIME conservés — le PDF transféré
+        // reste ainsi prévisualisable et retirable sous le corps.
         attachments: (target.attachments || []).map((file) => ({
-          blobId: file.blob_id,
+          blob_id: file.blob_id,
           name: file.name,
           size: file.size,
+          type: file.type,
         })),
       });
     },
@@ -1357,8 +1361,9 @@ export function MailProvider({ children }) {
       draft_id: compose.draftId,
       // Clé stable par intention : le serveur garantit une seule remise par clé.
       client_key: compose.clientKey,
-      // Les pièces jointes téléversées portent `blob_id` ; celles reprises d'un
-      // transfert portent `blobId` : les deux références sont acceptées par l'API.
+      // Les pièces jointes téléversées portent `blob_id` ; les fichiers repris
+      // d'un transfert conservent la même référence (`blob_id`) : une seule
+      // forme d'identifiant, le repli `blobId` reste toléré.
       attachment_ids: ready.map((item) => item.blob_id ?? item.blobId),
       inline_ids: ready.filter((item) => item.cid && item.blob_id).map((item) => item.blob_id),
     };
