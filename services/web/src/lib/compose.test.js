@@ -66,4 +66,27 @@ describe("citation d'un message reçu", () => {
     expect(html).toContain("&lt;b&gt;pas du HTML&lt;/b&gt;");
     expect(html).not.toContain("<b>pas du HTML</b>");
   });
+
+  it("date la citation du jour même sans « Le aujourd'hui »", () => {
+    const html = quoteReply({
+      from: { name: "Accueil", email: "accueil@exemple.test" },
+      date: new Date().toISOString(),
+      text_body: "Bonjour",
+    });
+    expect(html).toContain("Aujourd'hui à");
+    expect(html).toContain(", Accueil a écrit :");
+    expect(html).not.toContain("Le aujourd");
+    expect(html).not.toContain("le aujourd");
+  });
+
+  it("garde la préposition « le » pour une citation plus ancienne", () => {
+    const html = quoteReply({
+      from: { name: "Accueil", email: "accueil@exemple.test" },
+      date: "2020-01-02T09:30:00Z",
+      text_body: "Bonjour",
+    });
+    expect(html).toContain(", Accueil a écrit :");
+    expect(html).toMatch(/le .+/);
+    expect(html).not.toContain("Aujourd'hui");
+  });
 });

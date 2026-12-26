@@ -99,11 +99,24 @@ function quoteBody(message) {
   return `<p>${escapeHtml(source).replace(/\n/g, "<br/>")}</p>`;
 }
 
+/**
+ * Date de citation d'une réponse. `fullDate` renvoie « aujourd'hui à 14:57 »
+ * pour le jour même : on **capitalise** (« Aujourd'hui à 14:57 ») au lieu de
+ * préfixer « Le », qui donnait « Le aujourd'hui à… ». Les autres jours gardent
+ * la préposition (« le sam. 21 déc. 10:00 »).
+ */
+function quoteDate(value) {
+  const when = fullDate(value);
+  if (!when) return "";
+  if (when.startsWith("aujourd")) return when.charAt(0).toUpperCase() + when.slice(1);
+  return `le ${when}`;
+}
+
 /** Citation d'origine pour une réponse (v1) : auteur, date, puis corps cité. */
 export function quoteReply(message) {
   const who = displayName(message?.from) || "?";
-  const when = message?.date ? fullDate(message.date) : "";
-  const intro = when ? `Le ${when}, ${who} a écrit :` : `${who} a écrit :`;
+  const when = quoteDate(message?.date);
+  const intro = when ? `${when}, ${who} a écrit :` : `${who} a écrit :`;
   return `<p></p><p>${escapeHtml(intro)}</p><blockquote>${quoteBody(message)}</blockquote>`;
 }
 

@@ -15,7 +15,7 @@ import { useFocusScope } from "../lib/focus.js";
  * front) est simplement ignorée : le menu n'est qu'une représentation des droits.
  */
 const MODULE_META = {
-  dashboard: { label: "Dashboard", Icon: Icon.Panel },
+  dashboard: { label: "Tableau de bord", Icon: Icon.Panel },
   messagerie: { label: "Messagerie", Icon: Icon.Inbox },
   hotel: { label: "Gérer mon hôtel", Icon: Icon.Settings },
 };
@@ -27,7 +27,7 @@ const MODULE_META = {
  * le menu.
  */
 const DEFAULT_DESTINATIONS = [
-  { to: "/dashboard", label: "Dashboard", Icon: Icon.Panel },
+  { to: "/dashboard", label: "Tableau de bord", Icon: Icon.Panel },
   { to: "/messagerie", label: "Messagerie", Icon: Icon.Inbox },
 ];
 

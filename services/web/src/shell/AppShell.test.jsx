@@ -76,7 +76,7 @@ describe("AppShell — préservation du module dans son périmètre", () => {
 
   it("change de module et remonte bien le contenu (étanchéité entre briques)", () => {
     renderShell("/messagerie/1");
-    fireEvent.click(screen.getByRole("link", { name: "Dashboard" }));
+    fireEvent.click(screen.getByRole("link", { name: "Tableau de bord" }));
 
     expect(screen.getByText("dashboard-montee:1")).toBeTruthy();
     expect(screen.queryByText("messagerie-montee:1")).toBeNull();
@@ -87,7 +87,7 @@ describe("AppShell — préservation du module dans son périmètre", () => {
     renderShell("/messagerie/1", <Boom />);
 
     // On entre dans le module en panne : la protection affiche son message…
-    fireEvent.click(screen.getByRole("link", { name: "Dashboard" }));
+    fireEvent.click(screen.getByRole("link", { name: "Tableau de bord" }));
     expect(screen.getByText("Cette page n'a pas pu s'afficher")).toBeTruthy();
     // …sans emporter la barre latérale, qui reste accessible.
     expect(screen.getByRole("link", { name: "Messagerie" })).toBeTruthy();
