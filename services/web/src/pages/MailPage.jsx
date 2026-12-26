@@ -28,6 +28,43 @@ function ComposeDock() {
 }
 
 /**
+ * Copies locales **récupérables** du dossier Brouillons : elles n'ouvrent jamais
+ * de fenêtre d'office. Une action explicite « Reprendre » ouvre **une seule**
+ * fenêtre ; un second clic retrouve la fenêtre déjà ouverte (le brouillon reste
+ * listé tant qu'il n'est pas envoyé).
+ */
+function ResumableDraftsPanel() {
+  const { resumableDrafts, resumeDraft, folders, activeFolderId, activeMailboxId } = useMail();
+  const folder = folders.find((entry) => entry.id === activeFolderId);
+  if (folder?.role !== "drafts") return null;
+  const visible = resumableDrafts.filter((entry) =>
+    activeMailboxId === "all" ? true : Number(entry.mailboxId) === Number(activeMailboxId)
+  );
+  if (!visible.length) return null;
+  return (
+    <div className="border-b border-line bg-soft px-4 py-3">
+      <p className="pierre-eyebrow">Brouillons à reprendre</p>
+      <ul className="mt-2 flex flex-col gap-1">
+        {visible.map((entry) => (
+          <li key={entry.id} className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-xs font-bold text-ink">
+              {entry.subject || "Sans objet"}
+            </span>
+            <button
+              type="button"
+              onClick={() => resumeDraft(entry.id)}
+              className="flex-none rounded-full border border-border-input px-3 py-1 text-xs font-bold text-forest transition hover:bg-white"
+            >
+              Reprendre
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
  * **Seconde** barre latérale, propre à la messagerie : rédaction, sélecteur de
  * boîte, règles de classement, dossiers et libellés. Elle est indépendante de la
  * barre de navigation du Workspace (première colonne) : une brique apporte ici
@@ -458,7 +495,10 @@ function MailWorkspace() {
         ) : scheduledView ? (
           <ScheduledList className="flex" />
         ) : (
-          <ThreadList className="flex" />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <ResumableDraftsPanel />
+            <ThreadList className="flex" />
+          </div>
         )}
       </div>
       <ComposeDock />

@@ -3,18 +3,19 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 /**
- * Tests — retrait d'accès à la messagerie pendant une session **ouverte**.
+ * Tests — cycle de vie des **copies locales de brouillons**.
  *
- * La synchronisation existante (réveil réseau, retour au premier plan, sondage)
- * relit les boîtes accessibles : une **boîte retirée** ferme ses fenêtres de
- * rédaction et purge ses brouillons locaux ; la perte du droit de lire la
- * messagerie (`403`) relit le profil pour rediriger vers un onglet encore
- * autorisé. Le tout **sans recharger la page** : on ne fait que réveiller la
- * synchronisation (événement « focus »), comme le ferait un retour au premier plan.
+ * Une copie locale (non confirmée par le serveur, ou dont la sauvegarde a
+ * échoué) ne doit **jamais** ouvrir de fenêtre de rédaction d'office : elle est
+ * listée comme **récupérable** et n'est reprise que par une action explicite
+ * « Reprendre », qui ouvre **une seule** fenêtre. On vérifie aussi le retrait
+ * d'accès à la messagerie pendant une session **ouverte** : une boîte retirée
+ * ferme ses fenêtres et purge ses copies ; la perte du droit de lire la
+ * messagerie (`403`) relit le profil.
  *
- * On monte le vrai `MailProvider` (routage, état des brouillons) sur un faux
- * dépôt HTTP : les pages réelles sont remplacées par une sonde qui affiche le
- * nombre de fenêtres de rédaction ouvertes.
+ * On monte le vrai `MailProvider` sur un faux dépôt HTTP : les pages réelles
+ * sont remplacées par une sonde qui expose le nombre de fenêtres ouvertes, les
+ * copies récupérables et les commandes « Reprendre » / « Fermer ».
  */
 const { apiState, auth } = vi.hoisted(() => ({
   apiState: { accounts: [], failWith: null },
@@ -35,6 +36,7 @@ vi.mock("../lib/api.js", () => {
     post: vi.fn(),
     patch: vi.fn(),
     delete: vi.fn(),
+    put: vi.fn(),
     postForm: vi.fn(),
     uploadFile: vi.fn(),
     downloadBlob: vi.fn(),
@@ -49,30 +51,49 @@ vi.mock("../auth/AuthProvider.jsx", () => ({
 import { api, ApiError } from "../lib/api.js";
 import { MailProvider, useMail } from "./MailProvider.jsx";
 
-/** Sonde : fenêtres de rédaction ouvertes, leur sujet et leur corps courant. */
+/** Sonde : fenêtres ouvertes, copies récupérables et commandes associées. */
 function Probe() {
-  const { composes, openCompose } = useMail();
+  const { composes, accounts, resumableDrafts, resumeDraft, openCompose, closeCompose } =
+    useMail();
   return (
     <div>
       <p data-testid="composes">{String(composes.length)}</p>
+      <p data-testid="accounts">{String(accounts.length)}</p>
+      <p data-testid="resumables">{String(resumableDrafts.length)}</p>
       <button type="button" onClick={() => openCompose()}>
         Nouveau
       </button>
-      {composes.map((compose) => (
-        <span
-          key={compose.id}
-          data-testid={compose.id}
-          data-html={compose.htmlBody}
+      {resumableDrafts.map((entry) => (
+        <button
+          key={entry.id}
+          type="button"
+          data-testid={`resume-${entry.id}`}
+          onClick={() => resumeDraft(entry.id)}
         >
+          {entry.subject}
+        </button>
+      ))}
+      {composes.map((compose) => (
+        <span key={compose.id} data-testid={compose.id} data-html={compose.htmlBody}>
           {compose.subject}
         </span>
+      ))}
+      {composes.map((compose) => (
+        <button
+          key={`close-${compose.id}`}
+          type="button"
+          data-testid={`close-${compose.id}`}
+          onClick={() => closeCompose(compose.id)}
+        >
+          Fermer
+        </button>
       ))}
     </div>
   );
 }
 
-function renderMail(entry = "/messagerie/1/inbox") {
-  return render(
+function mailTree(entry = "/messagerie/1/inbox") {
+  return (
     <MemoryRouter initialEntries={[entry]}>
       <Routes>
         <Route
@@ -88,7 +109,33 @@ function renderMail(entry = "/messagerie/1/inbox") {
   );
 }
 
+function renderMail(entry = "/messagerie/1/inbox") {
+  return render(mailTree(entry));
+}
+
 const DRAFT_STORE_KEY = "pierre.workspace.drafts";
+
+/** Construit une copie locale de brouillon, prête à être reprise. */
+function draft(id, mailboxId, subject, htmlBody = "<p>coucou</p>") {
+  return {
+    id,
+    mailboxId,
+    mode: "new",
+    to: "",
+    subject,
+    htmlBody,
+    attachments: [],
+    savedAt: Date.now(),
+  };
+}
+
+/** Remplace le magasin de copies locales par les brouillons fournis (clé `3`). */
+function seedDrafts(entries, owner = "3") {
+  window.localStorage.setItem(
+    DRAFT_STORE_KEY,
+    JSON.stringify({ [owner]: Object.fromEntries(entries.map((entry) => [entry.id, entry])) })
+  );
+}
 
 /** `localStorage` en mémoire : jsdom ne l'expose pas dans cet environnement. */
 function fakeStorage() {
@@ -120,6 +167,7 @@ beforeEach(() => {
   });
   api.post.mockResolvedValue({ states: {}, changed: {} });
   api.patch.mockResolvedValue({});
+  api.put.mockResolvedValue({});
   api.delete.mockResolvedValue(null);
   api.postForm.mockResolvedValue({});
   api.uploadFile.mockResolvedValue({});
@@ -128,23 +176,7 @@ beforeEach(() => {
   global.fetch = vi.fn(() => Promise.resolve({ ok: true, body: null }));
 
   // Une copie locale de brouillon, sur la boîte 1, prête à être reprise.
-  window.localStorage.setItem(
-    DRAFT_STORE_KEY,
-    JSON.stringify({
-      "3": {
-        "compose-1": {
-          id: "compose-1",
-          mailboxId: 1,
-          mode: "new",
-          to: "",
-          subject: "Brouillon en cours",
-          htmlBody: "<p>coucou</p>",
-          attachments: [],
-          savedAt: Date.now(),
-        },
-      },
-    })
-  );
+  seedDrafts([draft("compose-1", 1, "Brouillon en cours")]);
 });
 
 afterEach(() => {
@@ -152,39 +184,140 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("MailProvider — reprise des brouillons sur demande", () => {
+  it("n'ouvre aucune fenêtre à l'entrée avec trois copies locales, puis « Reprendre » en ouvre une seule", async () => {
+    seedDrafts([
+      draft("compose-1", 1, "Brouillon 1"),
+      draft("compose-2", 1, "Brouillon 2"),
+      draft("compose-3", 1, "Brouillon 3"),
+    ]);
+    renderMail();
+
+    // Le chargement des boîtes est terminé : aucune fenêtre ne s'est ouverte.
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("1"));
+    expect(screen.getByTestId("composes").textContent).toBe("0");
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("3"));
+
+    // « Reprendre » ouvre **une seule** fenêtre.
+    fireEvent.click(screen.getByTestId("resume-compose-2"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+    expect(screen.getByTestId("compose-2").textContent).toBe("Brouillon 2");
+    // La copie reste listée : l'action « Reprendre » demeure disponible.
+    expect(screen.getByTestId("resumables").textContent).toBe("3");
+
+    // Un second clic retrouve la fenêtre déjà ouverte : pas de doublon.
+    fireEvent.click(screen.getByTestId("resume-compose-2"));
+    expect(screen.getByTestId("composes").textContent).toBe("1");
+  });
+
+  it("fermer une fenêtre conserve le brouillon à reprendre, y compris après une nouvelle entrée", async () => {
+    seedDrafts([
+      draft("compose-1", 1, "Brouillon 1"),
+      draft("compose-2", 1, "Brouillon 2"),
+      draft("compose-3", 1, "Brouillon 3"),
+    ]);
+    const view = renderMail();
+
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("3"));
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // Fermer : la composition disparaît, le brouillon reste « à reprendre ».
+    fireEvent.click(screen.getByTestId("close-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("0"));
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("3"));
+
+    // Nouvelle entrée dans Messagerie : toujours zéro fenêtre, trois copies.
+    view.unmount();
+    renderMail();
+    await waitFor(() => expect(screen.getByTestId("accounts").textContent).toBe("1"));
+    expect(screen.getByTestId("composes").textContent).toBe("0");
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("3"));
+  });
+
+  it("conserve une copie dont la sauvegarde serveur a échoué", async () => {
+    api.post.mockRejectedValue(new ApiError(500, "réseau indisponible"));
+    renderMail();
+
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // La fermeture déclenche une sauvegarde qui échoue : la copie locale survit.
+    fireEvent.click(screen.getByTestId("close-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+
+    const store = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
+    expect(store["3"]["compose-1"]).toBeTruthy();
+  });
+
+  it("purge la copie d'une boîte retirée pendant la session", async () => {
+    apiState.accounts = [
+      { id: 1, address: "contact@hotel-a.localhost", is_default: true },
+      { id: 2, address: "reservation@hotel-a.localhost" },
+    ];
+    seedDrafts([draft("compose-1", 1, "Brouillon boîte 1"), draft("compose-2", 2, "Brouillon boîte 2")]);
+    renderMail();
+
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("2"));
+
+    // La boîte 2 est retirée : la synchronisation la relit (retour au premier plan).
+    apiState.accounts = [{ id: 1, address: "contact@hotel-a.localhost", is_default: true }];
+    fireEvent(window, new Event("focus"));
+
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    const store = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
+    expect(store["3"]["compose-2"]).toBeUndefined();
+    expect(store["3"]["compose-1"]).toBeTruthy();
+  });
+
+  it("ne reprend pas les copies d'un autre compte (poste partagé)", async () => {
+    const view = renderMail();
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+
+    // Un autre utilisateur se connecte : le fournisseur relit sous sa propre clé.
+    auth.user = { id: 4, org_id: 1, org_name: "Hôtel A" };
+    view.rerender(mailTree());
+
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("0"));
+    // La copie du premier compte n'est ni reprise ni purgée par le second.
+    const store = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
+    expect(store["3"]["compose-1"]).toBeTruthy();
+  });
+});
+
 describe("MailProvider — retrait d'accès pendant une session ouverte", () => {
   it("ferme la fenêtre de rédaction et purge le brouillon quand la boîte est retirée", async () => {
     renderMail();
 
-    // Au chargement, la copie locale est reprise : une fenêtre est ouverte.
-    expect(await screen.findByText("Brouillon en cours")).toBeTruthy();
-    expect(screen.getByTestId("composes").textContent).toBe("1");
+    // Au chargement, la copie locale est **listée**, aucune fenêtre ouverte.
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    expect(screen.getByTestId("composes").textContent).toBe("0");
+
+    // On la reprend : une fenêtre est ouverte.
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
 
     // La boîte est retirée pendant la session : la synchronisation la relit.
     apiState.accounts = [];
-
-    // « Réveil » de la synchronisation (retour au premier plan), sans reload.
     fireEvent(window, new Event("focus"));
 
-    // La fenêtre liée à la boîte retirée se ferme…
-    await waitFor(() => expect(screen.queryByText("Brouillon en cours")).toBeNull());
-    expect(screen.getByTestId("composes").textContent).toBe("0");
-
-    // …et son brouillon local est purgé (le poste peut être partagé).
+    // La fenêtre liée à la boîte retirée se ferme, sa copie est purgée.
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("0"));
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("0"));
     const store = JSON.parse(window.localStorage.getItem(DRAFT_STORE_KEY) || "{}");
     expect(store["3"] ?? {}).toEqual({});
   });
 
   it("relit les droits quand l'onglet Messagerie entier est retiré (403)", async () => {
     renderMail();
-    // La boîte est chargée (le brouillon repris prouve la fin du chargement) :
+    // La boîte est chargée (le brouillon listé prouve la fin du chargement) :
     // le démarrage, lui, n'a pas relu les droits.
-    expect(await screen.findByText("Brouillon en cours")).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
     expect(auth.refreshUser).not.toHaveBeenCalled();
 
     // L'accès à la messagerie est retiré : la relecture des boîtes répond 403.
     apiState.failWith = 403;
-
     fireEvent(window, new Event("focus"));
 
     // Les droits sont relus pour que les gardes de route redirigent vers un
@@ -195,29 +328,21 @@ describe("MailProvider — retrait d'accès pendant une session ouverte", () => 
 
 describe("MailProvider — assainissement des insertions dans l'éditeur", () => {
   it("assainit un brouillon local ancien repris au chargement", async () => {
-    window.localStorage.setItem(
-      DRAFT_STORE_KEY,
-      JSON.stringify({
-        "3": {
-          "compose-9": {
-            id: "compose-9",
-            mailboxId: 1,
-            mode: "new",
-            to: "",
-            subject: "Ancien brouillon",
-            htmlBody:
-              '<p>texte</p><img src="https://pistage.test/p.gif">' +
-              "<script>window.__xss=1</script>",
-            attachments: [],
-            savedAt: Date.now(),
-          },
-        },
-      })
-    );
-
+    seedDrafts([
+      draft(
+        "compose-9",
+        1,
+        "Ancien brouillon",
+        '<p>texte</p><img src="https://pistage.test/p.gif">' +
+          "<script>window.__xss=1</script>"
+      ),
+    ]);
     renderMail();
 
-    const node = await screen.findByText("Ancien brouillon");
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("resume-compose-9"));
+
+    const node = await screen.findByTestId("compose-9");
     const html = node.getAttribute("data-html") || "";
     expect(html).not.toMatch(/<script/i);
     expect(html).not.toContain("__xss");
@@ -240,8 +365,8 @@ describe("MailProvider — assainissement des insertions dans l'éditeur", () =>
     ];
 
     renderMail();
-    // La reprise du brouillon prouve la fin du chargement des boîtes.
-    await screen.findByText("Brouillon en cours");
+    // Le brouillon listé prouve la fin du chargement des boîtes.
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
 
     fireEvent.click(screen.getByText("Nouveau"));
 

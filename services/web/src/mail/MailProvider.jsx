@@ -188,6 +188,40 @@ function hasContent(compose) {
   );
 }
 
+/**
+ * Reconstruit une composition à partir d'une **copie locale** (brouillon non
+ * confirmé par le serveur, ou dont la sauvegarde a échoué). L'identifiant
+ * d'application, le `draftId` et la `clientKey` sont **réutilisés** : reprendre
+ * une copie poursuit la même intention, sans créer de doublon côté serveur. Le
+ * corps est assaini (une copie peut dater d'une version antérieure au filtre).
+ */
+function composeFromLocal(entry) {
+  const match = /^compose-(\d+)$/.exec(entry.id);
+  if (match) composeSeed = Math.max(composeSeed, Number(match[1]));
+  return {
+    id: entry.id,
+    mailboxId: entry.mailboxId,
+    mode: entry.mode || "new",
+    to: entry.to || "",
+    cc: entry.cc || "",
+    bcc: entry.bcc || "",
+    showCc: Boolean(entry.showCc),
+    subject: entry.subject || "",
+    htmlBody: sanitizeHtml(entry.htmlBody || ""),
+    inReplyTo: entry.inReplyTo ?? null,
+    draftId: entry.draftId ?? null,
+    clientKey: entry.clientKey || newClientKey(),
+    undoDelay: entry.undoDelay ?? 5,
+    sendAt: entry.sendAt ?? null,
+    attachments: (entry.attachments || []).map(asAttachment),
+    status: "idle",
+    error: "",
+    minimized: false,
+    maximized: false,
+    textMode: Boolean(entry.textMode),
+  };
+}
+
 /** Décode un paramètre d'URL sans jamais lever d'exception. */
 function decodeParam(value) {
   if (!value) return null;
@@ -237,6 +271,10 @@ export function MailProvider({ children }) {
   const [loadingThread, setLoadingThread] = useState(false);
   const [error, setError] = useState("");
   const [composes, setComposes] = useState([]);
+  // Copies locales **récupérables** : brouillons valides d'une boîte autorisée
+  // qui ne sont **pas** ouverts. Jamais de fenêtre ouverte d'office — l'accès
+  // se fait depuis Brouillons par une action explicite « Reprendre ».
+  const [resumableDrafts, setResumableDrafts] = useState([]);
   // Source de vérité synchrone des compositions (l'état React peut retarder
   // d'un rendu) et suivi, par composition, des enregistrements en vol.
   const composesRef = useRef([]);
@@ -1383,13 +1421,52 @@ export function MailProvider({ children }) {
     [userId, updateCompose, queueOfflineAction]
   );
 
-  /** Ferme la fenêtre après une tentative immédiate d'enregistrement. */
+  /**
+   * Ferme la fenêtre après une tentative immédiate d'enregistrement. La copie
+   * locale reste **récupérable** : fermer n'abandonne pas le brouillon, il reste
+   * listé dans Brouillons et reprenable par « Reprendre », même si la sauvegarde
+   * serveur a échoué (`saveLocalDraft` est écrit avant tout aller-retour).
+   */
   const closeCompose = useCallback(
     (id) => {
+      const compose = composesRef.current.find((item) => item.id === id);
       saveCompose(id);
       removeCompose(id);
+      if (compose && hasContent(compose)) {
+        setResumableDrafts((current) =>
+          current.some((entry) => entry.id === id)
+            ? current.map((entry) => (entry.id === id ? compose : entry))
+            : [...current, compose]
+        );
+      }
     },
     [saveCompose, removeCompose]
+  );
+
+  /**
+   * Reprend une copie locale : ouvre **une seule** fenêtre de rédaction, en
+   * réutilisant l'identifiant d'application, le `draftId` et la `clientKey` de
+   * la copie (aucun doublon côté serveur). Un second appel — double clic —
+   * retrouve la fenêtre déjà ouverte au lieu d'en créer une seconde.
+   */
+  const resumeDraft = useCallback(
+    (id) => {
+      const existing = composesRef.current.find((compose) => compose.id === id);
+      if (existing) return existing.id;
+      const entry = resumableDrafts.find((compose) => compose.id === id);
+      if (!entry) return null;
+      const compose = {
+        ...entry,
+        attachments: (entry.attachments || []).map((item) => ({ ...item })),
+        status: "idle",
+        error: "",
+        minimized: false,
+        maximized: false,
+      };
+      replaceComposes([...composesRef.current, compose]);
+      return compose.id;
+    },
+    [resumableDrafts, replaceComposes]
   );
 
   /**
@@ -1448,6 +1525,7 @@ export function MailProvider({ children }) {
           }
           // Envoi accepté : la copie locale n'a plus rien à reprendre.
           clearLocalDraft(userId, id);
+          setResumableDrafts((current) => current.filter((entry) => entry.id !== id));
           removeCompose(id);
           setReloadToken((token) => token + 1);
           // Envoi **retenu** (T14) : la remise est différée côté serveur ; on
@@ -1653,63 +1731,36 @@ export function MailProvider({ children }) {
     [replaceComposes]
   );
 
-  // Reprise au chargement : les copies locales encore valides réapparaissent,
-  // avec leur identifiant d'application stable, pour repartir de la dernière
-  // version écrite — confirmée par le serveur ou non. Les copies rattachées à
-  // une boîte **inaccessible** (compte ou boîte retirés) sont purgées : le texte
-  // d'une boîte à laquelle on n'a plus droit ne doit jamais réapparaître.
-  const resumeRequested = useRef(false);
+  // Brouillons **récupérables** : au chargement — et à chaque changement de
+  // compte — les copies locales encore valides sont **listées**, jamais ouvertes
+  // d'office. Une copie reprise reste listée : re-cliquer « Reprendre » retrouve
+  // la fenêtre déjà ouverte au lieu d'en créer une seconde. Les copies rattachées
+  // à une boîte **inaccessible** (compte ou boîte retirés) sont purgées : le texte
+  // d'une boîte à laquelle on n'a plus droit ne doit jamais réapparaître. Le
+  // filtrage repart de zéro à chaque changement de compte (poste partagé), sans
+  // hériter des copies d'un autre utilisateur.
   useEffect(() => {
-    if (resumeRequested.current) return;
     if (!accountsLoaded) return; // on attend la liste des boîtes accessibles
-    resumeRequested.current = true;
-    const allowed = new Set(accounts.map((box) => Number(box.id)));
     purgeLocalDrafts(userId, accounts.map((box) => box.id));
-    const known = new Set(composesRef.current.map((item) => item.id));
-    const restored = listLocalDrafts(userId)
-      .filter((entry) => allowed.has(Number(entry.mailboxId)))
-      .filter((entry) => !known.has(entry.id) && hasContent(entry))
-      .map((entry) => {
-        const match = /^compose-(\d+)$/.exec(entry.id);
-        if (match) composeSeed = Math.max(composeSeed, Number(match[1]));
-        return {
-          id: entry.id,
-          mailboxId: entry.mailboxId,
-          mode: entry.mode || "new",
-          to: entry.to || "",
-          cc: entry.cc || "",
-          bcc: entry.bcc || "",
-          showCc: Boolean(entry.showCc),
-          subject: entry.subject || "",
-          // Un brouillon local peut dater d'une version antérieure au filtre :
-          // il est assaini avant réinsertion dans l'éditeur.
-          htmlBody: sanitizeHtml(entry.htmlBody || ""),
-          inReplyTo: entry.inReplyTo ?? null,
-          draftId: entry.draftId ?? null,
-          clientKey: entry.clientKey || newClientKey(),
-          undoDelay: entry.undoDelay ?? 5,
-          sendAt: entry.sendAt ?? null,
-          attachments: (entry.attachments || []).map(asAttachment),
-          status: "idle",
-          error: "",
-          minimized: false,
-          maximized: false,
-          textMode: Boolean(entry.textMode),
-        };
-      });
-    if (restored.length) replaceComposes([...composesRef.current, ...restored]);
-  }, [accountsLoaded, accounts, userId, replaceComposes]);
+    const allowed = new Set(accounts.map((box) => Number(box.id)));
+    setResumableDrafts(
+      listLocalDrafts(userId)
+        .filter((entry) => allowed.has(Number(entry.mailboxId)))
+        .filter((entry) => hasContent(entry))
+        .map(composeFromLocal)
+    );
+  }, [accountsLoaded, accounts, userId]);
 
-  // Retrait de boîte pendant une session : toute copie locale dont la boîte
-  // n'est plus accessible est purgée, et les fenêtres de composition liées à
-  // cette boîte sont fermées. Si la boîte affichée a disparu, on bascule sur une
-  // boîte encore autorisée (ou sur l'accueil messagerie s'il n'en reste aucune).
+  // Retrait de boîte pendant une session : toute fenêtre de composition liée à
+  // une boîte devenue inaccessible est fermée (la liste des brouillons
+  // récupérables est refaite par l'effet ci-dessus, qui purge ces copies). Si la
+  // boîte affichée a disparu, on bascule sur une boîte encore autorisée (ou sur
+  // l'accueil messagerie s'il n'en reste aucune).
   useEffect(() => {
     if (!accountsLoaded) return;
     const allowed = new Set(accounts.map((box) => Number(box.id)));
-    const purged = new Set(purgeLocalDrafts(userId, accounts.map((box) => box.id)));
-    const kept = composesRef.current.filter(
-      (compose) => allowed.has(Number(compose.mailboxId)) && !purged.has(compose.id)
+    const kept = composesRef.current.filter((compose) =>
+      allowed.has(Number(compose.mailboxId))
     );
     if (kept.length !== composesRef.current.length) replaceComposes(kept);
     if (
@@ -1720,7 +1771,7 @@ export function MailProvider({ children }) {
       const preferred = accounts.find((box) => box.is_default) || accounts[0];
       navigate(preferred ? `/messagerie/${preferred.id}` : "/messagerie", { replace: true });
     }
-  }, [accountsLoaded, accounts, userId, activeMailboxId, navigate, replaceComposes]);
+  }, [accountsLoaded, accounts, activeMailboxId, navigate, replaceComposes]);
 
   /** Change une préférence personnelle (persistée localement, par utilisateur). */
   const setPref = useCallback((key, value) => {
@@ -1761,6 +1812,7 @@ export function MailProvider({ children }) {
       error,
       setError,
       composes,
+      resumableDrafts,
       selection,
       undo,
       report,
@@ -1795,6 +1847,7 @@ export function MailProvider({ children }) {
       openForwardAsAttachment,
       updateCompose,
       closeCompose,
+      resumeDraft,
       saveCompose,
       sendCompose,
       addAttachments,
@@ -1825,6 +1878,7 @@ export function MailProvider({ children }) {
       loadingThread,
       error,
       composes,
+      resumableDrafts,
       selection,
       undo,
       report,
@@ -1859,6 +1913,7 @@ export function MailProvider({ children }) {
       openForwardAsAttachment,
       updateCompose,
       closeCompose,
+      resumeDraft,
       saveCompose,
       sendCompose,
       addAttachments,
