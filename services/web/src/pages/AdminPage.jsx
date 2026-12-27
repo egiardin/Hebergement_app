@@ -9,13 +9,17 @@ import { api } from "../lib/api.js";
 const INPUT =
   "rounded-input border border-border-input bg-surface-warm px-3 py-2.5 text-sm outline-none transition focus:border-forest focus:ring-2 focus:ring-soft";
 
+const PLAN_LABELS = { heberge: "Hébergé", analyse: "Analyse" };
+const STATUS_LABELS = { active: "Active", archived: "Archivée" };
+
 /**
- * Administration des accès (Lot 8) : pour chaque organisation, on rattache des
- * logins aux adresses qu'ils peuvent consulter. Un login **sans adresse
- * rattachée n'a aucune boîte** : l'accès se donne par attribution explicite
+ * Console Administration Pierre : création et modification d'une organisation,
+ * archivage **réversible** / réactivation, invitation de son premier admin, puis
+ * réglage des rôles et rattachements de boîtes. Pierre est une organisation
+ * ordinaire : le créateur d'une organisation ou d'une boîte ne reçoit **aucun**
+ * rattachement automatique. Un login **sans adresse rattachée n'a aucune boîte**
  * (l'ancien « propriétaire = toutes les adresses » a été corrigé par la
- * migration 003). C'est aussi ici que Pierre nomme explicitement le premier
- * administrateur d'un hôtel (distinct des droits de consultation).
+ * migration 003).
  */
 export default function AdminPage() {
   const { isAdmin, ready } = useAuth();
@@ -36,23 +40,24 @@ export default function AdminPage() {
     }
   }, []);
 
+  const loadOrgs = useCallback(async () => {
+    try {
+      setError("");
+      const list = await api.get("/admin/organizations");
+      setOrgs(list);
+      // Conserve l'organisation choisie tant qu'elle existe ; sinon la première.
+      setOrgId((current) =>
+        list.some((org) => org.id === current) ? current : list[0]?.id ?? null
+      );
+    } catch (failure) {
+      setError(failure?.detail || "Chargement des organisations impossible.");
+    }
+  }, []);
+
   useEffect(() => {
     if (!ready || !isAdmin) return;
-    let active = true;
-    api
-      .get("/admin/organizations")
-      .then((list) => {
-        if (!active) return;
-        setOrgs(list);
-        if (list.length) setOrgId(list[0].id);
-      })
-      .catch((failure) => {
-        if (active) setError(failure?.detail || "Chargement des organisations impossible.");
-      });
-    return () => {
-      active = false;
-    };
-  }, [ready, isAdmin]);
+    loadOrgs();
+  }, [ready, isAdmin, loadOrgs]);
 
   useEffect(() => {
     loadAccess(orgId);
@@ -62,6 +67,8 @@ export default function AdminPage() {
     return <div className="flex h-full items-center justify-center text-muted">Chargement…</div>;
   }
   if (!isAdmin) return <Navigate to="/messagerie" replace />;
+
+  const selectedOrg = orgs.find((org) => org.id === orgId) || null;
 
   const flash = (message) => {
     setNotice(message);
@@ -75,9 +82,11 @@ export default function AdminPage() {
           <Icon.Settings size={18} />
         </span>
         <div>
-          <h1 className="text-lg font-extrabold tracking-[-0.03em] text-ink">Accès messagerie</h1>
+          <h1 className="text-lg font-extrabold tracking-[-0.03em] text-ink">
+            Administration Pierre
+          </h1>
           <p className="text-xs text-muted">
-            Rattache chaque login aux adresses qu'il peut consulter.
+            Organisations, premiers admins, rôles et rattachements de boîtes.
           </p>
         </div>
         {notice ? (
@@ -93,6 +102,54 @@ export default function AdminPage() {
             <p className="rounded-input border border-status-err-bg bg-status-err-bg px-3 py-2 text-xs font-bold text-status-err">
               {error}
             </p>
+          ) : null}
+
+          <section className="rounded-card border border-line bg-white p-5 shadow-card">
+            <h2 className="flex items-center gap-2 text-sm font-extrabold text-ink">
+              <Icon.Plus size={16} /> Nouvelle organisation
+            </h2>
+            <p className="mt-1 text-xs text-muted">
+              Pierre est une organisation ordinaire. Le créateur ne reçoit
+              <strong> aucun accès automatique</strong> : on invite ensuite son premier admin.
+            </p>
+            <CreateOrganization
+              onCreated={async () => {
+                await loadOrgs();
+                flash("Organisation créée.");
+              }}
+              onError={setError}
+            />
+          </section>
+
+          <section className="rounded-card border border-line bg-white p-5 shadow-card">
+            <h2 className="text-sm font-extrabold text-ink">Organisations</h2>
+            <div className="mt-4 flex flex-col divide-y divide-line">
+              {orgs.map((org) => (
+                <OrganizationRow
+                  key={org.id}
+                  org={org}
+                  onChanged={async () => {
+                    await loadOrgs();
+                    flash("Organisation mise à jour.");
+                  }}
+                  onError={setError}
+                />
+              ))}
+              {orgs.length === 0 ? (
+                <p className="py-3 text-xs text-muted">Aucune organisation pour le moment.</p>
+              ) : null}
+            </div>
+          </section>
+
+          {selectedOrg ? (
+            <InviteAdmin
+              org={selectedOrg}
+              onInvited={() => {
+                loadAccess(orgId);
+                flash("Invitation envoyée.");
+              }}
+              onError={setError}
+            />
           ) : null}
 
           <section className="rounded-card border border-line bg-white p-5 shadow-card">
@@ -382,6 +439,272 @@ function CreateUser({ orgId, mailboxes, onCreated, onError }) {
           </Button>
         </div>
       </form>
+    </section>
+  );
+}
+
+function OrganizationForm({ value, onChange, submitLabel, busy, onSubmit, onCancel }) {
+  const update = (field) => (event) => onChange({ ...value, [field]: event.target.value });
+  return (
+    <form className="flex flex-col gap-3" onSubmit={onSubmit}>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <label className="flex flex-col gap-1.5">
+          <span className="text-xs font-bold text-ink">Nom</span>
+          <input
+            required
+            value={value.name}
+            onChange={update("name")}
+            className={INPUT}
+            placeholder="Pierre"
+          />
+        </label>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-xs font-bold text-ink">Domaine</span>
+          <input
+            required
+            value={value.domain}
+            onChange={update("domain")}
+            className={INPUT}
+            placeholder="pierre-ai.fr"
+          />
+        </label>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-xs font-bold text-ink">Formule</span>
+          <select value={value.plan} onChange={update("plan")} className={INPUT}>
+            <option value="heberge">Hébergé</option>
+            <option value="analyse">Analyse</option>
+          </select>
+        </label>
+      </div>
+      <div className="flex gap-2">
+        <Button type="submit" disabled={busy}>
+          {busy ? "…" : submitLabel}
+        </Button>
+        {onCancel ? (
+          <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
+            Annuler
+          </Button>
+        ) : null}
+      </div>
+    </form>
+  );
+}
+
+function CreateOrganization({ onCreated, onError }) {
+  const [form, setForm] = useState({ name: "", domain: "", plan: "heberge" });
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    onError("");
+    try {
+      await api.post("/admin/organizations", {
+        name: form.name.trim(),
+        domain: form.domain.trim(),
+        plan: form.plan,
+      });
+      setForm({ name: "", domain: "", plan: "heberge" });
+      await onCreated();
+    } catch (failure) {
+      onError(failure?.detail || "Création impossible.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-4">
+      <OrganizationForm
+        value={form}
+        onChange={setForm}
+        submitLabel="Créer l'organisation"
+        busy={busy}
+        onSubmit={submit}
+      />
+    </div>
+  );
+}
+
+function OrganizationRow({ org, onChanged, onError }) {
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState({ name: org.name, domain: org.domain, plan: org.plan });
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setForm({ name: org.name, domain: org.domain, plan: org.plan });
+  }, [org.id, org.name, org.domain, org.plan]);
+
+  const archived = org.status === "archived";
+
+  const save = async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    onError("");
+    try {
+      await api.put(`/admin/organizations/${org.id}`, {
+        name: form.name.trim(),
+        domain: form.domain.trim(),
+        plan: form.plan,
+      });
+      setEditing(false);
+      await onChanged();
+    } catch (failure) {
+      onError(failure?.detail || "Modification impossible.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Archivage **réversible** : l'archivage ne supprime rien, la réactivation
+  // repasse l'organisation à l'état actif.
+  const toggleStatus = async () => {
+    setBusy(true);
+    onError("");
+    try {
+      await api.post(`/admin/organizations/${org.id}/${archived ? "reactivate" : "archive"}`);
+      await onChanged();
+    } catch (failure) {
+      onError(failure?.detail || "Opération impossible.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div className="py-4">
+        <OrganizationForm
+          value={form}
+          onChange={setForm}
+          submitLabel="Enregistrer"
+          busy={busy}
+          onSubmit={save}
+          onCancel={() => {
+            setForm({ name: org.name, domain: org.domain, plan: org.plan });
+            setEditing(false);
+          }}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center">
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-bold text-ink">{org.name}</p>
+        <p className="truncate text-xs text-muted">
+          {org.domain} — {PLAN_LABELS[org.plan] || org.plan}
+        </p>
+      </div>
+      <span
+        className={`self-start rounded-full px-3 py-1 text-xs font-bold ${
+          archived ? "bg-status-err-bg text-status-err" : "bg-status-ok-bg text-status-ok"
+        }`}
+      >
+        {STATUS_LABELS[org.status] || org.status}
+      </span>
+      <div className="flex gap-2 sm:ml-auto">
+        <Button type="button" variant="ghost" onClick={() => setEditing(true)} disabled={busy}>
+          Modifier
+        </Button>
+        <Button type="button" variant="ghost" onClick={toggleStatus} disabled={busy}>
+          {archived ? "Réactiver" : "Archiver"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function InviteAdmin({ org, onInvited, onError }) {
+  const [form, setForm] = useState({ email: "", full_name: "" });
+  const [busy, setBusy] = useState(false);
+  const [invitation, setInvitation] = useState(null);
+
+  useEffect(() => {
+    setForm({ email: "", full_name: "" });
+    setInvitation(null);
+  }, [org.id]);
+
+  const archived = org.status === "archived";
+
+  const submit = async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    onError("");
+    setInvitation(null);
+    try {
+      // Le client choisit son mot de passe à l'activation : on n'envoie jamais de
+      // mot de passe ici. Le lien n'est montré qu'une fois (seule l'empreinte du
+      // jeton est stockée côté serveur).
+      const result = await api.post(`/admin/organizations/${org.id}/invitations`, {
+        email: form.email.trim(),
+        full_name: form.full_name.trim(),
+      });
+      setInvitation(result);
+      setForm({ email: "", full_name: "" });
+      onInvited();
+    } catch (failure) {
+      onError(failure?.detail || "Invitation impossible.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="rounded-card border border-line bg-white p-5 shadow-card">
+      <h2 className="flex items-center gap-2 text-sm font-extrabold text-ink">
+        <Icon.Send size={16} /> Inviter le premier admin de {org.name}
+      </h2>
+      {archived ? (
+        <p className="mt-2 rounded-input border border-status-err-bg bg-status-err-bg px-3 py-2 text-xs font-bold text-status-err">
+          Organisation archivée : réactive-la avant d'inviter.
+        </p>
+      ) : (
+        <form className="mt-4 flex flex-col gap-4" onSubmit={submit}>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-bold text-ink">Adresse e-mail</span>
+              <input
+                required
+                type="email"
+                value={form.email}
+                onChange={(event) => setForm((c) => ({ ...c, email: event.target.value }))}
+                className={INPUT}
+                placeholder="direction@hotel-a.localhost"
+              />
+            </label>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-bold text-ink">Nom complet</span>
+              <input
+                value={form.full_name}
+                onChange={(event) => setForm((c) => ({ ...c, full_name: event.target.value }))}
+                className={INPUT}
+                placeholder="Direction Hôtel A"
+              />
+            </label>
+          </div>
+          <div>
+            <Button type="submit" disabled={busy}>
+              {busy ? "Envoi…" : "Envoyer l'invitation"}
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {invitation ? (
+        <div className="mt-4 flex flex-col gap-1 rounded-input border border-line bg-cream px-3 py-2 text-xs text-ink">
+          <p>
+            Invitation <strong>en attente</strong> pour {invitation.email} (rôle admin).{" "}
+            {invitation.delivery?.status === "captured"
+              ? "Déposée dans la boîte de capture."
+              : `Envoi : ${invitation.delivery?.status || "inconnu"}.`}
+          </p>
+          <p className="break-all text-muted">
+            Lien (à transmettre) : {invitation.invitation_url}
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }

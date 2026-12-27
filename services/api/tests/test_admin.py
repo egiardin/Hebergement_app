@@ -1,9 +1,40 @@
 """Tests — Section 4 : Admin & Impersonation."""
+from app import access
+from app.main import app as fastapi_app
+from app.routers import mail as mail_router
 from app.security import create_access_token
+from app.mailer import hash_token
 
 
 def _header(user: dict) -> dict:
     return {"Authorization": f"Bearer {create_access_token(user)}"}
+
+
+def _member(repo, user_id, org_id, *, org_role="member", permissions=(), mailbox_ids=(), email=None):
+    """Ajoute un collaborateur au faux dépôt (mêmes champs qu'une session résolue)."""
+    org = repo.get_org(org_id) or {}
+    user = {
+        "id": user_id,
+        "email": email or f"user{user_id}@org{org_id}.localhost",
+        "full_name": f"Collaborateur {user_id}",
+        "role": "client",
+        "org_role": org_role,
+        "status": "active",
+        "session_epoch": 1,
+        "org_id": org_id,
+        "org_name": org.get("name"),
+        "domain": org.get("domain"),
+        "plan": org.get("plan"),
+        "password_hash": "hash",
+    }
+    repo.add_user(user)
+    repo.grants[user_id] = set(mailbox_ids)
+    repo.user_permissions[user_id] = set(permissions)
+    return user
+
+
+def _token(url: str) -> str:
+    return url.rsplit("/", 1)[-1]
 
 
 def test_non_admin_forbidden(client, client_user):
@@ -143,3 +174,344 @@ def test_set_user_mailboxes_unknown_user(client, admin_user):
         json={"mailbox_ids": []},
     )
     assert resp.status_code == 404
+
+
+# --- Console Administration Pierre : organisations -------------------------
+# Pierre est modélisée comme une **organisation ordinaire** : mêmes routes, mêmes
+# règles. Le créateur d'une organisation ne reçoit **aucun** rattachement.
+
+
+def test_list_organizations_includes_the_state(client, admin_user):
+    resp = client.get("/api/admin/organizations", headers=_header(admin_user))
+    assert resp.status_code == 200
+    assert all(org["status"] == "active" for org in resp.json())
+
+
+def test_create_organization_grants_no_automatic_attachment(client, admin_user, fake_repo):
+    users_before = set(fake_repo.users_by_id)
+    grants_before = {uid: set(ids) for uid, ids in fake_repo.grants.items()}
+
+    resp = client.post(
+        "/api/admin/organizations",
+        headers=_header(admin_user),
+        json={"name": "Pierre", "domain": "pierre-ai.fr", "plan": "heberge"},
+    )
+    assert resp.status_code == 201
+    org = resp.json()
+    assert org["status"] == "active"
+    assert org["domain"] == "pierre-ai.fr"
+
+    # Le créateur ne reçoit ni compte, ni boîte : l'accès se donne ensuite.
+    assert set(fake_repo.users_by_id) == users_before
+    assert {uid: set(ids) for uid, ids in fake_repo.grants.items()} == grants_before
+    # L'acte est journalisé : acteur, organisation, action.
+    assert any(
+        event["action"] == "organization_created" and event["org_id"] == org["id"]
+        for event in fake_repo.access_events
+    )
+
+
+def test_create_organization_normalizes_domain_and_rejects_invalid(client, admin_user):
+    ok = client.post(
+        "/api/admin/organizations",
+        headers=_header(admin_user),
+        json={"name": "Nouveau", "domain": "https://Nouveau.Example.fr/", "plan": "analyse"},
+    )
+    assert ok.status_code == 201
+    assert ok.json()["domain"] == "nouveau.example.fr"
+
+    bad = client.post(
+        "/api/admin/organizations",
+        headers=_header(admin_user),
+        json={"name": "Bad", "domain": "pas un domaine", "plan": "analyse"},
+    )
+    assert bad.status_code == 422
+
+
+def test_create_organization_rejects_a_duplicate_domain(client, admin_user):
+    resp = client.post(
+        "/api/admin/organizations",
+        headers=_header(admin_user),
+        json={"name": "Copie", "domain": "hotel-a.localhost", "plan": "heberge"},
+    )
+    assert resp.status_code == 409
+
+
+def test_update_organization_and_reject_a_foreign_domain(client, admin_user, fake_repo):
+    updated = client.put(
+        "/api/admin/organizations/2",
+        headers=_header(admin_user),
+        json={"name": "Resto B (rénové)", "domain": "resto-b.localhost", "plan": "heberge"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Resto B (rénové)"
+    assert updated.json()["plan"] == "heberge"
+    assert any(
+        event["action"] == "organization_updated" and event["org_id"] == 2
+        for event in fake_repo.access_events
+    )
+
+    conflict = client.put(
+        "/api/admin/organizations/2",
+        headers=_header(admin_user),
+        json={"name": "Resto B", "domain": "hotel-a.localhost", "plan": "analyse"},
+    )
+    assert conflict.status_code == 409
+
+
+def test_update_or_archive_unknown_organization(client, admin_user):
+    assert (
+        client.put(
+            "/api/admin/organizations/999",
+            headers=_header(admin_user),
+            json={"name": "X", "domain": "x.localhost", "plan": "analyse"},
+        ).status_code
+        == 404
+    )
+    assert client.post(
+        "/api/admin/organizations/999/archive", headers=_header(admin_user)
+    ).status_code == 404
+
+
+# --- Invitation du premier administrateur ----------------------------------
+
+
+def test_invite_the_first_admin_of_an_organization(client, admin_user, fake_repo):
+    resp = client.post(
+        "/api/admin/organizations/1/invitations",
+        headers=_header(admin_user),
+        json={"email": "Patron@hotel-a.localhost", "full_name": "Patron"},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["email"] == "patron@hotel-a.localhost"  # normalisée
+    assert body["org_role"] == "admin"
+    assert body["state"] == "pending"
+    assert body["delivery"]["status"] == "captured"
+    # Le rôle visé est porté par l'invitation, pas par un rattachement.
+    invitation = next(iter(fake_repo.invitations.values()))
+    assert invitation["org_role"] == "admin"
+    # Seule l'empreinte (sha256) du jeton est stockée, jamais le jeton en clair.
+    assert invitation["token_hash"] == hash_token(_token(body["invitation_url"]))
+
+
+def test_accepting_the_admin_invitation_creates_a_hotel_admin(client, admin_user):
+    created = client.post(
+        "/api/admin/organizations/1/invitations",
+        headers=_header(admin_user),
+        json={"email": "patron@hotel-a.localhost", "full_name": "Patron"},
+    ).json()
+
+    accepted = client.post(
+        f"/api/invitations/{_token(created['invitation_url'])}/accept",
+        json={"password": "motdepasse", "full_name": "Patron"},
+    )
+    assert accepted.status_code == 201
+    user = accepted.json()["user"]
+    assert user["org_role"] == "admin"
+    # Un administrateur d'hôtel tire ses droits de son rôle : rien n'est stocké.
+    assert set(user["permissions"]) == set(access.ALL_PERMISSIONS)
+    assert user["hotel_admin"] is True
+    assert user["landing"] == "/dashboard"
+
+
+def test_invite_unknown_organization(client, admin_user):
+    resp = client.post(
+        "/api/admin/organizations/999/invitations",
+        headers=_header(admin_user),
+        json={"email": "x@nowhere.localhost"},
+    )
+    assert resp.status_code == 404
+
+
+# --- Archivage / réactivation (réversible) ---------------------------------
+
+
+def test_archive_then_reactivate_is_reversible(client, admin_user, fake_repo):
+    archived = client.post(
+        "/api/admin/organizations/1/archive", headers=_header(admin_user)
+    )
+    assert archived.status_code == 200
+    assert archived.json()["status"] == "archived"
+    assert archived.json()["archived_at"] is not None
+    # Rien n'est supprimé : l'état seul change, les comptes et boîtes restent.
+    assert fake_repo.get_org(1)["status"] == "archived"
+    assert any(
+        event["action"] == "organization_archived" for event in fake_repo.access_events
+    )
+
+    # Idempotent : réarchiver ne change rien.
+    again = client.post("/api/admin/organizations/1/archive", headers=_header(admin_user))
+    assert again.status_code == 200
+    assert again.json()["status"] == "archived"
+
+    # Une organisation archivée refuse les nouvelles invitations.
+    refused = client.post(
+        "/api/admin/organizations/1/invitations",
+        headers=_header(admin_user),
+        json={"email": "collab@hotel-a.localhost"},
+    )
+    assert refused.status_code == 409
+
+    reactivated = client.post(
+        "/api/admin/organizations/1/reactivate", headers=_header(admin_user)
+    )
+    assert reactivated.status_code == 200
+    assert reactivated.json()["status"] == "active"
+    assert reactivated.json()["archived_at"] is None
+    assert any(
+        event["action"] == "organization_reactivated" for event in fake_repo.access_events
+    )
+
+    # Réactivée : l'invitation redevient possible.
+    ok = client.post(
+        "/api/admin/organizations/1/invitations",
+        headers=_header(admin_user),
+        json={"email": "collab@hotel-a.localhost"},
+    )
+    assert ok.status_code == 201
+
+
+# --- Rôles et permissions ---------------------------------------------------
+
+
+def test_promote_a_member_to_hotel_admin(client, admin_user, fake_repo):
+    _member(fake_repo, 30, 1)
+    resp = client.put(
+        "/api/admin/users/30/org-role",
+        headers=_header(admin_user),
+        json={"org_role": "admin"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["org_role"] == "admin"
+
+
+def test_the_last_hotel_admin_cannot_be_demoted(client, admin_user, fake_repo):
+    # Le client (id 2) est le seul administrateur de l'hôtel 1.
+    resp = client.put(
+        "/api/admin/users/2/org-role",
+        headers=_header(admin_user),
+        json={"org_role": "member"},
+    )
+    assert resp.status_code == 409
+
+
+# --- Isolation inter-organisations -----------------------------------------
+
+
+def test_cannot_attach_a_mailbox_from_another_organization(client, admin_user, fake_repo):
+    _member(fake_repo, 20, 2)  # collaborateur du Resto B
+    resp = client.put(
+        "/api/admin/users/20/mailboxes",
+        headers=_header(admin_user),
+        json={"mailbox_ids": [1]},  # boîte de l'Hôtel A
+    )
+    assert resp.status_code == 422
+
+
+class _MailDb:
+    """Connexion simulée pour `MailRepository.list()` (aucun JMAP contacté)."""
+
+    def __init__(self, rows, grants):
+        self._rows = rows
+        self._grants = grants
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def cursor(self, **_kwargs):
+        return _MailCursor(self)
+
+
+class _MailCursor:
+    def __init__(self, database):
+        self._database = database
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def execute(self, sql, params=()):
+        statement = " ".join(sql.split())
+        if "FROM user_mailboxes" in statement:
+            self._rows = [
+                (mid,)
+                for mid in sorted(self._database._grants.get(params[0], set()))
+            ]
+        elif "FROM mailboxes" in statement:
+            self._rows = [row for row in self._database._rows if row["org_id"] == params[0]]
+        else:
+            raise AssertionError(f"Requête non simulée : {statement}")
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+_CLIENT_MAILBOXES = [
+    {
+        "id": 1,
+        "org_id": 1,
+        "address": "contact@hotel-a.localhost",
+        "display_name": "Réception",
+        "color_tag": "#18181b",
+        "signature_html": "",
+        "signature_photo_file_id": None,
+        "stalwart_principal": "contact@hotel-a.localhost",
+        "credentials_encrypted": "x",
+        "is_default": True,
+    },
+    {
+        "id": 2,
+        "org_id": 1,
+        "address": "direction@hotel-a.localhost",
+        "display_name": "Direction",
+        "color_tag": "#18181b",
+        "signature_html": "",
+        "signature_photo_file_id": None,
+        "stalwart_principal": "direction@hotel-a.localhost",
+        "credentials_encrypted": "x",
+        "is_default": False,
+    },
+]
+
+
+def test_impersonating_assistance_cannot_read_the_client_mailboxes(client, admin_user):
+    """Une session d'assistance ne lit **que** les boîtes rattachées à son login.
+
+    L'admin Pierre n'a aucun rattachement dans l'hôtel : il administre les clients
+    (routes `/api/admin`) mais ne voit aucune de leurs boîtes, même privilégié.
+    """
+    token = create_access_token(admin_user, org_id=1, impersonating=True)
+    db = _MailDb(rows=_CLIENT_MAILBOXES, grants={})
+    fastapi_app.dependency_overrides[mail_router.get_db] = lambda: db
+    try:
+        resp = client.get(
+            "/api/mail/accounts", headers={"Authorization": f"Bearer {token}"}
+        )
+    finally:
+        fastapi_app.dependency_overrides.pop(mail_router.get_db, None)
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+def test_platform_admin_only_sees_explicitly_granted_boxes():
+    """Le cumul « admin global + boîte attribuée » ne donne pas les boîtes des clients."""
+    # Aucune boîte rattachée : même privilégié, zéro boîte visible.
+    empty = _MailDb(rows=_CLIENT_MAILBOXES, grants={})
+    repository = mail_router.MailRepository(
+        empty, 1, user_id=1, permissions=list(access.ALL_PERMISSIONS), privileged=True
+    )
+    assert repository.list() == []
+
+    # Une seule boîte attribuée : c'est la seule visible.
+    granted = _MailDb(rows=_CLIENT_MAILBOXES, grants={1: {2}})
+    repository = mail_router.MailRepository(
+        granted, 1, user_id=1, permissions=list(access.ALL_PERMISSIONS), privileged=True
+    )
+    assert [row["id"] for row in repository.list()] == [2]

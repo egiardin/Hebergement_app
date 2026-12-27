@@ -22,6 +22,15 @@ class InvitationConflict(Exception):
     """
 
 
+class OrgConflict(Exception):
+    """Un **domaine** est déjà rattaché à une autre organisation.
+
+    Levée quand la création ou la modification se heurte à la contrainte
+    `UNIQUE` de `organizations.domain` — y compris lors de deux demandes
+    concurrentes pour le même domaine. Le routeur la traduit en **409**.
+    """
+
+
 def get_connection():
     """Ouvre une connexion PostgreSQL (utilisée en dépendance FastAPI)."""
     return psycopg2.connect(DATABASE_URL)
@@ -155,14 +164,15 @@ class PgRepo:
     # --- Organisations / Admin --------------------------------------------
     def get_org(self, org_id: int) -> Optional[dict]:
         return self._one(
-            "SELECT id, name, domain, plan FROM organizations WHERE id = %s",
+            "SELECT id, name, domain, plan, status, archived_at "
+            "FROM organizations WHERE id = %s",
             (org_id,),
         )
 
     def list_orgs_with_stats(self, days: int = 7) -> list[dict]:
         return self._query(
             """
-            SELECT o.id, o.name, o.domain, o.plan,
+            SELECT o.id, o.name, o.domain, o.plan, o.status, o.archived_at,
                    (SELECT COUNT(*) FROM mailboxes m WHERE m.org_id = o.id) AS mailbox_count,
                    (SELECT COUNT(*) FROM bot_hits b
                      WHERE b.domain = o.domain
@@ -172,6 +182,122 @@ class PgRepo:
             """,
             (days,),
         )
+
+    def create_org(
+        self,
+        name: str,
+        domain: str,
+        plan: str,
+        actor_user_id: Optional[int] = None,
+    ) -> dict:
+        """Crée une organisation (état `active`) **et** journalise l'acte.
+
+        Aucun compte ni rattachement de boîte n'est créé ici : **le créateur
+        d'une organisation ne reçoit aucun rattachement automatique** (l'accès se
+        donne ensuite, explicitement, par invitation ou par désignation).
+        Un domaine déjà pris lève `OrgConflict` (contrainte `UNIQUE`).
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO organizations (name, domain, plan, status)
+                    VALUES (%s, %s, %s, 'active')
+                    RETURNING id, name, domain, plan, status, archived_at
+                    """,
+                    (name, domain, plan),
+                )
+            except psycopg2.errors.UniqueViolation as exc:
+                raise OrgConflict(domain) from exc
+            org = dict(cur.fetchone())
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'organization_created', %s::jsonb)
+                """,
+                (org["id"], actor_user_id, json.dumps({"domain": domain, "plan": plan})),
+            )
+            return org
+
+    def update_org(
+        self,
+        org_id: int,
+        name: str,
+        domain: str,
+        plan: str,
+        actor_user_id: Optional[int] = None,
+    ) -> dict:
+        """Met à jour l'identité d'une organisation et journalise l'acte.
+
+        Un domaine déjà pris par une **autre** organisation lève `OrgConflict`.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            try:
+                cur.execute(
+                    """
+                    UPDATE organizations SET name = %s, domain = %s, plan = %s
+                     WHERE id = %s
+                    RETURNING id, name, domain, plan, status, archived_at
+                    """,
+                    (name, domain, plan, org_id),
+                )
+            except psycopg2.errors.UniqueViolation as exc:
+                raise OrgConflict(domain) from exc
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(org_id)
+            org = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'organization_updated', %s::jsonb)
+                """,
+                (org_id, actor_user_id, json.dumps({"domain": domain, "plan": plan})),
+            )
+            return org
+
+    def set_org_status(
+        self, org_id: int, status: str, actor_user_id: Optional[int] = None
+    ) -> dict:
+        """Archive (`archived`) ou réactive (`active`) une organisation.
+
+        Opération **réversible** : rien n'est supprimé (comptes, boîtes, droits
+        et historiques conservés). L'archivage date l'organisation, la
+        réactivation efface cette date.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                """
+                UPDATE organizations
+                   SET status = %s,
+                       archived_at = CASE WHEN %s = 'archived' THEN NOW() ELSE NULL END
+                 WHERE id = %s
+                RETURNING id, name, domain, plan, status, archived_at
+                """,
+                (status, status, org_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(org_id)
+            org = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, %s, '{}'::jsonb)
+                """,
+                (
+                    org_id,
+                    actor_user_id,
+                    "organization_archived" if status == "archived" else "organization_reactivated",
+                ),
+            )
+            return org
 
     # --- Analytics GEO -----------------------------------------------------
     def analytics_summary(self, domain: str, days: int) -> dict:
@@ -641,8 +767,13 @@ class PgRepo:
         expires_at: datetime,
         invited_by: Optional[int] = None,
         full_name: str = "",
+        org_role: str = "member",
     ) -> dict:
         """Crée une invitation **en attente** pour (hôtel, adresse).
+
+        `org_role` porte le rôle d'hôtel visé : `member` (défaut) ou `admin`
+        (inviter l'administrateur de l'organisation). L'activation crée le compte
+        avec ce rôle ; un admin d'hôtel ne reçoit aucune permission stockée.
 
         L'index unique partiel `idx_invitations_pending_email` ne tient pas
         compte de l'échéance : une invitation **expirée** encore non consommée
@@ -670,10 +801,10 @@ class PgRepo:
                     """
                     INSERT INTO invitations
                         (org_id, email, full_name, token_hash, permissions, mailbox_ids,
-                         expires_at, invited_by)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                         expires_at, invited_by, org_role)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id, org_id, email, full_name, permissions, mailbox_ids,
-                              expires_at, consumed_at, revoked_at, delivery_status
+                              expires_at, consumed_at, revoked_at, delivery_status, org_role
                     """,
                     (
                         org_id,
@@ -684,6 +815,7 @@ class PgRepo:
                         list(mailbox_ids),
                         expires_at,
                         invited_by,
+                        org_role,
                     ),
                 )
                 row = dict(cur.fetchone())
@@ -703,7 +835,7 @@ class PgRepo:
             """
             SELECT i.id, i.email, i.full_name, i.permissions, i.mailbox_ids,
                    i.expires_at, i.consumed_at, i.revoked_at, i.created_at,
-                   i.delivery_status, i.delivery_error, u.email AS invited_by_email
+                   i.delivery_status, i.delivery_error, i.org_role, u.email AS invited_by_email
               FROM invitations i
               LEFT JOIN users u ON u.id = i.invited_by
              WHERE i.org_id = %s
@@ -716,7 +848,7 @@ class PgRepo:
         return self._one(
             """
             SELECT id, org_id, email, full_name, permissions, mailbox_ids,
-                   expires_at, consumed_at, revoked_at, invited_by
+                   expires_at, consumed_at, revoked_at, invited_by, org_role
               FROM invitations
              WHERE token_hash = %s
             """,
@@ -727,7 +859,7 @@ class PgRepo:
         return self._one(
             """
             SELECT id, org_id, email, full_name, permissions, mailbox_ids,
-                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error
+                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error, org_role
               FROM invitations
              WHERE id = %s AND org_id = %s
             """,
@@ -806,7 +938,7 @@ class PgRepo:
                    AND consumed_at IS NULL
                    AND revoked_at IS NULL
                    AND expires_at > NOW()
-                RETURNING id, org_id, email, full_name, permissions, mailbox_ids
+                RETURNING id, org_id, email, full_name, permissions, mailbox_ids, org_role
                 """,
                 (token_hash,),
             )
@@ -814,11 +946,12 @@ class PgRepo:
             if row is None:
                 return None
             invitation = dict(row)
+            org_role = invitation.get("org_role") or "member"
             cur.execute(
                 """
                 INSERT INTO users
                     (org_id, email, password_hash, full_name, role, org_role, access_migrated_at)
-                VALUES (%s, %s, %s, %s, 'client', 'member', NOW())
+                VALUES (%s, %s, %s, %s, 'client', %s, NOW())
                 RETURNING id, email, full_name, role, org_role, status
                 """,
                 (
@@ -826,10 +959,17 @@ class PgRepo:
                     email,
                     password_hash,
                     full_name or invitation["full_name"] or email,
+                    org_role,
                 ),
             )
             created = dict(cur.fetchone())
-            permissions = [value for value in (invitation["permissions"] or [])]
+            # Un administrateur d'hôtel tire tous ses droits de son rôle : on ne
+            # lui stocke aucune permission (invariant « droits dérivés du rôle »).
+            permissions = (
+                []
+                if org_role == "admin"
+                else [value for value in (invitation["permissions"] or [])]
+            )
             cur.execute(
                 """
                 SELECT id FROM mailboxes

@@ -17,6 +17,7 @@ from .. import access, validation
 from ..db import PgRepo
 from ..deps import get_repo, require_admin
 from ..security import create_access_token, hash_password, impersonation_expires_minutes
+from ..services import organizations
 
 router = APIRouter()
 
@@ -42,12 +43,110 @@ class OrgRoleUpdate(BaseModel):
     org_role: str
 
 
+class NewOrganization(BaseModel):
+    name: str
+    domain: str
+    plan: str = "analyse"
+
+
+class OrganizationUpdate(BaseModel):
+    name: str
+    domain: str
+    plan: str
+
+
+class AdminInvite(BaseModel):
+    email: str
+    full_name: str = ""
+
+
+def _service(call):
+    """Traduit une erreur métier du service en réponse HTTP explicite."""
+    try:
+        return call()
+    except organizations.OrganizationError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
 @router.get("/organizations")
 def list_organizations(
     user: dict = Depends(require_admin),
     repo: PgRepo = Depends(get_repo),
 ):
-    return repo.list_orgs_with_stats(days=7)
+    return _service(lambda: organizations.list_organizations(repo, user, days=7))
+
+
+@router.post("/organizations", status_code=201)
+def create_organization(
+    body: NewOrganization,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Crée une organisation (hôtel, restaurant **ou Pierre elle-même**).
+
+    Aucun compte ni rattachement n'est créé : le créateur ne reçoit **aucun**
+    accès automatique. `409` si le domaine est déjà pris, `422` si l'entrée est
+    invalide.
+    """
+    return _service(
+        lambda: organizations.create_organization(
+            repo, user, name=body.name, domain=body.domain, plan=body.plan
+        )
+    )
+
+
+@router.put("/organizations/{org_id}")
+def update_organization(
+    org_id: int,
+    body: OrganizationUpdate,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Modifie l'identité d'une organisation (nom, domaine, formule)."""
+    return _service(
+        lambda: organizations.update_organization(
+            repo, user, org_id, name=body.name, domain=body.domain, plan=body.plan
+        )
+    )
+
+
+@router.post("/organizations/{org_id}/archive")
+def archive_organization(
+    org_id: int,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Archive une organisation (**réversible**, rien n'est supprimé)."""
+    return _service(lambda: organizations.archive_organization(repo, user, org_id))
+
+
+@router.post("/organizations/{org_id}/reactivate")
+def reactivate_organization(
+    org_id: int,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Réactive une organisation archivée."""
+    return _service(lambda: organizations.reactivate_organization(repo, user, org_id))
+
+
+@router.post("/organizations/{org_id}/invitations", status_code=201)
+def invite_organization_admin(
+    org_id: int,
+    body: AdminInvite,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Invite l'**administrateur** d'une organisation (premier admin).
+
+    Le client choisit son mot de passe à l'activation. `invitation_url` n'est
+    montré **qu'ici** (seule l'empreinte du jeton est stockée).
+    """
+    return _service(
+        lambda: organizations.invite_admin(
+            repo, user, org_id, email=body.email, full_name=body.full_name
+        )
+    )
 
 
 @router.post("/impersonate/{org_id}")

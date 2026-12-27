@@ -14,7 +14,7 @@ import psycopg2
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import InvitationConflict
+from app.db import InvitationConflict, OrgConflict
 from app.deps import get_repo
 from app.main import app as fastapi_app
 from app.security import hash_password
@@ -26,12 +26,16 @@ ORG_HOTEL_A = {
     "name": "Hôtel A",
     "domain": "hotel-a.localhost",
     "plan": "heberge",
+    "status": "active",
+    "archived_at": None,
 }
 ORG_RESTO_B = {
     "id": 2,
     "name": "Resto B",
     "domain": "resto-b.localhost",
     "plan": "analyse",
+    "status": "active",
+    "archived_at": None,
 }
 
 ADMIN_PASSWORD = "admin1234"
@@ -90,7 +94,12 @@ class FakeRepo:
     """Implémentation en mémoire de l'interface PgRepo pour les tests."""
 
     def __init__(self):
-        self.orgs = {ORG_HOTEL_A["id"]: ORG_HOTEL_A, ORG_RESTO_B["id"]: ORG_RESTO_B}
+        # Copies : les mutations (renommage, archivage) ne doivent **jamais**
+        # contaminer les constantes de module partagées entre tests.
+        self.orgs = {
+            ORG_HOTEL_A["id"]: dict(ORG_HOTEL_A),
+            ORG_RESTO_B["id"]: dict(ORG_RESTO_B),
+        }
         self.users_by_email = {}
         self.users_by_id = {}
         self.documents = []
@@ -302,6 +311,7 @@ class FakeRepo:
         expires_at,
         invited_by=None,
         full_name="",
+        org_role="member",
     ):
         now = datetime.now(timezone.utc)
         for existing in self.invitations.values():
@@ -332,6 +342,7 @@ class FakeRepo:
             "delivery_status": "pending",
             "delivery_error": None,
             "invited_by": invited_by,
+            "org_role": org_role,
         }
         self.invitations[invitation_id] = invitation
         self.log_access_event(org_id, invited_by, "invitation_created", None, {"email": email})
@@ -351,6 +362,7 @@ class FakeRepo:
             "created_at": invitation.get("created_at"),
             "delivery_status": invitation["delivery_status"],
             "delivery_error": invitation["delivery_error"],
+            "org_role": invitation.get("org_role", "member"),
             "invited_by_email": actor["email"] if actor else None,
         }
 
@@ -376,6 +388,7 @@ class FakeRepo:
                 "id", "org_id", "email", "full_name", "permissions", "mailbox_ids",
                 "expires_at", "consumed_at", "revoked_at", "delivery_status", "delivery_error",
             )},
+            "org_role": invitation.get("org_role", "member"),
         }
 
     def revoke_invitation(self, invitation_id, org_id, actor_user_id=None):
@@ -431,15 +444,18 @@ class FakeRepo:
                 for mailbox in self.org_mailboxes.get(invitation["org_id"], [])
             )
         ]
+        org_role = invitation.get("org_role") or "member"
         created = self.create_user_with_access(
             org_id=invitation["org_id"],
             email=email,
             password_hash=password_hash,
             full_name=full_name or invitation["full_name"] or email,
             role="client",
-            permissions=list(invitation["permissions"]),
+            # Un administrateur d'hôtel tire ses droits de son rôle : aucune
+            # permission stockée (même invariant que `PgRepo.accept_invitation`).
+            permissions=[] if org_role == "admin" else list(invitation["permissions"]),
             mailbox_ids=allowed,
-            org_role="member",
+            org_role=org_role,
         )
         created["org_id"] = invitation["org_id"]
         return created
@@ -466,7 +482,74 @@ class FakeRepo:
         return self.orgs.get(org_id)
 
     def list_orgs_with_stats(self, days=7):
-        return self.org_stats
+        stats = {row["id"]: row for row in self.org_stats}
+        rows = []
+        for org in sorted(self.orgs.values(), key=lambda item: item["id"]):
+            extra = stats.get(org["id"], {})
+            rows.append(
+                {
+                    "id": org["id"],
+                    "name": org["name"],
+                    "domain": org["domain"],
+                    "plan": org["plan"],
+                    "status": org.get("status", "active"),
+                    "archived_at": org.get("archived_at"),
+                    "mailbox_count": extra.get(
+                        "mailbox_count", len(self.org_mailboxes.get(org["id"], []))
+                    ),
+                    "hits_7d": extra.get("hits_7d", 0),
+                }
+            )
+        return rows
+
+    # --- Organisations (console Administration Pierre) --------------------
+    def create_org(self, name, domain, plan, actor_user_id=None):
+        if any(org["domain"] == domain for org in self.orgs.values()):
+            raise OrgConflict(domain)
+        org_id = max(self.orgs, default=0) + 1
+        org = {
+            "id": org_id,
+            "name": name,
+            "domain": domain,
+            "plan": plan,
+            "status": "active",
+            "archived_at": None,
+        }
+        self.orgs[org_id] = org
+        self.log_access_event(
+            org_id, actor_user_id, "organization_created", None,
+            {"domain": domain, "plan": plan},
+        )
+        return dict(org)
+
+    def update_org(self, org_id, name, domain, plan, actor_user_id=None):
+        if any(
+            org["id"] != org_id and org["domain"] == domain
+            for org in self.orgs.values()
+        ):
+            raise OrgConflict(domain)
+        org = self.orgs.get(org_id)
+        if org is None:
+            raise KeyError(org_id)
+        org.update({"name": name, "domain": domain, "plan": plan})
+        self.log_access_event(
+            org_id, actor_user_id, "organization_updated", None,
+            {"domain": domain, "plan": plan},
+        )
+        return dict(org)
+
+    def set_org_status(self, org_id, status, actor_user_id=None):
+        org = self.orgs.get(org_id)
+        if org is None:
+            raise KeyError(org_id)
+        org["status"] = status
+        org["archived_at"] = datetime.now(timezone.utc) if status == "archived" else None
+        self.log_access_event(
+            org_id,
+            actor_user_id,
+            "organization_archived" if status == "archived" else "organization_reactivated",
+        )
+        return dict(org)
 
     def analytics_summary(self, domain, days):
         data = dict(self.summary)

@@ -46,6 +46,9 @@ MIGRATION_PATH = os.path.join(
 MIGRATION_002_PATH = os.path.join(
     os.path.dirname(__file__), "..", "migrations", "002_dashboard_site_events.sql"
 )
+MIGRATION_005_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "migrations", "005_platform_organizations.sql"
+)
 
 CLIENT_PERMISSIONS = {
     "dashboard.read",
@@ -128,8 +131,23 @@ def _migration_sql() -> str:
 
 
 def _apply_migration(conn) -> None:
+    """Chaîne réelle de bascule des accès hôtel : `003` **puis** `005`.
+
+    `005` ajoute l'état d'organisation et le rôle porté par l'invitation ; le
+    dépôt (`PgRepo`) en dépend, donc la chaîne appliquée par ces tests reflète
+    l'ordre de production. Les deux migrations sont idempotentes et rejouables.
+    """
     with conn.cursor() as cur:
         cur.execute(_migration_sql())
+    _apply_005(conn)
+
+
+def _apply_005(conn) -> None:
+    """Applique `005` (état d'organisation réversible + rôle d'invitation)."""
+    with open(MIGRATION_005_PATH, encoding="utf-8") as handle:
+        sql = handle.read()
+    with conn.cursor() as cur:
+        cur.execute(sql)
 
 
 def _apply_002(conn) -> None:
@@ -864,3 +882,119 @@ def test_mailboxes_add_seminaires_is_idempotent_without_granting(pg, pilot_pg_en
     # Aucun mot de passe Stalwart remis à zéro, aucun accès automatique ajouté.
     assert admin.accounts and all(reset is False for _, reset in admin.accounts)
     assert links_after == links_before
+
+
+# --- 9. Migration 005 : console Administration Pierre (organisations) -------
+
+
+def test_migration_005_is_additive_and_keeps_existing_accounts(pg):
+    """`005` ajoute l'état d'organisation **sans rien déplacer ni supprimer**.
+
+    Les organisations et comptes existants sont intacts (identité et mots de
+    passe hachés préservés) ; chacune des organisations reçoit l'état `active`
+    par défaut ; le rejeu est idempotent. Compatible avec les comptes déjà en
+    base (aucune reprise rétroactive).
+    """
+    _seed(pg)
+    with pg.cursor() as cur:
+        cur.execute("SELECT id, name, domain, plan FROM organizations ORDER BY id")
+        orgs_before = cur.fetchall()
+        cur.execute("SELECT id, email, password_hash, role FROM users ORDER BY id")
+        users_before = cur.fetchall()
+
+    _apply_migration(pg)  # 003 puis 005 — ordre de production
+
+    with pg.cursor() as cur:
+        # Rien n'a bougé : ni organisations, ni comptes (identité et mot de passe).
+        cur.execute("SELECT id, name, domain, plan FROM organizations ORDER BY id")
+        assert cur.fetchall() == orgs_before
+        cur.execute("SELECT id, email, password_hash, role FROM users ORDER BY id")
+        assert cur.fetchall() == users_before
+        # État posé : `active` par défaut, jamais archivé.
+        cur.execute("SELECT status, archived_at FROM organizations ORDER BY id")
+        assert cur.fetchall() == [("active", None), ("active", None)]
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'organizations'"
+        )
+        columns = {row[0] for row in cur.fetchall()}
+    assert {"status", "archived_at"} <= columns
+
+    # Rejeu : idempotent, l'état ne change pas.
+    _apply_migration(pg)
+    with pg.cursor() as cur:
+        cur.execute("SELECT status, archived_at FROM organizations ORDER BY id")
+        assert cur.fetchall() == [("active", None), ("active", None)]
+
+
+def test_migration_005_archive_is_reversible_and_journalized(pg):
+    """L'archivage ne supprime rien, reste contraint et se réactive."""
+    _seed(pg)
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+
+    # Un état hors vocabulaire est refusé par la contrainte CHECK.
+    with pg.cursor() as cur, pytest.raises(psycopg2.errors.CheckViolation):
+        cur.execute("UPDATE organizations SET status = 'supprime' WHERE id = 1")
+
+    archived = repo.set_org_status(1, "archived", actor_user_id=1)
+    assert archived["status"] == "archived"
+    assert archived["archived_at"] is not None
+    # Rien n'est supprimé : comptes et boîtes de l'organisation restent en place.
+    with pg.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM users WHERE org_id = 1")
+        assert cur.fetchone()[0] == 2
+        cur.execute("SELECT COUNT(*) FROM mailboxes WHERE org_id = 1")
+        assert cur.fetchone()[0] == 3
+        # L'acte est journalisé : acteur, organisation, action.
+        cur.execute(
+            "SELECT actor_user_id, action FROM access_audit"
+            " WHERE org_id = 1 ORDER BY id DESC LIMIT 1"
+        )
+        assert cur.fetchone() == (1, "organization_archived")
+
+    reactivated = repo.set_org_status(1, "active", actor_user_id=1)
+    assert reactivated["status"] == "active"
+    assert reactivated["archived_at"] is None
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT action FROM access_audit WHERE org_id = 1 ORDER BY id DESC LIMIT 1"
+        )
+        assert cur.fetchone()[0] == "organization_reactivated"
+
+
+def test_migration_005_invitation_carries_the_first_admin_role(pg):
+    """`005` : l'invitation porte `org_role` ; l'activation crée un admin d'hôtel.
+
+    Aucune permission n'est stockée : l'admin d'hôtel tire ses droits de son rôle.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    # `_seed` insère des id explicites : on aligne la séquence pour que la
+    # création applicative ci-dessous n'entre pas en conflit.
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users))"
+        )
+    repo = PgRepo(pg)
+
+    created = repo.create_invitation(
+        org_id=2,
+        email="patron@resto-b.localhost",
+        token_hash="hash-admin-invite",
+        permissions=[],
+        mailbox_ids=[],
+        expires_at=_future(),
+        org_role="admin",
+    )
+    assert created["org_role"] == "admin"
+
+    accepted = repo.accept_invitation(
+        token_hash="hash-admin-invite",
+        email="patron@resto-b.localhost",
+        password_hash="hash-patron",
+        full_name="Patron",
+        mailbox_ids=[],
+    )
+    assert accepted["org_role"] == access.ORG_ROLE_ADMIN
+    assert _permissions(pg, accepted["id"]) == set()  # droits dérivés du rôle
