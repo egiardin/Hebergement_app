@@ -86,6 +86,48 @@ function mockList(orgs) {
   });
 }
 
+// Accès de l'organisation B (org 2) : un seul login, aucune boîte — de quoi
+// distinguer sans ambiguïté les deux établissements.
+const ACCESS_B = {
+  organization: { id: 2, name: "Pierre", domain: "pierre-ai.fr" },
+  mailboxes: [],
+  catalog: ACCESS.catalog,
+  permission_labels: ACCESS.permission_labels,
+  users: [
+    {
+      id: 90,
+      email: "equipe@pierre-ai.fr",
+      full_name: "Équipe Pierre",
+      org_role: "member",
+      status: "active",
+      permissions: [],
+      mailbox_ids: [],
+      effective_permissions: [],
+    },
+  ],
+};
+
+/**
+ * Met en attente **chaque** demande d'accès et rend la main sur l'ordre d'arrivée
+ * des réponses : c'est la seule façon de rejouer une sélection A → B → A dont les
+ * réponses reviennent dans le désordre.
+ */
+function deferAccess() {
+  const pending = { 1: [], 2: [] };
+  apiMock.get.mockImplementation((path) => {
+    if (path === "/admin/organizations") return Promise.resolve(ORGS);
+    const match = path.match(/\/admin\/organizations\/(\d+)\/access$/);
+    if (!match) return Promise.resolve(null);
+    const id = Number(match[1]);
+    return new Promise((resolve, reject) => {
+      pending[id].push({ resolve, reject });
+    });
+  });
+  return pending;
+}
+
+const orgSelector = () => screen.getByRole("combobox", { name: "Organisation" });
+
 beforeEach(() => {
   auth.state = { isAdmin: true, ready: true };
   apiMock.get.mockReset();
@@ -241,5 +283,56 @@ describe("AdminPage — console Administration Pierre", () => {
     expect(within(logins).getByText("Consulter le Dashboard, Lire les messages")).toBeTruthy();
     // Seul le membre expose des cases : 2 permissions + 1 boîte.
     expect(within(logins).getAllByRole("checkbox")).toHaveLength(3);
+  });
+
+  it("n'expose les accès que de l'organisation sélectionnée (réponses décalées A → B → A)", async () => {
+    const pending = deferAccess();
+    render(<AdminPage />);
+    await screen.findByText("Organisations");
+
+    // Chargement initial de A : on le résout.
+    await waitFor(() => expect(pending[1]).toHaveLength(1));
+    pending[1][0].resolve(ACCESS);
+    expect(await screen.findByText("membre@hotel-a.localhost")).toBeTruthy();
+    const loginsA = screen.getByText("Logins et accès").closest("section");
+    expect(within(loginsA).getByRole("button", { name: "Enregistrer les droits" })).toBeTruthy();
+
+    // On sélectionne B (réponse lente) : les accès de A ne doivent **plus** être
+    // visibles ni modifiables pendant le chargement du bon établissement.
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    expect(await screen.findByText("Chargement des accès…")).toBeTruthy();
+    expect(screen.queryByText("membre@hotel-a.localhost")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Enregistrer les droits" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: /Rôle d'hôtel/ })).toBeNull();
+
+    // Retour sur A avant que B ne réponde : nouvelle demande pour A.
+    fireEvent.change(orgSelector(), { target: { value: "1" } });
+    await waitFor(() => expect(pending[1]).toHaveLength(2));
+    pending[1][1].resolve(ACCESS);
+    expect(await screen.findByText("membre@hotel-a.localhost")).toBeTruthy();
+
+    // La réponse **tardive** de B (sélection abandonnée) arrive ensuite : ignorée.
+    pending[2][0].resolve(ACCESS_B);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("membre@hotel-a.localhost")).toBeTruthy();
+    expect(screen.queryByText("equipe@pierre-ai.fr")).toBeNull();
+  });
+
+  it("ignore l'erreur tardive d'une sélection abandonnée", async () => {
+    const pending = deferAccess();
+    render(<AdminPage />);
+    await screen.findByText("Organisations");
+    await waitFor(() => expect(pending[1]).toHaveLength(1));
+
+    // On abandonne A pour B, puis la demande de A échoue (tardivement).
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    pending[1][0].reject({ detail: "Accès de A indisponibles" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // L'erreur d'une sélection abandonnée ne s'affiche pas.
+    expect(screen.queryByText("Accès de A indisponibles")).toBeNull();
+
+    // La réponse de B, elle, s'affiche normalement.
+    pending[2][0].resolve(ACCESS_B);
+    expect(await screen.findByText("equipe@pierre-ai.fr")).toBeTruthy();
   });
 });

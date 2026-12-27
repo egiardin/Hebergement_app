@@ -36,7 +36,7 @@ from cryptography.fernet import Fernet
 
 from app import access
 from app.config import DATABASE_URL
-from app.db import InvitationConflict, PgRepo
+from app.db import InvitationConflict, OrgArchived, PgRepo
 from app.services import organizations
 from fixtures import dataset, mailboxes, pilot, settings
 
@@ -1095,3 +1095,231 @@ def test_domain_change_is_allowed_without_dependencies_and_rejects_duplicates(pg
             name="Nouveau", domain="hotel-a.localhost", plan="analyse",
         )
     assert exc.value.status == 409
+
+
+# --- 11. Raccordement du super-admin à Pierre : rejeu non destructif ---------
+
+
+@pytest.fixture()
+def pierre_pg_env(monkeypatch):
+    """Raccordement du super-admin **déployé** à l'organisation Pierre.
+
+    Le login « Enzo » est le **même** compte que le super-admin du pilote
+    (`PILOT_ADMIN_EMAIL`) : c'est bien lui que `fixtures admin` rattache à Pierre.
+    """
+    monkeypatch.setenv("PIERRE_ADMIN_EMAIL", "pilote-admin@pierre-ai.fr")
+    monkeypatch.setenv("PIERRE_ADMIN_MAILBOX", "contact@pierre-ai.fr")
+    monkeypatch.setenv("PILOT_MAILBOX_PASSWORD", "secret-boite")
+    monkeypatch.setenv("MAIL_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "PIERRE_DOMAIN", "pierre-ai.fr")
+    monkeypatch.setattr(settings, "PIERRE_ORG_NAME", "Pierre")
+
+
+def test_admin_and_pilot_replays_keep_pierre_org_and_removed_mailbox(
+    pg, pilot_pg_env, pierre_pg_env
+):
+    """Chaîne complète : pilote → rattachement Pierre → retrait → rejeux.
+
+    Après le **premier rattachement** du super-admin à Pierre, sa boîte explicite
+    est retirée depuis la console. Un rejeu de `fixtures admin` ne la **réattribue
+    pas**, et un rejeu de `fixtures pilot` **conserve** l'organisation Pierre du
+    compte (son `org_id` n'est jamais ramené à `NULL` par le provisionnement du
+    super-admin). L'identité, le mot de passe et le rôle sont préservés, et aucun
+    compte ni boîte d'un client n'est déplacé.
+    """
+    _apply_002(pg)
+    _apply_migration(pg)
+    _provision_pilot(pg)
+
+    admin_email = "pilote-admin@pierre-ai.fr"
+    super_admin_id = _user_id(pg, admin_email)
+    with pg.cursor() as cur:
+        cur.execute("SELECT password_hash FROM users WHERE id = %s", (super_admin_id,))
+        password_before = cur.fetchone()[0]
+
+    # 1) Premier rattachement explicite à l'organisation Pierre.
+    asyncio.run(pilot.attach_super_admin(pg, _FakeStalwart(), log=lambda *_: None))
+
+    pierre_org_id = _org_id(pg, settings.PIERRE_DOMAIN)
+    admin_mailbox_id = _mailbox_id(pg, "contact@pierre-ai.fr")
+    with pg.cursor() as cur:
+        cur.execute("SELECT org_id, role FROM users WHERE id = %s", (super_admin_id,))
+        assert cur.fetchone() == (pierre_org_id, "admin")
+    assert _links(pg, super_admin_id) == {admin_mailbox_id}
+
+    # 2) Retrait **explicite** de la boîte depuis la console Pierre.
+    with pg.cursor() as cur:
+        cur.execute(
+            "DELETE FROM user_mailboxes WHERE user_id = %s AND mailbox_id = %s",
+            (super_admin_id, admin_mailbox_id),
+        )
+
+    # 3) Rejeu de `fixtures admin` : la boîte retirée n'est **pas** réattribuée.
+    asyncio.run(pilot.attach_super_admin(pg, _FakeStalwart(), log=lambda *_: None))
+    assert _links(pg, super_admin_id) == set()
+
+    # 4) Rejeu de `fixtures pilot` : l'organisation Pierre est **conservée**.
+    _provision_pilot(pg)
+
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT id, org_id, role, password_hash FROM users WHERE email = %s",
+            (admin_email,),
+        )
+        user_id_after, org_id_after, role_after, password_after = cur.fetchone()
+    assert user_id_after == super_admin_id   # identifiant préservé
+    assert org_id_after == pierre_org_id     # organisation Pierre conservée
+    assert role_after == "admin"             # rôle global préservé
+    assert password_after == password_before  # mot de passe préservé
+    assert _links(pg, super_admin_id) == set()  # boîte toujours retirée
+
+    # Aucun compte ni boîte d'un client n'a été déplacé : la direction du pilote est
+    # restée dans son hôtel, avec ses boîtes.
+    domain = settings.PILOT_DOMAIN
+    direction_id = _user_id(pg, f"direction@{domain}")
+    pilot_org_id = _org_id(pg, domain)
+    with pg.cursor() as cur:
+        cur.execute("SELECT org_id FROM users WHERE id = %s", (direction_id,))
+        assert cur.fetchone()[0] == pilot_org_id
+    assert _links(pg, direction_id) == {
+        _mailbox_id(pg, f"reservation@{domain}"),
+        _mailbox_id(pg, f"direction@{domain}"),
+    }
+
+
+# --- 12. Archivage dans la transaction d'invitation (constat de revue 4) ----
+
+def test_archive_committed_first_refuses_every_invitation_write(pg, pg_conn_factory):
+    """Ordre 1 — l'archivage est validé **en premier**.
+
+    L'état de l'organisation est vérifié **dans la même transaction** que
+    l'écriture. Avec deux connexions, on archive sur une connexion (validée) puis
+    on tente, sur une seconde connexion (transaction réelle, sans autocommit), la
+    création, la rotation et la consommation d'une invitation : chacune reçoit
+    `OrgArchived` et **n'écrit rien** — aucune invitation, l'ancien jeton intact,
+    aucun compte créé. L'échéance de l'invitation d'origine est **préservée** à
+    l'archivage comme à la réactivation.
+    """
+    _apply_migration(pg)
+    _seed(pg)
+    # `_seed` insère des id explicites : on aligne la séquence pour que la
+    # création applicative du compte (activation du lien) n'entre pas en conflit.
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users))"
+        )
+    repo = PgRepo(pg)
+
+    # Invitation « historique » émise pendant que l'organisation est active.
+    created = repo.create_invitation(
+        org_id=1,
+        email="collab@hotel-a.localhost",
+        token_hash="tok-keep",
+        permissions=["dashboard.read"],
+        mailbox_ids=[],
+        expires_at=_future(),
+    )
+    with pg.cursor() as cur:
+        cur.execute("SELECT expires_at FROM invitations WHERE id = %s", (created["id"],))
+        original_expiry = cur.fetchone()[0]
+
+    # Archivage sur une **autre** connexion, validé avant toute écriture.
+    conn_archive = pg_conn_factory()
+    PgRepo(conn_archive).set_org_status(1, "archived", actor_user_id=1)
+
+    conn_inv = pg_conn_factory()
+    repo_inv = PgRepo(conn_inv)
+    with pytest.raises(OrgArchived):
+        repo_inv.create_invitation(
+            org_id=1,
+            email="autre@hotel-a.localhost",
+            token_hash="tok-new",
+            permissions=[],
+            mailbox_ids=[],
+            expires_at=_future(),
+        )
+    with pytest.raises(OrgArchived):
+        repo_inv.rotate_invitation_token(created["id"], "tok-rotated", _future())
+    with pytest.raises(OrgArchived):
+        repo_inv.accept_invitation(
+            token_hash="tok-keep",
+            email="collab@hotel-a.localhost",
+            password_hash="hash-collab",
+            full_name="Collab",
+            mailbox_ids=[],
+        )
+
+    with pg.cursor() as cur:
+        # Aucune invitation ajoutée (la création refusée n'a rien écrit).
+        cur.execute("SELECT COUNT(*) FROM invitations WHERE org_id = 1")
+        assert cur.fetchone()[0] == 1
+        cur.execute(
+            "SELECT token_hash, consumed_at, expires_at FROM invitations WHERE id = %s",
+            (created["id"],),
+        )
+        token_hash, consumed_at, expiry = cur.fetchone()
+        assert token_hash == "tok-keep"       # rotation non appliquée
+        assert consumed_at is None            # jeton non consommé
+        assert expiry == original_expiry      # échéance préservée
+        # Aucun compte créé par la consommation refusée.
+        cur.execute("SELECT COUNT(*) FROM users WHERE email = 'collab@hotel-a.localhost'")
+        assert cur.fetchone()[0] == 0
+
+    # Réactivation : l'échéance initiale reste inchangée et le lien redevient
+    # utilisable tant qu'il n'a pas expiré (aucune prolongation à la réactivation).
+    PgRepo(conn_archive).set_org_status(1, "active", actor_user_id=1)
+    with pg.cursor() as cur:
+        cur.execute("SELECT expires_at FROM invitations WHERE id = %s", (created["id"],))
+        assert cur.fetchone()[0] == original_expiry
+    accepted = repo_inv.accept_invitation(
+        token_hash="tok-keep",
+        email="collab@hotel-a.localhost",
+        password_hash="hash-collab",
+        full_name="Collab",
+        mailbox_ids=[],
+    )
+    assert accepted is not None
+
+
+def test_invitation_lock_first_makes_the_archive_wait(pg, pg_conn_factory):
+    """Ordre 2 — l'écriture d'invitation est validée **en premier**.
+
+    Une transaction d'invitation tient le verrou de ligne d'organisation (même
+    instruction que `PgRepo._lock_org_for_write`). L'archivage concurrent, sur une
+    seconde connexion, **attend** la fin de cette transaction avant de
+    s'appliquer : le verrou sérialise les deux écritures, ce qui supprime
+    l'intervalle entre la lecture de l'état et l'écriture.
+    """
+    _apply_migration(pg)
+    _seed(pg)
+
+    # Connexion 1 : une écriture d'invitation « en cours » tient le verrou.
+    holder = pg_conn_factory()
+    with holder.cursor() as cur:
+        assert PgRepo._lock_org_for_write(cur, 1) == "active"
+
+    conn_archive = pg_conn_factory()
+    ready = threading.Event()
+    done = threading.Event()
+
+    def archive():
+        ready.set()
+        PgRepo(conn_archive).set_org_status(1, "archived", actor_user_id=1)
+        done.set()
+
+    thread = threading.Thread(target=archive)
+    thread.start()
+    ready.wait()               # l'archivage est sur le point de s'exécuter
+    # Tant que le verrou d'invitation est tenu, l'archivage ne peut pas aboutir.
+    assert not done.wait(0.5)
+    with pg.cursor() as cur:
+        cur.execute("SELECT status FROM organizations WHERE id = 1")
+        assert cur.fetchone()[0] == "active"   # rien n'a été validé
+
+    # L'invitation valide : le verrou est libéré, l'archivage se poursuit.
+    holder.commit()
+    thread.join(5)
+    assert done.is_set() and not thread.is_alive()
+    with pg.cursor() as cur:
+        cur.execute("SELECT status FROM organizations WHERE id = 1")
+        assert cur.fetchone()[0] == "archived"

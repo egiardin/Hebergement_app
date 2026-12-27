@@ -31,6 +31,18 @@ class OrgConflict(Exception):
     """
 
 
+class OrgArchived(Exception):
+    """L'organisation est **archivée** : l'opération d'invitation est refusée.
+
+    Levée par `PgRepo` quand le verrou de ligne sur `organizations`
+    (`SELECT … FOR UPDATE`) révèle, **dans la même transaction** que l'écriture,
+    que l'organisation vient d'être archivée — éventuellement par une
+    transaction concurrente validée en premier. La transaction est alors
+    annulée : aucun jeton n'est consommé, aucune invitation ni aucun compte n'est
+    écrit. Les appelants la traduisent en **409**.
+    """
+
+
 def get_connection():
     """Ouvre une connexion PostgreSQL (utilisée en dépendance FastAPI)."""
     return psycopg2.connect(DATABASE_URL)
@@ -169,6 +181,29 @@ class PgRepo:
             (org_id,),
         )
 
+    @staticmethod
+    def _lock_org_for_write(cur, org_id: int) -> str:
+        """Verrouille la ligne d'organisation et refuse si elle est archivée.
+
+        À appeler **dans la même transaction** que l'écriture d'invitation
+        (création, rotation, consommation). Le `SELECT … FOR UPDATE` sérialise
+        l'opération avec l'archivage (`set_org_status`, qui verrouille la même
+        ligne) : si l'archivage est validé en premier, cette transaction attend
+        son commit, constate l'état `archived` et lève `OrgArchived` — l'appelant
+        annule alors l'opération sans consommer le lien ni créer de compte. Levée
+        `KeyError` si l'organisation n'existe pas.
+        """
+        cur.execute(
+            "SELECT status FROM organizations WHERE id = %s FOR UPDATE", (org_id,)
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(org_id)
+        status = (row["status"] if isinstance(row, dict) else row[0]) or "active"
+        if status == "archived":
+            raise OrgArchived(org_id)
+        return status
+
     def org_domain_dependencies(self, org_id: int, domain: str) -> dict:
         """Compte les dépendances d'une organisation à son **domaine**.
 
@@ -297,6 +332,12 @@ class PgRepo:
         with self.conn, self.conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor
         ) as cur:
+            # Verrou de ligne **avant** l'écriture : l'archivage et la
+            # réactivation se sérialisent avec les écritures d'invitation
+            # (`create_invitation`, `rotate_invitation_token`,
+            # `accept_invitation`), qui prennent le même verrou. On ne refuse
+            # **pas** l'état `archived` ici : réactiver doit rester possible.
+            cur.execute("SELECT id FROM organizations WHERE id = %s FOR UPDATE", (org_id,))
             cur.execute(
                 """
                 UPDATE organizations
@@ -812,6 +853,10 @@ class PgRepo:
             with self.conn, self.conn.cursor(
                 cursor_factory=psycopg2.extras.RealDictCursor
             ) as cur:
+                # Verrou d'organisation dans la **même transaction** que la
+                # clôture/insertion ci-dessous : si l'archivage est validé en
+                # premier, `OrgArchived` annule tout — aucune invitation écrite.
+                self._lock_org_for_write(cur, org_id)
                 cur.execute(
                     """
                     UPDATE invitations
@@ -914,8 +959,22 @@ class PgRepo:
             return True
 
     def rotate_invitation_token(self, invitation_id: int, token_hash: str, expires_at: datetime) -> None:
-        """Relance : un seul jeton reste valide (l'ancien cesse de fonctionner)."""
-        with self.conn, self.conn.cursor() as cur:
+        """Relance : un seul jeton reste valide (l'ancien cesse de fonctionner).
+
+        Le verrou d'organisation est pris **avant** la rotation : un archivage
+        validé en premier fait échouer la relance (`OrgArchived`) et l'ancien
+        jeton reste inchangé. Aucune échéance n'est modifiée par ailleurs.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "SELECT org_id FROM invitations WHERE id = %s", (invitation_id,)
+            )
+            row = cur.fetchone()
+            if row is None:
+                return
+            self._lock_org_for_write(cur, row["org_id"])
             cur.execute(
                 """
                 UPDATE invitations
@@ -951,10 +1010,34 @@ class PgRepo:
         validations concurrentes ne peuvent pas produire deux comptes (la seconde
         ne trouve plus de ligne). Toute erreur (e-mail déjà pris, attribution
         invalide) annule la consommation du jeton.
+
+        L'état de l'organisation est vérifié **dans la même transaction** : le
+        verrou de ligne (`_lock_org_for_write`) précède la consommation du jeton,
+        si bien qu'un archivage validé en premier lève `OrgArchived` et annule
+        **tout** — le lien n'est pas consommé et aucun compte n'est créé.
         """
         with self.conn, self.conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor
         ) as cur:
+            # 1) Lire l'invitation candidate (sans verrou) pour connaître son
+            #    organisation.
+            cur.execute(
+                """
+                SELECT org_id FROM invitations
+                 WHERE token_hash = %s
+                   AND consumed_at IS NULL
+                   AND revoked_at IS NULL
+                   AND expires_at > NOW()
+                """,
+                (token_hash,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            # 2) Verrou d'organisation (annule tout si archivée).
+            self._lock_org_for_write(cur, row["org_id"])
+            # 3) Consommer le jeton : la course entre deux activations se résout
+            #    ici (la seconde ne trouve plus de ligne).
             cur.execute(
                 """
                 UPDATE invitations

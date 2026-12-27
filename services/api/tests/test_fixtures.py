@@ -556,9 +556,9 @@ def pierre_env(monkeypatch):
 
 
 def test_attach_super_admin_binds_the_existing_login(pierre_env):
-    # fetchone successifs : le login existant (7), l'organisation Pierre (5), puis
-    # la boîte (propriétaire absent + identifiant).
-    cur = RecordingCursor(rows=[(7,), (5,), None, (20,)])
+    # fetchone successifs : l'état du login existant (7, sans organisation, admin),
+    # l'organisation Pierre (5), puis la boîte (propriétaire absent + identifiant).
+    cur = RecordingCursor(rows=[(7, None, "admin"), (5,), None, (20,)])
     connection = FakeConnection(cur)
     admin = FakeMailboxAdmin()
     journal: list[str] = []
@@ -594,23 +594,50 @@ def test_attach_super_admin_refuses_an_unknown_login(pierre_env):
     assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
 
 
+def test_attach_super_admin_refuses_a_non_super_admin(pierre_env):
+    """Un compte **client** n'est jamais pris pour le super-admin déployé."""
+    cur = RecordingCursor(rows=[(7, None, "client")])
+    admin = FakeMailboxAdmin()
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(pilot.attach_super_admin(FakeConnection(cur), admin, log=lambda *_: None))
+    assert "super-admin" in str(excinfo.value)
+    # Rien n'est créé, ni organisation, ni boîte, ni rattachement.
+    assert admin.calls == []
+    assert all("INSERT INTO organizations" not in sql for sql, _ in cur.queries)
+    assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
+    assert all("UPDATE users SET org_id" not in sql for sql, _ in cur.queries)
+
+
+def test_attach_super_admin_refuses_to_move_a_client_account(pierre_env):
+    """Un login déjà rattaché à une **autre** organisation n'est pas déplacé."""
+    cur = RecordingCursor(rows=[(7, 9, "admin"), (5,)])
+    admin = FakeMailboxAdmin()
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(pilot.attach_super_admin(FakeConnection(cur), admin, log=lambda *_: None))
+    assert "déplace aucun compte" in str(excinfo.value)
+    assert admin.calls == []
+    assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
+    assert all("UPDATE users SET org_id" not in sql for sql, _ in cur.queries)
+
+
 def test_attach_super_admin_replay_is_non_destructive(pierre_env):
-    """Un rejeu réutilise le login, l'organisation et la boîte ; rien n'est dupliqué."""
-    rows = [(7,), (5,), None, (20,)]
-    first_cur = RecordingCursor(rows=list(rows))
-    second_cur = RecordingCursor(rows=list(rows))
+    """Un rejeu réutilise le login, l'organisation et la boîte ; aucune boîte
+    retirée n'est **réattribuée** et rien n'est dupliqué."""
+    first_cur = RecordingCursor(rows=[(7, None, "admin"), (5,), None, (20,)])
+    # Le login est **déjà** rattaché à l'organisation Pierre (id 5) : c'est un rejeu.
+    second_cur = RecordingCursor(rows=[(7, 5, "admin"), (5,), None, (20,)])
 
     asyncio.run(pilot.attach_super_admin(FakeConnection(first_cur), FakeMailboxAdmin(), log=lambda *_: None))
     asyncio.run(pilot.attach_super_admin(FakeConnection(second_cur), FakeMailboxAdmin(), log=lambda *_: None))
 
-    # Le rattachement de boîte reste idempotent (`ON CONFLICT DO NOTHING`) et le
-    # login n'est jamais recréé (aucun `INSERT INTO users`).
+    # Premier rattachement : la boîte explicite est attribuée.
+    assert (7, 20) in [
+        params for sql, params in first_cur.queries if sql.startswith("INSERT INTO user_mailboxes")
+    ]
+    # Rejeu : le login n'est jamais recréé et **aucune** boîte n'est réattribuée
+    # (une boîte retirée depuis Pierre resterait retirée).
     assert all("INSERT INTO users" not in sql for sql, _ in second_cur.queries)
-    assert all(
-        "ON CONFLICT DO NOTHING" in sql
-        for sql, _ in second_cur.queries
-        if sql.startswith("INSERT INTO user_mailboxes")
-    )
+    assert all("user_mailboxes" not in sql for sql, _ in second_cur.queries)
 
 
 def test_pierre_env_refuses_missing_credentials(monkeypatch):

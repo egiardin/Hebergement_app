@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Navigate } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthProvider.jsx";
@@ -26,16 +26,31 @@ export default function AdminPage() {
 
   const [orgs, setOrgs] = useState([]);
   const [orgId, setOrgId] = useState(null);
+  // Les accès portent l'identifiant de l'organisation dont ils proviennent : une
+  // réponse (ou une erreur) arrivée après un changement de sélection ne peut donc
+  // jamais s'afficher sous une autre organisation.
   const [access, setAccess] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  // Numéro de la dernière demande d'accès : une réponse dont le numéro n'est plus
+  // le courant vient d'une sélection **abandonnée** et doit être ignorée.
+  const accessRequest = useRef(0);
+
   const loadAccess = useCallback(async (id) => {
-    if (!id) return;
+    if (!id) {
+      setAccess(null);
+      return;
+    }
+    const request = accessRequest.current + 1;
+    accessRequest.current = request;
     try {
       setError("");
-      setAccess(await api.get(`/admin/organizations/${id}/access`));
+      const data = await api.get(`/admin/organizations/${id}/access`);
+      if (request !== accessRequest.current) return; // réponse tardive d'une sélection abandonnée
+      setAccess({ orgId: id, ...data });
     } catch (failure) {
+      if (request !== accessRequest.current) return; // erreur tardive d'une sélection abandonnée
       setError(failure?.detail || "Chargement des accès impossible.");
     }
   }, []);
@@ -69,6 +84,12 @@ export default function AdminPage() {
   if (!isAdmin) return <Navigate to="/messagerie" replace />;
 
   const selectedOrg = orgs.find((org) => org.id === orgId) || null;
+
+  // Les accès ne s'affichent que s'ils proviennent de **l'organisation
+  // sélectionnée**. Tant que la réponse du bon établissement n'est pas arrivée,
+  // aucune action sur les accès n'est ouverte (ni rôle, ni permissions, ni boîtes).
+  const currentAccess = access && access.orgId === orgId ? access : null;
+  const accessLoading = Boolean(orgId) && !currentAccess;
 
   const flash = (message) => {
     setNotice(message);
@@ -168,10 +189,12 @@ export default function AdminPage() {
               </select>
             </label>
 
-            {access ? (
+            {accessLoading ? (
+              <p className="mt-4 text-xs text-muted">Chargement des accès…</p>
+            ) : currentAccess ? (
               <div className="mt-4 flex flex-wrap gap-2">
-                {access.mailboxes.length ? (
-                  access.mailboxes.map((box) => (
+                {currentAccess.mailboxes.length ? (
+                  currentAccess.mailboxes.map((box) => (
                     <span
                       key={box.id}
                       className="rounded-full border border-line bg-cream px-3 py-1 text-xs font-bold text-ink"
@@ -186,7 +209,7 @@ export default function AdminPage() {
             ) : null}
           </section>
 
-          {access ? (
+          {currentAccess ? (
             <>
               <section className="rounded-card border border-line bg-white p-5 shadow-card">
                 <h2 className="text-sm font-extrabold text-ink">Logins et accès</h2>
@@ -194,13 +217,13 @@ export default function AdminPage() {
                   Aucune adresse cochée = <strong>aucune boîte attribuée</strong>.
                 </p>
                 <div className="mt-4 flex flex-col divide-y divide-line">
-                  {access.users.map((user) => (
+                  {currentAccess.users.map((user) => (
                     <UserAccess
                       key={user.id}
                       user={user}
-                      mailboxes={access.mailboxes}
-                      catalog={access.catalog}
-                      permissionLabels={access.permission_labels}
+                      mailboxes={currentAccess.mailboxes}
+                      catalog={currentAccess.catalog}
+                      permissionLabels={currentAccess.permission_labels}
                       onSaved={() => {
                         loadAccess(orgId);
                         flash("Accès enregistrés.");
@@ -208,15 +231,16 @@ export default function AdminPage() {
                       onError={setError}
                     />
                   ))}
-                  {access.users.length === 0 ? (
+                  {currentAccess.users.length === 0 ? (
                     <p className="py-3 text-xs text-muted">Aucun login pour le moment.</p>
                   ) : null}
                 </div>
               </section>
 
               <CreateUser
+                key={orgId}
                 orgId={orgId}
-                mailboxes={access.mailboxes}
+                mailboxes={currentAccess.mailboxes}
                 onCreated={() => {
                   loadAccess(orgId);
                   flash("Login créé.");

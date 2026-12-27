@@ -191,14 +191,19 @@ async def attach_super_admin(conn, admin: StalwartAdmin, *, log=print) -> dict:
     """Rattache le **login déployé** du super-admin à l'organisation Pierre.
 
     Entrée de la commande `fixtures admin` — **rejouable** et **jamais
-    automatique** : elle ne crée **aucun** compte (le login doit **exister**),
-    rattache l'organisation Pierre (une organisation ordinaire) et **la boîte
-    explicite** de ce login. L'identité, le mot de passe et les rôles (global et
-    d'hôtel) sont **préservés** : un rejeu ne défait rien, et une boîte retirée
-    depuis Pierre reste retirée.
+    automatique** : elle ne crée **aucun** compte (le login doit **exister** et
+    être un **super-admin**, `role='admin'`), rattache l'organisation Pierre (une
+    organisation ordinaire) et **la boîte explicite** de ce login.
 
-    Erreurs : `SystemExit` si le login déployé est absent — on rattache un compte
-    existant, on n'en fabrique **pas** un second.
+    Un **premier rattachement explicite** (le login n'est pas encore dans Pierre) se
+    distingue d'un **rejeu** (il y est déjà) : la boîte explicite n'est attribuée
+    **qu'au premier**, jamais rétablie ensuite. Un **retrait** fait depuis Pierre
+    reste donc acquis. L'identité, le mot de passe et les rôles (global et d'hôtel)
+    sont **préservés**, et le rattachement ne déplace **ni** compte **ni** boîte d'un
+    client (une organisation ou une boîte étrangère est refusée).
+
+    Erreurs : `SystemExit` si le login déployé est absent, s'il n'est pas un
+    super-admin, ou s'il est déjà rattaché à une **autre** organisation.
     """
     values = settings.pierre_env()
     email = values["PIERRE_ADMIN_EMAIL"]
@@ -208,15 +213,31 @@ async def attach_super_admin(conn, admin: StalwartAdmin, *, log=print) -> dict:
     token = settings.cipher().encrypt(password.encode("utf-8")).decode("ascii")
     try:
         with conn.cursor() as cur:
-            user_id = dataset.find_user_id(cur, email)
-            if user_id is None:
+            state = dataset.find_user_state(cur, email)
+            if state is None:
                 raise SystemExit(
                     f"Login « {email} » introuvable en base : la commande rattache un "
                     "compte **existant** (le super-admin déployé), elle n'en crée aucun."
                 )
+            user_id, current_org_id, role = state
+            if role != "admin":
+                raise SystemExit(
+                    f"Login « {email} » n'est pas un super-admin (rôle « {role} ») : la "
+                    "commande ne rattache qu'un compte d'administration Pierre."
+                )
             org_id = dataset.upsert_org(
                 cur, settings.PIERRE_ORG_NAME, domain, settings.PIERRE_PLAN
             )
+            if current_org_id is not None and current_org_id != org_id:
+                raise SystemExit(
+                    f"Login « {email} » est déjà rattaché à une autre organisation "
+                    f"(id={current_org_id}) : le rattachement ne déplace aucun compte "
+                    "d'un client."
+                )
+            # Un **premier rattachement** : le login n'était pas encore dans Pierre.
+            # Un **rejeu** : il y est déjà — la boîte explicite n'est alors **pas**
+            # réattribuée (un retrait fait depuis Pierre reste acquis).
+            first_attachment = current_org_id != org_id
             dataset.attach_user_to_org(cur, user_id, org_id)
             log(
                 f"🏢 Login {email} rattaché à l'organisation "
@@ -232,11 +253,17 @@ async def attach_super_admin(conn, admin: StalwartAdmin, *, log=print) -> dict:
                 token=token,
                 log=log,
             )
-            dataset.attach_mailboxes(cur, user_id, mailbox_ids)
-            log(
-                f"📬 Boîte(s) rattachée(s) explicitement à {email} : "
-                f"{len(mailbox_ids)} — mot de passe, rôle et boîtes préservés"
-            )
+            if first_attachment:
+                dataset.attach_mailboxes(cur, user_id, mailbox_ids)
+                log(
+                    f"📬 Boîte(s) rattachée(s) explicitement à {email} : "
+                    f"{len(mailbox_ids)} — mot de passe et rôle préservés"
+                )
+            else:
+                log(
+                    f"🔒 {email} déjà rattaché à « {settings.PIERRE_ORG_NAME} » — "
+                    "boîte(s) actuelle(s) préservée(s) (rejeu)"
+                )
         conn.commit()
     except Exception:
         conn.rollback()

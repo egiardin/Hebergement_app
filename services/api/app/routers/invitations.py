@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .. import access, mailer, validation
-from ..db import PgRepo
+from ..db import OrgArchived, PgRepo
 from ..deps import get_repo
 from ..security import create_access_token, hash_password
 from ..services import organizations
@@ -141,6 +141,13 @@ def accept_invitation(
         raise HTTPException(
             status_code=409,
             detail="Cette adresse a déjà un compte Pierre. Utilise « mot de passe oublié ».",
+        )
+    except OrgArchived:
+        # L'organisation a été archivée dans l'intervalle : la consommation du
+        # jeton est annulée (aucun compte créé, le lien reste non consommé).
+        raise HTTPException(
+            status_code=409,
+            detail="Cette organisation est archivée : l'activation est suspendue.",
         )
 
     if created is None:

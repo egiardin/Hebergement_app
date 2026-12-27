@@ -170,6 +170,12 @@ def upsert_user(
     rejeu de provisionnement (recette du pilote public) ne remet donc jamais un
     mot de passe à sa valeur d'origine, et ne casse pas un compte dont le mot de
     passe a été changé depuis.
+
+    `org_id` ne **remplace jamais** un rattachement existant par `NULL`
+    (`COALESCE`) : un rejeu qui déclare le super-admin « sans organisation »
+    (`org_id=None`) **conserve** l'organisation à laquelle il a été rattaché
+    depuis (par ex. l'organisation Pierre) — un premier rattachement explicite
+    est ainsi distingué d'un rejeu non destructif.
     """
     password_update = "" if preserve_password else "password_hash = EXCLUDED.password_hash,"
     cur.execute(
@@ -177,7 +183,7 @@ def upsert_user(
         INSERT INTO users (org_id, email, password_hash, full_name, role)
         VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (email) DO UPDATE SET
-            org_id = EXCLUDED.org_id,
+            org_id = COALESCE(EXCLUDED.org_id, users.org_id),
             {password_update}
             full_name = EXCLUDED.full_name,
             role = EXCLUDED.role
@@ -285,11 +291,15 @@ def grant_hotel_admin(cur, user_id: int, mailbox_ids: list[int]) -> None:
 
 
 def attach_mailboxes(cur, user_id: int, mailbox_ids: list[int]) -> None:
-    """Rattache **explicitement** des boîtes à un login (non destructif).
+    """Rattache **explicitement** des boîtes à un login.
 
-    `ON CONFLICT DO NOTHING` : un rattachement déjà présent n'est **pas** réécrit
-    et un rejeu n'en ajoute aucun — les boîtes retirées depuis Pierre restent donc
-    retirées. Une liste vide ne touche à rien.
+    L'écriture est idempotente pour un lien **déjà présent** (`ON CONFLICT DO
+    NOTHING`) : rattacher deux fois la même boîte ne la duplique pas. Ce n'est en
+    revanche **pas** cette fonction qui protège un **retrait** : l'appeler après un
+    retrait rétablirait le lien. La distinction entre le **premier rattachement
+    explicite** et un **rejeu** se fait donc en amont (voir
+    `pilot.attach_super_admin`) — on ne l'appelle **qu'à** ce premier rattachement.
+    Une liste vide ne touche à rien.
     """
     if not mailbox_ids:
         return
@@ -300,16 +310,20 @@ def attach_mailboxes(cur, user_id: int, mailbox_ids: list[int]) -> None:
     )
 
 
-def find_user_id(cur, email: str) -> int | None:
-    """Identifiant du login **existant** pour une adresse, ou `None`.
+def find_user_state(cur, email: str):
+    """État du login **existant** : `(id, org_id, role)`, ou `None` s'il est absent.
 
-    Le raccordement du super-admin **rattache un login déjà déployé** : il ne le
-    recrée jamais. Un login absent doit arrêter l'opérateur, pas fabriquer un
+    Le raccordement du super-admin **rattache un login déjà déployé** : il lui faut
+    son identifiant (ne jamais le recréer), son **organisation actuelle** — pour
+    distinguer un **premier rattachement explicite** (`org_id` encore vide ou
+    différent) d'un **rejeu** (déjà rattaché) — et son **rôle global** (n'accepter
+    qu'un super-admin). Un login absent doit arrêter l'opérateur, pas fabriquer un
     compte parallèle.
     """
-    cur.execute("SELECT id FROM users WHERE email = %s", (email.strip().lower(),))
-    row = cur.fetchone()
-    return row[0] if row else None
+    cur.execute(
+        "SELECT id, org_id, role FROM users WHERE email = %s", (email.strip().lower(),)
+    )
+    return cur.fetchone()
 
 
 def attach_user_to_org(cur, user_id: int, org_id: int) -> None:

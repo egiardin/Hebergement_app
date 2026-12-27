@@ -109,6 +109,7 @@ Pierre est modélisée comme une **organisation ordinaire** (création, modifica
   - **Le nom et la formule restent modifiables** en toutes circonstances. Le **domaine** ne se change que si l'organisation n'a **aucune dépendance** : un **site**, des **boîtes** ou des **mesures historiques** rattachés sont indexés sur le domaine, et le changer les orphelinerait. Une tentative de changement verrouillé est refusée en **409 explicite** nommant les motifs (« cette organisation a un site web rattaché, des boîtes e-mail, … ») ; l'interface l'affiche pour expliquer **pourquoi**. Sans dépendance, le domaine se modifie librement (contrôle des **doublons** : 409 si déjà pris par une autre organisation).
   - Réponses : `200` (organisation à jour) ; `404` introuvable ; `409` domaine déjà pris par une **autre** organisation **ou** domaine verrouillé par des dépendances ; `422` entrée invalide.
 - `POST /api/admin/organizations/{org_id}/archive` -> **archive** l'organisation : **réversible**, rien n'est supprimé (comptes, boîtes, droits et historiques conservés). Idempotent. Une organisation archivée reste **lisible** mais **n'accepte ni création ni renvoi d'invitation, ni activation d'un lien déjà émis** (`409`). Le contrôle est **centralisé** (`organizations.ensure_invitable`) et s'applique à **tous** les parcours d'invitation : console Pierre, « Gérer mon hôtel » et assistance. Une invitation **en attente est suspendue** pendant l'archivage — sa **date d'expiration ne change pas** ; après réactivation, elle n'est **utilisable que si elle est encore valide**.
+  - **Contrôle transactionnel** : l'état de l'organisation est relu **dans la même transaction** que l'écriture d'invitation (création, rotation ou consommation), sous **verrou de ligne** (`SELECT … FOR UPDATE` sur `organizations`). L'archivage prend ce même verrou : si l'archivage est **validé en premier**, l'opération d'invitation concurrente est **refusée en `409`** et **annulée** — aucun jeton n'est consommé, aucune invitation ni aucun compte n'est écrit ; l'échéance de l'invitation en attente est **préservée**.
   - Réponses : `200` `{ ..., "status": "archived", "archived_at": ISO8601 }` ; `404` introuvable.
 - `POST /api/admin/organizations/{org_id}/reactivate` -> **réactive** une organisation archivée (retour à `active`, `archived_at` effacé). Idempotent.
   - Réponses : `200` `{ ..., "status": "active", "archived_at": null }` ; `404` introuvable.
@@ -512,7 +513,9 @@ un lien. Ces deux routes sont **publiques** (aucune session).
     son droit d'administrer l'hôtel a disparu (compte désactivé, rôle retiré), ⇒ **403**.
   - Réponse 201 : `{ "access_token", "token_type", "user": { ...objet « user » §1... } }` (connexion immédiate).
   - Erreurs : **404** jeton inconnu ; **410** jeton non valable ; **409** l'adresse a
-    déjà un compte (ou jeton consommé par une validation concurrente) ; **422** mot
+    déjà un compte (ou jeton consommé par une validation concurrente), ou
+    l'**organisation a été archivée** pendant l'activation (la consommation est
+    **annulée** : aucun compte créé, le lien reste non consommé) ; **422** mot
     de passe invalide.
   - Une invitation peut porter `org_role = "admin"` (invitation du **premier admin** d'une organisation, voir §4) : l'activation crée alors un **admin d'hôtel** (droits dérivés du rôle, **aucune** permission stockée) ; défaut `member`.
 
@@ -528,11 +531,12 @@ via `?org_id=<id>` (sinon **400**) ; un admin d'hôtel est borné à **son** hô
 - `POST /api/hotel/invitations[?org_id=<id>]` — crée une invitation et tente de l'envoyer (statut 201).
   - Corps : `{ "email", "full_name"?, "permissions": [string], "mailbox_ids": [int] }`.
   - Un admin d'hôtel ne délègue que des droits qu'il **possède** (`403` sinon) et des boîtes de **son** hôtel (`422` sinon).
-  - Réponse 201 : `{ "id", "email", "full_name", "permissions", "mailbox_ids", "state": "pending", "expires_at", "created_at", "delivery_status", "delivery_error", "invited_by", "delivery": { "channel": "outbox|smtp", "status": "captured|sent|failed", "recipient", "error" }, "invitation_url": "..." }`.
-    - `invitation_url` (le jeton en clair) n'est **montré qu'ici**.
+  - Réponse 201 : `{ "id", "email", "full_name", "permissions", "mailbox_ids", "state": "pending", "expires_at", "created_at", "delivery_status", "delivery_error", "invited_by", "delivery": { "channel": "outbox|smtp", "status": "captured|sent|failed", "recipient", "error" } }`.
+    - La réponse ne porte **aucun lien ni jeton** (aligné sur la console Pierre, §4) : seul l'**état de l'invitation** et son **statut d'envoi** sont rendus.
+    - Le destinataire reçoit le lien d'activation par le **canal d'envoi configuré** (message de la boîte d'envoi en mode `outbox`, e-mail en `smtp`).
     - `delivery` rapporte honnêtement l'état d'envoi ; un **échec** (`failed`) **n'annule pas** l'invitation (elle reste en attente et peut être relancée).
-  - Erreurs : **409** l'adresse a déjà un compte Pierre (message distinct selon qu'il est déjà rattaché à cet hôtel ou à un autre), ou une invitation est **déjà en attente** pour cette adresse ; **422** adresse invalide ou boîte hors hôtel ; **403** droit non délégable.
-- `POST /api/hotel/invitations/{id}/resend[?org_id=<id>]` — relance : nouvel envoi, **nouveau jeton** (l'invitation en cours est conservée). Réponses identiques à la création. **404** invitation inconnue ; **409** invitation non ré-envoyable (déjà utilisée, révoquée, expirée).
+  - Erreurs : **409** l'adresse a déjà un compte Pierre (message distinct selon qu'il est déjà rattaché à cet hôtel ou à un autre), une invitation est **déjà en attente** pour cette adresse, ou l'**hôtel a été archivé** (annulation : rien n'est écrit) ; **422** adresse invalide ou boîte hors hôtel ; **403** droit non délégable.
+- `POST /api/hotel/invitations/{id}/resend[?org_id=<id>]` — relance : nouvel envoi, **nouveau jeton** (l'invitation en cours est conservée). Réponses identiques à la création (**aucun lien ni jeton** ; l'ancien jeton est invalidé par la rotation). **404** invitation inconnue ; **409** invitation non ré-envoyable (déjà utilisée, révoquée, expirée) **ou hôtel archivé** (rotation annulée, l'ancien lien reste tel quel).
 - `POST /api/hotel/invitations/{id}/revoke[?org_id=<id>]` — révoque une invitation en attente. Réponse 200 : `{ "id", "state": "revoked" }`. **404** si introuvable, déjà utilisée ou déjà révoquée.
 - `PUT /api/hotel/members/{user_id}/access[?org_id=<id>]` — règle les droits et les boîtes d'un membre (**remplacement complet**).
   - Corps : `{ "permissions": [string], "mailbox_ids": [int] }`. Le changement est **écrit en base** et prend effet à la requête suivante du membre.

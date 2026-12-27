@@ -67,7 +67,7 @@ pour une traduction directe :
 from __future__ import annotations
 
 from .. import access, mailer, validation
-from ..db import InvitationConflict, OrgConflict
+from ..db import InvitationConflict, OrgArchived, OrgConflict
 
 # --- États et constantes ---------------------------------------------------
 ORG_ACTIVE = "active"
@@ -363,6 +363,12 @@ def invite_member(
         )
     except InvitationConflict:
         raise OrganizationError(409, "Une invitation est déjà en attente pour cette adresse.")
+    except OrgArchived:
+        # Archivage validé par une transaction concurrente entre le pré-contrôle
+        # et l'écriture : la création est annulée (aucune invitation écrite).
+        raise OrganizationError(
+            409, "Cette organisation est archivée : réactive-la avant d'inviter."
+        )
 
     url = mailer.invitation_url(token)
     subject, message = mailer.invitation_email(org["name"], url, expires_at)
