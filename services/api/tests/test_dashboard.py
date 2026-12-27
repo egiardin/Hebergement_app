@@ -128,6 +128,53 @@ def test_ai_provenance_does_not_change_campaign_priority():
     )[0] == "google_profile"
 
 
+def test_ai_provenance_reads_real_hostname_with_explicit_port():
+    # Numéro de port explicite : l'hôte réel reste `chatgpt.com` — on lit le nom
+    # d'hôte par `urlsplit`, jamais la sous-chaîne de l'URL (qui porterait `:8443`).
+    assert dashboard.classify_session_channel(
+        {"referer": "https://chatgpt.com:8443/c/123"}
+    )[0] == "ai"
+    assert dashboard.classify_session_channel(
+        {"referer": "https://claude.ai:443/chat/xyz"}
+    )[0] == "ai"
+
+
+def test_ai_provenance_ignores_host_name_in_fragment_and_query():
+    # `chatgpt.com` n'apparaît que dans le **fragment** : l'hôte réel est un
+    # domaine externe, donc **pas** de provenance IA (comparaison du nom d'hôte).
+    assert dashboard.classify_session_channel(
+        {"referer": "https://exemple.fr/#chatgpt.com"}
+    )[0] != "ai"
+    assert dashboard.classify_session_channel(
+        {"referer": "https://blog.exemple.fr/redirect?to=chatgpt.com"}
+    )[0] != "ai"
+
+
+def test_invalid_referer_is_handled_without_server_error():
+    # Référent invalide : aucune exception (pas d'erreur serveur) ; la visite
+    # tombe sur « Accès direct ou origine inconnue ».
+    assert dashboard.classify_session_channel({"referer": "http://[xyz]/"})[0] == "direct"
+    assert dashboard.classify_session_channel({"referer": "http://[::1"})[0] == "direct"
+    assert dashboard._host("http://[xyz]/") == ""
+
+
+def test_hostname_parsing_keeps_campaign_priority_and_other_channels():
+    # La lecture par `urlsplit` ne change ni la priorité des campagnes ni les
+    # autres canaux de provenance.
+    assert dashboard.classify_session_channel(
+        {"utm_medium": "cpc", "utm_source": "chatgpt.com", "referer": "https://chatgpt.com:8443/x"}
+    ) == ("ads", "chatgpt.com · cpc", True)
+    assert dashboard.classify_session_channel({"referer": "https://www.google.com/maps/place/x"})[0] == "google_profile"
+    assert dashboard.classify_session_channel({"referer": "https://www.google.com/search?q=hotel"})[0] == "search_engines"
+    assert dashboard.classify_session_channel({"referer": "https://www.booking.com/hotel/fr/x"})[0] == "comparators"
+    assert dashboard.classify_session_channel({"referer": "https://www.instagram.com/p/x"})[0] == "social"
+    assert dashboard.classify_session_channel({"referer": "https://exemple.fr/x"})[0] == "partners"
+    # Navigation interne : toujours « Accès direct ou origine inconnue ».
+    assert dashboard.classify_session_channel(
+        {"referer": "https://hotel-a.localhost:8443/tarifs"}, "hotel-a.localhost"
+    )[0] == "direct"
+
+
 # ===========================================================================
 # Moteur — comptages
 # ===========================================================================

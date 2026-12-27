@@ -782,7 +782,8 @@ function SourcesCard({ card, period, onRetry }) {
             <li key={row.channel} className="flex flex-col gap-1">
               <div className="flex items-baseline justify-between gap-3">
                 <span className="min-w-0 text-sm font-bold text-ink">
-                  {numberFmt.format(row.sessions)} visites issues d'une IA ·{" "}
+                  {numberFmt.format(row.sessions)}{" "}
+                  {row.sessions === 1 ? "visite issue" : "visites issues"} d'une IA ·{" "}
                   {numberFmt.format(row.action_sessions)} avec action
                 </span>
                 <span className="flex-none text-xs font-normal text-muted">

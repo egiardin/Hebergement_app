@@ -18,6 +18,7 @@ from __future__ import annotations
 import calendar
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional
+from urllib.parse import urlsplit
 
 PERIODS = ("7d", "1m", "3m", "today")
 # La période « today » (« Aujourd'hui · en direct ») porte la **journée en cours**,
@@ -191,10 +192,21 @@ def iso(value: datetime) -> str:
 # Attribution de la provenance (une source par session)
 # ---------------------------------------------------------------------------
 def _host(referer: str) -> str:
+    """Nom d'hôte « réel » d'un référent, lu par `urlsplit(...).hostname`.
+
+    On lit le **véritable** nom d'hôte — minuscules, sans identifiants, sans
+    **numéro de port** et **sans** le fragment (`#…`) : une URL comme
+    `https://chatgpt.com:8443/c` rend donc `chatgpt.com`, jamais une sous-chaîne
+    de l'URL entière. Un référent **invalide** (ex. `http://[xyz]`) ne doit **pas**
+    faire échouer le serveur : on rend une chaîne vide, traitée comme « Accès
+    direct ou origine inconnue ».
+    """
     if not referer:
         return ""
-    stripped = referer.split("://", 1)[-1]
-    return stripped.split("/", 1)[0].split("?", 1)[0].lower()
+    try:
+        return urlsplit(referer).hostname or ""
+    except ValueError:
+        return ""
 
 
 def classify_session_channel(event: dict, own_host: str = "") -> tuple[str, str, bool]:

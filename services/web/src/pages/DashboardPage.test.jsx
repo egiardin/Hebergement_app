@@ -313,6 +313,42 @@ describe("DashboardPage — rendu du résumé", () => {
     expect(screen.getByText(/Réserver 2 · Appeler 1/)).toBeTruthy();
   });
 
+  it("affiche « 1 visite issue d'une IA » au singulier", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: {
+        ...SUMMARY.cards,
+        sources: {
+          status: "ok",
+          total_sessions: 4,
+          channels: [
+            {
+              channel: "ai",
+              label: "Visites issues d'une IA",
+              sessions: 1,
+              share: 0.25,
+              action_sessions: 1,
+              paid_sessions: 0,
+              actions_by_type: { book: 1, call: 1 },
+            },
+            {
+              channel: "direct",
+              label: "Accès direct ou origine inconnue",
+              sessions: 3,
+              share: 0.75,
+              action_sessions: 0,
+              paid_sessions: 0,
+            },
+          ],
+        },
+      },
+    });
+    render(<DashboardPage />);
+
+    expect(await screen.findByText(/1 visite issue d'une IA · 1 avec action/)).toBeTruthy();
+    expect(screen.getByText(/Réserver 1 · Appeler 1/)).toBeTruthy();
+  });
+
   it("relance une requête après le remontage StrictMode (nettoyage libère la requête)", async () => {
     get.mockResolvedValue(SUMMARY);
     render(
