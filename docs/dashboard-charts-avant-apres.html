@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tableau de bord — lisibilité des graphiques (avant / après)</title>
+<style>
+  :root {
+    --ink: #10221a; --muted: #656e65; --line: #e3e3dc; --soft: #eef3ec;
+    --forest: #568B47; --forest-dark: #103d2c;
+    --warn: #9a6b14; --warn-bg: #fdf3dd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f4f4ef; color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 60px; }
+  header.page { margin-bottom: 22px; }
+  header.page h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.03em; }
+  header.page p { margin: 0; color: var(--muted); font-size: 13px; }
+  .note { background: var(--warn-bg); border: 1px solid #f0dfb6; color: #6b4d10;
+    border-radius: 10px; padding: 10px 14px; font-size: 12.5px; margin-top: 12px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 24px; }
+  @media (max-width: 900px) { .pair { grid-template-columns: 1fr; } }
+  .col > h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+    margin: 0 0 10px; }
+  .col.before h2 b { color: #a3341f; }
+  .col.after h2 b { color: var(--forest); }
+  .cards { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 16px;
+    box-shadow: 0 1px 2px rgba(16,34,26,.05); }
+  .card h3 { font-size: 13px; margin: 0 0 12px; letter-spacing: -0.02em; }
+  .big { font-size: 26px; font-weight: 800; letter-spacing: -0.03em; margin: 0; }
+  .sub { font-size: 11.5px; color: var(--muted); margin: 2px 0 0; }
+  .totals { font-size: 11px; font-weight: 700; color: var(--muted); margin: 10px 0 0; }
+  .barrow { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+  .barrow .lbl { font-size: 12.5px; font-weight: 700; }
+  .track { height: 10px; width: 100%; background: var(--soft); border-radius: 999px; overflow: hidden; }
+  .fill { height: 100%; border-radius: 999px; background: var(--forest); }
+  .service { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+  .service .row { display: flex; justify-content: space-between; font-size: 12.5px; }
+  .service .cat { font-size: 11px; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; font-weight: 700;
+    color: var(--muted); margin-bottom: 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 20px; height: 8px; display: inline-block; }
+  .chartwrap { position: relative; }
+  .tooltip { position: absolute; transform: translateX(-50%); background: #fff; border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 10px; font-size: 11px; box-shadow: 0 2px 8px rgba(16,34,26,.12);
+    pointer-events: none; z-index: 2; }
+  .tooltip[hidden] { display: none; }
+  .tooltip b { display: block; }
+  .tooltip .v { color: var(--muted); }
+  .tooltip .v b { display: inline; }
+  /* Zones de survol (boutons transparents) au-dessus de chaque point */
+  .hit { position: absolute; top: 0; height: 100%; border: 0; padding: 0; margin: 0;
+    background: transparent; cursor: pointer; }
+  .hit:focus-visible { outline: 2px solid var(--forest); outline-offset: 2px; border-radius: 6px; }
+  svg { width: 100%; height: auto; display: block; }
+  .kpi-list { margin: 4px 0 0; }
+  .kpi-list li { display: flex; justify-content: space-between; gap: 10px; font-size: 12px;
+    border-bottom: 1px solid var(--line); padding: 6px 0; }
+  .kpi-list li:last-child { border-bottom: 0; }
+  .kpi-list .val { font-weight: 700; }
+  .kpi-list .hint-inline { color: var(--muted); font-weight: 400; margin-left: 6px; }
+  footer { margin-top: 30px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="page">
+    <h1>Tableau de bord — lisibilité des graphiques</h1>
+    <p>Comparaison <b>avant / après</b> d'après la capture de l'Hôtel Pilote. Période « 7 derniers jours ».</p>
+    <div class="note">
+      Page de démo <b>statique</b> : le projet n'embarque aucun navigateur automatisé (ni Playwright ni
+      Puppeteer). Les données sont <b>fictives</b> et reproduisent le jeu du pilote
+      (<b>9 visites</b>, <b>2 visites avec action</b>, soit <b>22 %</b>). Les valeurs exactes de la
+      recette (Appeler 2/9, Réserver 2/9, Formulaire 0/9) et les règles de comptage de l'API sont
+      inchangées.
+    </div>
+  </header>
+
+  <div class="pair">
+    <!-- ============================ AVANT ============================ -->
+    <div class="col before">
+      <h2>Avant — <b>illisible</b></h2>
+      <div class="cards">
+
+        <!-- Courbe avant : pas d'axe gradué, pas de grille, totaux répétés -->
+        <div class="card">
+          <h3>Visites du site</h3>
+          <p class="big">9</p>
+          <p class="sub">visites mesurées</p>
+          <p class="totals">Totaux de la période : 9 visites, 2 avec action.</p>
+          <div class="chartwrap" style="margin-top:10px">
+            <svg viewBox="0 0 480 150" role="img" aria-label="Courbe sans axe gradué ni grille">
+              <polyline fill="none" stroke="#568B47" stroke-width="2"
+                points="0,110 71,30 142,130 213,95 284,60 355,95 426,60" transform="translate(20,0)"/>
+              <polyline fill="none" stroke="#568B47" stroke-width="2" stroke-dasharray="4 3" opacity="0.75"
+                points="0,120 71,100 142,120 213,110 284,110 355,95 426,110" transform="translate(20,0)"/>
+            </svg>
+          </div>
+          <!-- Répétition des totaux SOUS la courbe : redondant avec le bloc du haut -->
+          <p class="totals">Totaux de la période : 9 visites, 2 avec action.</p>
+          <p class="sub" style="margin-top:8px">Pages après l'accueil</p>
+          <ul class="kpi-list">
+            <li><span>/chambres</span><span class="val">3<span class="hint-inline">visites</span></span></li>
+            <li><span>/spa</span><span class="val">2<span class="hint-inline">visites</span></span></li>
+          </ul>
+        </div>
+
+        <!-- Actions avant : nombres bruts, pas d'échelle commune en % -->
+        <div class="card">
+          <h3>Visites avec action</h3>
+          <p class="big">2</p>
+          <p class="sub">visites avec action — 22 % des visites</p>
+          <div class="barrow">
+            <span class="lbl">Appeler — 2</span>
+            <div class="track"><div class="fill" style="width:22%"></div></div>
+          </div>
+          <div class="barrow">
+            <span class="lbl">Réserver — 2</span>
+            <div class="track"><div class="fill" style="width:22%"></div></div>
+          </div>
+          <div class="barrow">
+            <span class="lbl">Formulaire envoyé — 0</span>
+            <div class="track"><div class="fill" style="width:0%"></div></div>
+          </div>
+        </div>
+
+        <!-- Services IA avant : pas d'échelle en requêtes -->
+        <div class="card">
+          <h3>Services IA et contenus demandés</h3>
+          <div class="service">
+            <div class="row"><span>OpenAI Search</span><span>15 <span class="cat">requêtes</span></span></div>
+            <div class="track"><div class="fill" style="width:100%"></div></div>
+            <div class="cat">recherche</div>
+          </div>
+          <div class="service">
+            <div class="row"><span>GPTBot</span><span>7 <span class="cat">requêtes</span></span></div>
+            <div class="track"><div class="fill" style="width:47%"></div></div>
+            <div class="cat">entraînement</div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- ============================ APRÈS ============================ -->
+    <div class="col after">
+      <h2>Après — <b>lisible</b></h2>
+      <div class="cards">
+
+        <!-- Courbe après : axe entier depuis zéro, grille, unité, infobulle interactive -->
+        <div class="card">
+          <h3>Visites du site</h3>
+          <p class="big">9</p>
+          <p class="sub">visites mesurées</p>
+          <p class="totals">Totaux de la période : 9 visites, 2 avec action.</p>
+
+          <figure style="margin:12px 0 0">
+            <div class="legend">
+              <span><svg class="swatch" viewBox="0 0 20 8"><line x1="0" y1="4" x2="20" y2="4" stroke="#568B47" stroke-width="2"/></svg>Visites</span>
+              <span><svg class="swatch" viewBox="0 0 20 8"><line x1="0" y1="4" x2="20" y2="4" stroke="#103d2c" stroke-width="2" stroke-dasharray="5 4"/></svg>Visites avec action</span>
+            </div>
+            <div class="chartwrap" id="chart">
+              <svg viewBox="0 0 480 180" role="img"
+                   aria-label="Courbe journalière des visites et des visites avec action">
+                <text x="0" y="12" font-size="10" font-weight="bold" fill="#656e65">Visites</text>
+                <!-- grille + graduations entières depuis zéro -->
+                <g font-size="10" fill="#656e65">
+                  <line x1="38" y1="154" x2="464" y2="154" stroke="#dcdcd4"/><text x="32" y="157.5" text-anchor="end">0</text>
+                  <line x1="38" y1="121" x2="464" y2="121" stroke="#eaeae5"/><text x="32" y="124.5" text-anchor="end">1</text>
+                  <line x1="38" y1="88"  x2="464" y2="88"  stroke="#eaeae5"/><text x="32" y="91.5" text-anchor="end">2</text>
+                  <line x1="38" y1="55"  x2="464" y2="55"  stroke="#eaeae5"/><text x="32" y="58.5" text-anchor="end">3</text>
+                  <line x1="38" y1="22"  x2="464" y2="22"  stroke="#eaeae5"/><text x="32" y="25.5" text-anchor="end">4</text>
+                </g>
+                <!-- série Visites (plein) -->
+                <polyline fill="none" stroke="#568B47" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"
+                  points="180,88 251,22 322,154 393,121 464,88"/>
+                <!-- série Visites avec action (tireté) -->
+                <polyline fill="none" stroke="#103d2c" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round" stroke-linecap="round"
+                  points="180,88 251,154 322,154 393,154 464,88"/>
+                <!-- marqueurs « Visites » : petits points pleins -->
+                <g fill="#568B47">
+                  <circle cx="180" cy="88" r="3"/><circle cx="251" cy="22" r="3"/>
+                  <circle cx="322" cy="154" r="3"/><circle cx="393" cy="121" r="3"/><circle cx="464" cy="88" r="3"/>
+                </g>
+                <!-- marqueurs « Visites avec action » : petits points à liseré clair (lisibles superposés) -->
+                <g fill="#103d2c" stroke="#ffffff" stroke-width="1.8">
+                  <circle cx="180" cy="88" r="3"/><circle cx="251" cy="154" r="3"/>
+                  <circle cx="322" cy="154" r="3"/><circle cx="393" cy="154" r="3"/><circle cx="464" cy="88" r="3"/>
+                </g>
+                <!-- dates -->
+                <g font-size="11" fill="#656e65">
+                  <text x="38" y="174" text-anchor="start">03/12</text>
+                  <text x="109" y="174" text-anchor="middle">04/12</text>
+                  <text x="180" y="174" text-anchor="middle">05/12</text>
+                  <text x="251" y="174" text-anchor="middle">06/12</text>
+                  <text x="322" y="174" text-anchor="middle">07/12</text>
+                  <text x="393" y="174" text-anchor="middle">08/12</text>
+                  <text x="464" y="174" text-anchor="end">09/12</text>
+                </g>
+              </svg>
+
+              <!-- infobulle unique : la date + les deux valeurs exactes -->
+              <div class="tooltip" id="tip" role="tooltip" hidden></div>
+
+              <!-- une zone de survol par point : souris, clic, toucher ou clavier -->
+              <button class="hit" type="button" style="left:31.25%;width:12.5%"
+                data-x="37.5" data-day="05 décembre 2026" data-visits="2" data-action="2"
+                aria-label="05 décembre 2026 : 2 visites, 2 avec action"></button>
+              <button class="hit" type="button" style="left:46.04%;width:12.5%"
+                data-x="52.29" data-day="06 décembre 2026" data-visits="4" data-action="0"
+                aria-label="06 décembre 2026 : 4 visites, 0 avec action"></button>
+              <button class="hit" type="button" style="left:60.83%;width:12.5%"
+                data-x="67.08" data-day="07 décembre 2026" data-visits="0" data-action="0"
+                aria-label="07 décembre 2026 : 0 visite, 0 avec action"></button>
+              <button class="hit" type="button" style="left:75.62%;width:12.5%"
+                data-x="81.88" data-day="08 décembre 2026" data-visits="1" data-action="0"
+                aria-label="08 décembre 2026 : 1 visite, 0 avec action"></button>
+              <button class="hit" type="button" style="left:87.5%;width:12.5%"
+                data-x="91.67" data-day="09 décembre 2026" data-visits="2" data-action="0"
+                aria-label="09 décembre 2026 : 2 visites, 0 avec action"></button>
+            </div>
+          </figure>
+
+          <p class="sub" style="margin-top:10px">Pages après l'accueil</p>
+          <ul class="kpi-list">
+            <li><span>/chambres</span><span class="val">3<span class="hint-inline">visites</span></span></li>
+            <li><span>/spa</span><span class="val">2<span class="hint-inline">visites</span></span></li>
+          </ul>
+        </div>
+
+        <!-- Actions après : échelle commune 0-100 % + libellés « N sur T (%) » -->
+        <div class="card">
+          <h3>Visites avec action</h3>
+          <p class="big">2</p>
+          <p class="sub">visites avec action — 22 % des visites</p>
+          <p class="sub">Échelle : 0 à 100 % des <b>9</b> visites mesurées sur la période.</p>
+          <div class="barrow">
+            <span class="lbl">Appeler · 2 sur 9 (22 %)</span>
+            <div class="track"><div class="fill" style="width:22%"></div></div>
+          </div>
+          <div class="barrow">
+            <span class="lbl">Réserver · 2 sur 9 (22 %)</span>
+            <div class="track"><div class="fill" style="width:22%"></div></div>
+          </div>
+          <div class="barrow">
+            <span class="lbl">Formulaire envoyé · 0 sur 9 (0 %)</span>
+            <div class="track"><div class="fill" style="width:0%"></div></div>
+          </div>
+        </div>
+
+        <!-- Services IA après : échelle en nombre de requêtes + catégories -->
+        <div class="card">
+          <h3>Services IA et contenus demandés</h3>
+          <p class="sub"><b>Services observés</b></p>
+          <p class="sub">Échelle : 0 à <b>15</b> requêtes sur la période.</p>
+          <div class="service">
+            <div class="row"><span>OpenAI Search</span><span>15 <span class="cat">requêtes</span></span></div>
+            <div class="track"><div class="fill" style="width:100%"></div></div>
+            <div class="cat">recherche</div>
+          </div>
+          <div class="service">
+            <div class="row"><span>GPTBot</span><span>7 <span class="cat">requêtes</span></span></div>
+            <div class="track"><div class="fill" style="width:47%"></div></div>
+            <div class="cat">entraînement</div>
+          </div>
+          <p class="sub" style="margin-top:12px"><b>Contenus demandés (réponse réussie)</b></p>
+          <ul class="kpi-list">
+            <li><span>/tarifs</span><span class="val">8<span class="hint-inline">/ 10 req.</span></span></li>
+            <li><span>/spa</span><span class="val">3<span class="hint-inline">/ 3 req.</span></span></li>
+          </ul>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    Démo statique — jeu de données fictif du pilote. Les règles de comptage de l'API
+    (une visite = une session distincte, totaux de période dédupliqués fournis à part) sont inchangées.
+    Rendu vérifié pour 7 j / 1 mois / 3 mois et pour le mode « Aujourd'hui · en direct ».
+  </footer>
+</div>
+
+<script>
+  // Infobulle au survol / clic / toucher / focus clavier d'un point.
+  (function () {
+    var chart = document.getElementById("chart");
+    if (!chart) return;
+    var tip = document.getElementById("tip");
+    var pinned = null;
+
+    function render(btn) {
+      tip.innerHTML =
+        "<b>" + btn.dataset.day + "</b>" +
+        '<span class="v">Visites : <b>' + btn.dataset.visits + "</b></span><br/>" +
+        '<span class="v">Visites avec action : <b>' + btn.dataset.action + "</b></span>";
+      tip.style.left = btn.dataset.x + "%";
+      tip.hidden = false;
+    }
+    function hide() { tip.hidden = true; }
+
+    Array.prototype.forEach.call(chart.querySelectorAll(".hit"), function (btn) {
+      btn.addEventListener("mouseenter", function () { render(btn); });
+      btn.addEventListener("mouseleave", function () { if (pinned !== btn) hide(); });
+      btn.addEventListener("focus", function () { render(btn); });
+      btn.addEventListener("blur", function () { if (pinned !== btn) hide(); });
+      btn.addEventListener("touchstart", function () { render(btn); }, { passive: true });
+      btn.addEventListener("click", function () {
+        pinned = pinned === btn ? null : btn;
+        if (pinned) { render(btn); } else { hide(); }
+      });
+    });
+  })();
+</script>
+</body>
+</html>

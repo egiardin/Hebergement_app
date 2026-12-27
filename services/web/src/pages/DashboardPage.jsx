@@ -11,8 +11,11 @@ const PERIODS = [
   { key: "7d", label: "7 j", title: "7 derniers jours" },
   { key: "1m", label: "1 mois", title: "1 mois glissant" },
   { key: "3m", label: "3 mois", title: "3 mois glissants" },
+  { key: "today", label: "Aujourd'hui · en direct", title: "Aujourd'hui · en direct" },
 ];
 const DEFAULT_PERIOD = "7d";
+// Cadence de rafraîchissement du mode direct, onglet visible uniquement.
+const LIVE_INTERVAL_MS = 10000;
 
 const numberFmt = new Intl.NumberFormat("fr-FR");
 
@@ -88,8 +91,8 @@ function percent(share) {
 // ---------------------------------------------------------------------------
 /**
  * Les deux séries tracées. Elles se distinguent par le **tracé** (plein vs
- * tireté) et le **marqueur** (disque vs anneau), pas par la seule couleur : la
- * lecture tient sans percevoir les couleurs.
+ * tireté) et le **marqueur** (vert vs foncé à liseré blanc), pas par la seule
+ * couleur : la lecture tient sans percevoir les couleurs.
  */
 const SERIES = [
   { key: "visits", label: "Visites", stroke: "#568B47", dash: undefined },
@@ -135,15 +138,55 @@ function formatSeriesDayLong(day) {
   }).format(new Date(Date.UTC(year, month - 1, dayOfMonth)));
 }
 
+/**
+ * Nom lisible d'un point, quelle que soit la granularité : la date du jour sur
+ * les périodes complètes, l'heure sur la journée en cours (« en direct »).
+ */
+export function seriesPointName(point) {
+  if (point.hour) return `Aujourd'hui à ${point.hour}`;
+  return formatSeriesDayLong(point.day);
+}
+
 /** Libellé accessible d'un point : la valeur exacte, jamais la seule couleur. */
 export function seriesPointLabel(point) {
-  const day = formatSeriesDayLong(point.day);
-  if (!point.covered) return `${day} : non couvert (mesure non démarrée)`;
+  const name = seriesPointName(point);
+  if (!point.covered) return `${name} : non couvert (mesure non démarrée)`;
   const visits = point.visits ?? 0;
   const actions = point.action_visits ?? 0;
-  return `${day} : ${numberFmt.format(visits)} visite${visits > 1 ? "s" : ""}, ${numberFmt.format(
+  return `${name} : ${numberFmt.format(visits)} visite${visits > 1 ? "s" : ""}, ${numberFmt.format(
     actions
   )} avec action`;
+}
+
+/** Libellé court sous l'axe des abscisses : « JJ/MM » (jour) ou « HH:00 » (heure). */
+function formatPointTick(point) {
+  if (point.hour) return point.hour;
+  return formatSeriesDay(point.day);
+}
+
+/**
+ * Pas « rond » d'un axe en **nombres entiers** : on vise ~`target` graduations,
+ * avec un pas toujours entier (1, 2, 5 × puissance de dix) pour que chaque
+ * graduation soit un nombre de visites lisible, jamais une décimale.
+ */
+function niceStep(maxValue, target = 4) {
+  const raw = Math.max(1, maxValue) / target;
+  const magnitude = 10 ** Math.floor(Math.log10(raw));
+  const normalized = raw / magnitude; // entre 1 et 10
+  const mult = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10;
+  return Math.max(1, Math.round(mult * magnitude));
+}
+
+/**
+ * Graduations entières de l'axe vertical, **à partir de zéro**, jusqu'à couvrir
+ * le maximum observé. `axisTicks(5) = [0, 2, 4, 6]`, `axisTicks(3) = [0, 1, 2, 3]`.
+ */
+export function axisTicks(maxValue) {
+  const step = niceStep(maxValue);
+  const top = Math.max(step, Math.ceil(Math.max(1, maxValue) / step) * step);
+  const ticks = [];
+  for (let value = 0; value <= top; value += step) ticks.push(value);
+  return ticks;
 }
 
 /** Suites de jours couverts consécutifs : une ligne ne relie jamais un jour non couvert. */
@@ -249,14 +292,26 @@ function barWidth(value, max) {
 }
 
 /**
- * Courbe journalière de la carte Audience : deux séries (« Visites » et
- * « Visites avec action »), un point par jour. Les jours **non couverts** (avant
- * la première mesure) interrompent le tracé — une ligne ne relie jamais un jour
- * mesuré à une zone non mesurée. La valeur exacte de chaque point reste lisible
- * au clavier et au lecteur d'écran via une liste équivalente `sr-only`.
+ * Courbe de la carte Audience : deux séries (« Visites » et « Visites avec
+ * action »), un point par jour (ou par heure en mode direct). L'axe vertical est
+ * **gradué en nombres entiers depuis zéro**, avec une grille horizontale et
+ * l'unité « Visites ». Les points **non couverts** (avant la première mesure)
+ * restent vides et interrompent le tracé ; un point mesuré sans visite affiche 0.
+ * Un survol, un clic, un toucher ou le focus clavier ouvre une **infobulle
+ * unique** portant la date et les deux valeurs exactes.
  */
 function SeriesChart({ series }) {
   const points = series?.points ?? [];
+  const [active, setActive] = useState(null);
+  // Sur mobile, après un toucher, Chromium **synthétise** une séquence souris
+  // (mouseenter, mousedown, focus, mouseup, click, puis mouseleave). Sans
+  // garde-fou, cette sortie de survol fermerait l'infobulle : la sélection
+  // tactile serait perdue. On retient donc que la sélection vient d'un toucher.
+  const touchSelected = useRef(false);
+  // Appui en cours (souris, ou appui synthétisé après un toucher) : sert à
+  // reconnaître le **focus** qui en découle, pour ne pas confondre le focus
+  // donné par un toucher avec un focus clavier.
+  const pressedByPointer = useRef(false);
   if (!points.length) return null;
 
   const covered = points.filter((point) => point.covered);
@@ -269,32 +324,42 @@ function SeriesChart({ series }) {
     );
   }
 
+  const hourly = points.some((point) => point.hour);
   const width = 480;
-  const height = 168;
-  const padLeft = 26;
+  const height = 180;
+  const padLeft = 38;
   const padRight = 16;
-  const padTop = 14;
+  const padTop = 22;
   const padBottom = 26;
   const innerW = width - padLeft - padRight;
   const innerH = height - padTop - padBottom;
+
   const maxValue = Math.max(
     1,
     ...covered.flatMap((point) => [point.visits ?? 0, point.action_visits ?? 0])
   );
+  const ticks = axisTicks(maxValue);
+  const axisMax = ticks[ticks.length - 1];
   const stepX = points.length > 1 ? innerW / (points.length - 1) : 0;
-  const xAt = (index) => padLeft + index * stepX;
-  const yAt = (value) => padTop + innerH - (value / maxValue) * innerH;
+  const xAt = (index) =>
+    points.length > 1 ? padLeft + index * stepX : padLeft + innerW / 2;
+  const yAt = (value) => padTop + innerH - (value / axisMax) * innerH;
+
   const runs = coveredRuns(points);
-  const labelIndices = selectLabelIndices(points.length);
+  const labelIndices = selectLabelIndices(points.length, hourly ? 6 : 8);
   const firstCovered = points.findIndex((point) => point.covered);
-  // Bande des jours non couverts en tête de période (avant la première mesure).
-  const uncoveredEdge = firstCovered > 0 ? xAt(firstCovered) - stepX / 2 : 0;
+  const uncoveredEdge =
+    firstCovered > 0 ? Math.max(0, xAt(firstCovered) - stepX / 2) : 0;
+  const colWidth = points.length > 1 ? stepX : innerW;
+  const activePoint = active != null ? points[active] : null;
+  const activeX = active != null ? xAt(active) : 0;
 
   return (
     <figure className="mt-4 flex flex-col">
       <figcaption className="sr-only">
-        Courbe journalière des visites et des visites avec action, un point par
-        jour. Les jours non couverts sont détaillés dans la liste ci-dessous.
+        {hourly
+          ? "Courbe horaire des visites et des visites avec action pour la journée en cours. Les heures non couvertes sont détaillées dans la liste ci-dessous."
+          : "Courbe journalière des visites et des visites avec action, un point par jour. Les jours non couverts sont détaillés dans la liste ci-dessous."}
       </figcaption>
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-bold text-muted">
@@ -315,107 +380,254 @@ function SeriesChart({ series }) {
             {item.label}
           </span>
         ))}
+        {firstCovered > 0 ? (
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="inline-block h-2.5 w-3 rounded-[2px] bg-cream ring-1 ring-line"
+              aria-hidden="true"
+            />
+            Avant la mesure
+          </span>
+        ) : null}
       </div>
 
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="mt-2 w-full"
-        role="img"
-        aria-label="Courbe journalière des visites et des visites avec action"
-      >
-        {firstCovered > 0 ? (
-          <rect
-            x="0"
-            y={padTop}
-            width={uncoveredEdge}
-            height={innerH}
-            fill="#f6faf7"
-          />
-        ) : null}
-        <line
-          x1={padLeft}
-          y1={yAt(0)}
-          x2={width - padRight}
-          y2={yAt(0)}
-          stroke="#eaeae5"
-          strokeWidth="1"
-        />
-        {firstCovered > 0 ? (
-          <line
-            x1={uncoveredEdge}
-            y1={padTop}
-            x2={uncoveredEdge}
-            y2={padTop + innerH}
-            stroke="#eaeae5"
-            strokeWidth="1"
-            strokeDasharray="4 3"
-          />
-        ) : null}
+      <div className="relative mt-2">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full"
+          role="img"
+          aria-label={
+            hourly
+              ? "Courbe horaire des visites et des visites avec action"
+              : "Courbe journalière des visites et des visites avec action"
+          }
+        >
+          {/* Zone « avant le début de la mesure » : aucun point n'y est tracé. */}
+          {firstCovered > 0 ? (
+            <rect
+              x="0"
+              y={padTop}
+              width={uncoveredEdge}
+              height={innerH}
+              fill="#f6faf7"
+            />
+          ) : null}
 
-        {SERIES.map((item) => (
-          <g key={item.key}>
-            {runs.map((run) => (
-              <polyline
-                key={`${item.key}-${run[0]}`}
-                fill="none"
-                stroke={item.stroke}
-                strokeWidth="2"
-                strokeDasharray={item.dash}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                points={run
-                  .map((index) => `${xAt(index)},${yAt(points[index][item.key] ?? 0)}`)
-                  .join(" ")}
-              />
-            ))}
-          </g>
-        ))}
-
-        {points.map((point, index) =>
-          point.covered
-            ? SERIES.map((item) => {
-                const value = point[item.key] ?? 0;
-                return (
-                  <circle
-                    key={`${item.key}-${point.day}`}
-                    cx={xAt(index)}
-                    cy={yAt(value)}
-                    r="3.4"
-                    fill={item.key === "action_visits" ? "#ffffff" : item.stroke}
-                    stroke={item.stroke}
-                    strokeWidth="2"
-                  >
-                    <title>
-                      {`${formatSeriesDayLong(point.day)} — ${item.label} : ${numberFmt.format(
-                        value
-                      )}`}
-                    </title>
-                  </circle>
-                );
-              })
-            : null
-        )}
-
-        {labelIndices.map((index) => (
-          <text
-            key={points[index].day}
-            x={xAt(index)}
-            y={height - 6}
-            textAnchor={
-              index === 0 ? "start" : index === points.length - 1 ? "end" : "middle"
-            }
-            fontSize="11"
-            fill="#656e65"
-          >
-            {formatSeriesDay(points[index].day)}
+          {/* Unité de l'axe vertical. */}
+          <text x="0" y="12" fontSize="10" fontWeight="bold" fill="#656e65">
+            Visites
           </text>
-        ))}
-      </svg>
+
+          {/* Grille horizontale + graduations entières, à partir de zéro. */}
+          {ticks.map((tick) => (
+            <g key={tick}>
+              <line
+                x1={padLeft}
+                y1={yAt(tick)}
+                x2={width - padRight}
+                y2={yAt(tick)}
+                stroke={tick === 0 ? "#dcdcd4" : "#eaeae5"}
+                strokeWidth="1"
+              />
+              <text
+                x={padLeft - 6}
+                y={yAt(tick) + 3.5}
+                textAnchor="end"
+                fontSize="10"
+                fill="#656e65"
+              >
+                {tick}
+              </text>
+            </g>
+          ))}
+
+          {firstCovered > 0 ? (
+            <line
+              x1={uncoveredEdge}
+              y1={padTop}
+              x2={uncoveredEdge}
+              y2={padTop + innerH}
+              stroke="#dcdcd4"
+              strokeWidth="1"
+              strokeDasharray="4 3"
+            />
+          ) : null}
+
+          {/* Repère vertical du point survolé / sélectionné. */}
+          {activePoint ? (
+            <line
+              x1={activeX}
+              y1={padTop}
+              x2={activeX}
+              y2={padTop + innerH}
+              stroke="#c9d3c6"
+              strokeWidth="1"
+            />
+          ) : null}
+
+          {SERIES.map((item) => (
+            <g key={item.key}>
+              {runs.map((run) => (
+                <polyline
+                  key={`${item.key}-${run[0]}`}
+                  fill="none"
+                  stroke={item.stroke}
+                  strokeWidth="2"
+                  strokeDasharray={item.dash}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  points={run
+                    .map((index) => `${xAt(index)},${yAt(points[index][item.key] ?? 0)}`)
+                    .join(" ")}
+                />
+              ))}
+            </g>
+          ))}
+
+          {/* Marqueurs : de **simples points** de rayon 3 pour les deux séries.
+              « Visites » en vert, « Visites avec action » en foncé avec un fin
+              liseré blanc : quand deux valeurs coïncident, le point foncé reste
+              lisible par-dessus le vert sans décaler la valeur. */}
+          {points.map((point, index) =>
+            point.covered
+              ? SERIES.map((item) => {
+                  const value = point[item.key] ?? 0;
+                  const isAction = item.key === "action_visits";
+                  return (
+                    <circle
+                      key={`${item.key}-${index}`}
+                      cx={xAt(index)}
+                      cy={yAt(value)}
+                      r={3}
+                      fill={item.stroke}
+                      stroke={isAction ? "#ffffff" : "none"}
+                      strokeWidth={isAction ? 1.8 : undefined}
+                    >
+                      <title>
+                        {`${seriesPointName(point)} — ${item.label} : ${numberFmt.format(
+                          value
+                        )}`}
+                      </title>
+                    </circle>
+                  );
+                })
+              : null
+          )}
+
+          {labelIndices.map((index) => (
+            <text
+              key={index}
+              x={xAt(index)}
+              y={height - 6}
+              textAnchor={
+                index === 0 ? "start" : index === points.length - 1 ? "end" : "middle"
+              }
+              fontSize="11"
+              fill="#656e65"
+            >
+              {formatPointTick(points[index])}
+            </text>
+          ))}
+        </svg>
+
+        {/* Zones interactives : survol, clic, toucher et focus clavier. Rendues
+            en **boutons HTML** au-dessus du SVG (hors du `role="img"`) pour
+            rester accessibles et atteignables au clavier. */}
+        {points.map((point, index) => {
+          const center = xAt(index);
+          const left = Math.max(padLeft, center - colWidth / 2);
+          const widthPct = (Math.min(innerW, colWidth || innerW) / width) * 100;
+          return (
+            <button
+              type="button"
+              key={`hit-${index}`}
+              aria-label={seriesPointLabel(point)}
+              className="absolute top-0 z-[1] cursor-pointer border-0 bg-transparent p-0"
+              style={{ left: `${(left / width) * 100}%`, width: `${widthPct}%`, height: "100%" }}
+              onMouseEnter={() => {
+                // Un `mouseenter` synthétisé après un toucher ne doit ni rouvrir
+                // ni déplacer la sélection tactile.
+                if (!touchSelected.current) setActive(index);
+              }}
+              onMouseLeave={() => {
+                // Sortie de survol synthétisée par Chromium après un toucher :
+                // on l'ignore pour laisser l'infobulle tactile affichée.
+                if (!touchSelected.current) setActive((cur) => (cur === index ? null : cur));
+              }}
+              onFocus={() => {
+                // Chromium donne le focus au bouton lors d'un **toucher** (l'appui
+                // synthétisé qui suit le toucher donne le focus) : ce focus ne
+                // doit pas lever la garde tactile, sinon le `mouseleave` suivant
+                // refermerait l'infobulle. Un focus **clavier** (Tab) n'est pas
+                // précédé d'un appui : il reprend la main sur la sélection.
+                if (!pressedByPointer.current) touchSelected.current = false;
+                pressedByPointer.current = false;
+                setActive(index);
+              }}
+              onBlur={() => setActive((cur) => (cur === index ? null : cur))}
+              onClick={() => setActive(index)}
+              onMouseDown={() => {
+                pressedByPointer.current = true;
+              }}
+              onTouchStart={() => {
+                touchSelected.current = true;
+                setActive(index);
+              }}
+            />
+          );
+        })}
+
+        {/* Infobulle unique : la date (ou l'heure) et **les deux** valeurs exactes. */}
+        {activePoint ? (
+          <div
+            role="tooltip"
+            className="pointer-events-none absolute z-10 -translate-x-1/2 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[11px] shadow-card"
+            style={{
+              top: `${(padTop / height) * 100}%`,
+              left: `${Math.min(86, Math.max(14, (activeX / width) * 100))}%`,
+            }}
+          >
+            <p className="font-bold text-ink">{seriesPointName(activePoint)}</p>
+            {activePoint.covered ? (
+              <>
+                <p className="text-muted">
+                  Visites :{" "}
+                  <span className="font-bold text-ink">
+                    {numberFmt.format(activePoint.visits ?? 0)}
+                  </span>
+                </p>
+                <p className="text-muted">
+                  Visites avec action :{" "}
+                  <span className="font-bold text-ink">
+                    {numberFmt.format(activePoint.action_visits ?? 0)}
+                  </span>
+                </p>
+              </>
+            ) : (
+              <p className="text-muted">Non mesuré (avant le début de la mesure)</p>
+            )}
+          </div>
+        ) : null}
+
+        {/* Identification de la zone non mesurée, dans le graphique. */}
+        {firstCovered > 0 ? (
+          <span
+            className="pointer-events-none absolute left-0 -translate-y-1/2 truncate pr-1 text-[10px] font-bold text-muted"
+            style={{
+              top: `${((padTop + innerH / 2) / height) * 100}%`,
+              maxWidth: `${(uncoveredEdge / width) * 100}%`,
+            }}
+            title="Avant le début de la mesure"
+          >
+            Avant le début de la mesure
+          </span>
+        ) : null}
+      </div>
 
       {/* Valeur exacte de chaque point, sans dépendre de la couleur ni du survol. */}
       <ul className="sr-only">
-        {points.map((point) => (
-          <li key={point.day}>{seriesPointLabel(point)}</li>
+        {points.map((point, index) => (
+          <li key={index}>{seriesPointLabel(point)}</li>
         ))}
       </ul>
     </figure>
@@ -447,15 +659,18 @@ function VisitsCard({ card, period, onRetry }) {
         </p>
       )}
 
-      {/* Courbe journalière : deux séries, un point par jour. Un échec de la
-          série laisse la carte IA indépendante (isolée côté serveur). */}
-      <SeriesChart series={card.series} />
+      {/* Totaux de la période, regroupés **au-dessus** de la courbe (jamais
+          répétés sous la courbe). */}
       {card.series?.totals ? (
-        <p className="mt-2 text-[11px] text-muted">
+        <p className="mt-3 text-[11px] font-bold text-muted">
           Totaux de la période : {numberFmt.format(card.series.totals.visits)} visites,{" "}
           {numberFmt.format(card.series.totals.action_visits)} avec action.
         </p>
       ) : null}
+
+      {/* Courbe : deux séries, un point par jour (ou par heure en direct). Un
+          échec de la série laisse les autres cartes indépendantes. */}
+      <SeriesChart series={card.series} />
 
       <p className="pierre-eyebrow mt-4 text-muted">Pages après l'accueil</p>
       {card.top_pages.length ? (
@@ -480,7 +695,10 @@ function ActionsCard({ card, period, onRetry }) {
   if (card.status !== "ok") return <CardUnavailable onRetry={onRetry} />;
   if (period.coverage === "none") return <NotConnected />;
 
-  const maxLine = Math.max(1, ...card.lines.map((line) => line.sessions));
+  // Échelle **commune** : chaque ligne est rapportée aux visites **mesurées** de
+  // la période (0 à 100 %). Le total dédupliqué (`action_sessions`) n'est pas la
+  // somme des lignes : une même visite peut cumuler plusieurs actions.
+  const total = card.sessions ?? 0;
 
   return (
     <div className="flex flex-1 flex-col">
@@ -490,26 +708,26 @@ function ActionsCard({ card, period, onRetry }) {
       <p className="text-xs text-muted">
         visites avec action — {percent(card.share)} des visites
       </p>
+      <p className="mt-1 text-[11px] text-muted">
+        Échelle : 0 à 100 % des {numberFmt.format(total)} visites mesurées sur la
+        période.
+      </p>
 
       <ul className="mt-4 flex flex-col gap-3">
-        {card.lines.map((line) => (
-          <li key={line.action} className="flex flex-col gap-1">
-            <div className="flex items-baseline justify-between gap-3">
-              <span className="min-w-0 truncate text-sm font-bold text-ink" title={line.label}>
-                {line.label}
-              </span>
-              <span className="flex-none text-sm font-bold text-ink">
-                {numberFmt.format(line.sessions)}
-                <span className="ml-1 text-xs font-normal text-muted">
-                  visite{line.sessions > 1 ? "s" : ""}
-                </span>
-              </span>
-            </div>
-            <Bar width={barWidth(line.sessions, maxLine)} />
-            {/* Libellé honnête : décrit *exactement* le signal observé. */}
-            <p className="text-xs text-muted">{line.measure}</p>
-          </li>
-        ))}
+        {card.lines.map((line) => {
+          const share = total ? line.sessions / total : 0;
+          const label = `${line.label} · ${numberFmt.format(line.sessions)} sur ${numberFmt.format(
+            total
+          )} (${percent(share)})`;
+          return (
+            <li key={line.action} className="flex flex-col gap-1">
+              <span className="text-sm font-bold text-ink">{label}</span>
+              <Bar width={Math.max(line.sessions ? 3 : 0, Math.round(share * 100))} />
+              {/* Libellé honnête : décrit *exactement* le signal observé. */}
+              <p className="text-xs text-muted">{line.measure}</p>
+            </li>
+          );
+        })}
       </ul>
 
       <p className="mt-3 text-[11px] leading-relaxed text-muted">{card.overlap_note}</p>
@@ -600,8 +818,12 @@ function AiCard({ card, onRetry }) {
   return (
     <div className="flex flex-1 flex-col">
       <p className="pierre-eyebrow text-muted">Services observés</p>
-      {/* Barres triées par nombre de requêtes ; nom, valeur et catégorie de l'API. */}
-      <ul className="mt-2 flex flex-col gap-3">
+      {/* Échelle en **nombre de requêtes** (barres proportionnelles au service le
+          plus demandé) ; nom, valeur exacte et catégorie fournis par l'API. */}
+      <p className="mt-1 text-[11px] text-muted">
+        Échelle : 0 à {numberFmt.format(maxRequests)} requêtes sur la période.
+      </p>
+      <ul className="mt-3 flex flex-col gap-3">
         {card.services.map((service) => (
           <li key={service.name} className="flex flex-col gap-1">
             <div className="flex items-baseline justify-between gap-3">
@@ -660,8 +882,14 @@ export default function DashboardPage() {
   const [domain, setDomain] = useState(needsHotelPicker ? "" : null);
   const [state, setState] = useState({ status: "loading" });
 
-  // Identifiant de requête : seule la **dernière** sélection peut écrire l'état.
+  // Identifiant de sélection : incrémenté **à chaque nouvelle sélection**
+  // (hôtel ou période). Seule la dernière sélection peut écrire l'état ; une
+  // réponse plus ancienne est toujours écartée.
   const requestId = useRef(0);
+  // Requête en vol : `{ key, controller }`. Deux requêtes ne peuvent pas viser la
+  // **même** sélection en même temps, et une requête lente n'est jamais invalidée
+  // par le simple passage du temps.
+  const inFlight = useRef(null);
 
   // Liste des hôtels (admin uniquement) — même source que l'administration.
   useEffect(() => {
@@ -682,11 +910,30 @@ export default function DashboardPage() {
     };
   }, [needsHotelPicker]);
 
-  const load = useCallback(() => {
-    if (needsHotelPicker && !domain) return;
-    const id = (requestId.current += 1);
+  // `silent` : rafraîchissement en direct — on garde les données affichées
+  // (aucun état « chargement »), donc **aucun clignotement** de la page ; seule
+  // la dernière réponse fait foi.
+  const load = useCallback((options = {}) => {
+    const silent = Boolean(options.silent);
+    if (needsHotelPicker && !domain) return undefined;
+    const key = `${period}|${domain ?? ""}`;
+
+    // Même sélection déjà en vol : on n'empile **pas** de requête simultanée. La
+    // requête en cours fera foi, même si elle dépasse l'intervalle de
+    // rafraîchissement : sa réponse n'est donc jamais invalidée par le tic suivant.
+    if (inFlight.current && inFlight.current.key === key) return undefined;
+
+    // Changement de sélection (hôtel ou période) : la requête précédente devient
+    // caduque, et sa réponse tardive sera écartée.
+    if (inFlight.current) inFlight.current.controller.abort();
     const controller = new AbortController();
-    setState({ status: "loading" });
+    const id = (requestId.current += 1);
+    inFlight.current = { key, controller };
+
+    const settle = () => {
+      if (inFlight.current?.controller === controller) inFlight.current = null;
+    };
+    if (!silent) setState({ status: "loading" });
 
     const query = new URLSearchParams({ period });
     if (domain) query.set("domain", domain);
@@ -700,13 +947,40 @@ export default function DashboardPage() {
       .catch((error) => {
         if (error?.name === "AbortError") return;
         if (id !== requestId.current) return;
+        // Un rafraîchissement silencieux en échec ne remplace pas l'affichage :
+        // on conserve la dernière donnée valide plutôt que d'effacer la page.
+        if (silent) return;
         setState({ status: "error", error });
-      });
+      })
+      .finally(settle);
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // Nettoyage d'effet (StrictMode : montage → démontage → remontage) : on
+      // libère **immédiatement** la requête annulée pour que le remontage puisse
+      // en lancer une nouvelle. La protection contre les réponses tardives reste
+      // assurée par `requestId` (l'ancienne réponse est ignorée).
+      if (inFlight.current?.controller === controller) inFlight.current = null;
+    };
   }, [period, domain, needsHotelPicker]);
 
   useEffect(() => load(), [load]);
+
+  // Mode « Aujourd'hui · en direct » : rafraîchit les compteurs et la courbe
+  // toutes les 10 s **tant que l'onglet est visible**. Un rafraîchissement est
+  // déclenché au retour de visibilité ; en arrière-plan, la page reste calme.
+  useEffect(() => {
+    if (period !== "today") return undefined;
+    const refresh = () => {
+      if (document.visibilityState === "visible") load({ silent: true });
+    };
+    const timer = window.setInterval(refresh, LIVE_INTERVAL_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [period, load]);
 
   const data = state.status === "ready" ? state.data : null;
   const summary = data
@@ -719,7 +993,9 @@ export default function DashboardPage() {
 
   const range = useMemo(() => {
     if (!summary) return "";
-    const { start, end, timezone } = summary.period;
+    const { start, end, timezone, live } = summary.period;
+    // Mode direct : la journée en cours n'a pas de borne de fin complète.
+    if (live) return "depuis minuit, mise à jour en continu";
     // La borne de fin est **exclusive** (aujourd'hui à minuit) : on affiche le
     // dernier jour complet (la veille), en retranchant un **jour calendaire**
     // dans le fuseau de la période — jamais 24 h, faux au changement d'heure.
@@ -763,6 +1039,15 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
             <span className="font-bold text-ink">{summary?.period.label || ""}</span>
             {range ? <span>{range}</span> : null}
+            {summary?.period.live ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-soft px-2 py-0.5 font-bold text-forest-dark">
+                <span
+                  className="h-1.5 w-1.5 animate-pulse rounded-full bg-forest"
+                  aria-hidden="true"
+                />
+                En direct · actualisation 10 s
+              </span>
+            ) : null}
             {summary?.period.coverage === "partial" ? (
               <span className="rounded-full bg-status-warn-bg px-2 py-0.5 font-bold text-status-warn">
                 Couverture partielle — mesure démarrée après le début de la période

@@ -276,19 +276,25 @@ de l'hôtel (table `site_events`) et le trafic **des services IA** déjà collec
 - Rôle `admin` **en impersonation** : borné à l'organisation impersonnée.
 
 ### Périodes
-Trois valeurs acceptées (toute autre → **422**), bornes calculées **côté serveur**
+Quatre valeurs acceptées (toute autre → **422**), bornes calculées **côté serveur**
 dans le fuseau de l'hôtel (`DEFAULT_TIMEZONE`, défaut `Europe/Paris`) :
 - `7d` — **sept derniers jours complets** (défaut) ;
 - `1m` — un mois glissant, de date à date ;
-- `3m` — trois mois glissants, de date à date.
+- `3m` — trois mois glissants, de date à date ;
+- `today` — « **Aujourd'hui · en direct** » : la **journée en cours**, de 0 h à
+  **maintenant**. Seule fenêtre **non terminée**, **granularité horaire**
+  (`granularity: "hour"`, `live: true`), rafraîchie en continu par le client.
 
-La fenêtre se termine **aujourd'hui à minuit** (la journée en cours, incomplète,
-n'est pas comptée). `coverage` vaut `full`, `partial` (la mesure a commencé après
-le début de la période) ou `none` (aucune mesure reçue : *source à connecter*).
-`compare` n'est `true` que si la fenêtre **précédente de même durée** est
-entièrement couverte (sinon `previous_sessions`/`delta` sont absents).
+Les trois périodes **historiques** se terminent **aujourd'hui à minuit** (la
+journée en cours, incomplète, n'est pas comptée) et sont de **granularité
+journalière** (`granularity: "day"`, `live: false`). `coverage` vaut `full`,
+`partial` (la mesure a commencé après le début de la période) ou `none` (aucune
+mesure reçue : *source à connecter*). `compare` n'est `true` que si la fenêtre
+**précédente de même durée** est entièrement couverte ; il est **toujours
+`false`** pour `today` (une journée partielle ne se compare pas honnêtement à la
+veille complète). Sinon `previous_sessions`/`delta` sont absents.
 
-### `GET /api/dashboard/summary?period=7d|1m|3m[&domain=<slug>]`
+### `GET /api/dashboard/summary?period=7d|1m|3m|today[&domain=<slug>]`
 Réponse 200 :
 
 ```json
@@ -299,12 +305,13 @@ Réponse 200 :
               "start": "2026-12-03T00:00:00Z", "end": "2026-12-10T00:00:00Z",
               "previous_start": "2026-11-26T00:00:00Z", "previous_end": "2026-12-03T00:00:00Z",
               "days": 7, "timezone": "Europe/Paris",
+              "granularity": "day", "live": false,
               "coverage": "full|partial|none", "compare": true },
   "cards": {
     "visits":  { "status": "ok", "sessions": 3,
                  "top_pages": [ { "path": "/chambres", "sessions": 2 } ],
                  "previous_sessions": 1, "delta": 2,
-                 "series": { "unit": "visites",
+                 "series": { "unit": "visites", "granularity": "day",
                              "totals": { "visits": 3, "action_visits": 2 },
                              "points": [
                                { "day": "2026-12-03", "covered": true,  "visits": 2, "action_visits": 1 },
@@ -342,17 +349,20 @@ Réponse 200 :
   si elle échoue, `coverage` retombe à `none` **sans** faire tomber les cartes.
 - **Visites (A)** : `sessions` = `session_id` **distincts** ; `top_pages` = top 3
   des pages **après l'accueil**, classées par nombre de sessions distinctes.
-- **Série journalière (A, champ `series`)** : un **point par jour** de la
-  période, dans le fuseau de l'hôtel (`points[].day` au format `AAAA-MM-JJ`),
-  deux séries `visits` et `action_visits`. Les sessions sont **dédupliquées par
-  jour** ; les totaux de la période sont fournis **séparément** dans `totals`
-  (une session à cheval sur deux jours compte une fois par jour, une seule fois
-  au total — la somme des points n'est donc pas le total). Un jour **antérieur à
-  la première mesure observée** porte `covered: false` et des valeurs `null`
-  (non couvert) ; un jour **couvert sans activité** porte `0`. `unit` vaut
-  « visites ». Champ **rétro-compatible** : ajouté à la carte sans modifier les
-  champs existants ; la série suit la panne de la source audience (carte
-  `visits` → `unavailable`), la carte IA restant indépendante.
+- **Série (A, champ `series`)** : `granularity` suit la période — un **point par
+  jour** sur les périodes historiques (`points[].day` au format `AAAA-MM-JJ`) ou
+  un **point par heure** sur `today` (`points[].hour` au format `HH:00` et
+  `points[].slot` en ISO), dans le fuseau de l'hôtel ; deux séries `visits` et
+  `action_visits`. Les sessions sont **dédupliquées par point** ; les totaux de la
+  période sont fournis **séparément** dans `totals` (une session à cheval sur deux
+  points compte une fois par point, une seule fois au total — la somme des points
+  n'est donc pas le total). Un point **antérieur à la première mesure observée**
+  porte `covered: false` et des valeurs `null` (non couvert) ; un point **couvert
+  sans activité** porte `0`. `unit` vaut « visites ». **Mode direct** : sur
+  `today`, la série s'**allonge** au fil de la journée (un point de 0 h à l'heure
+  courante, borne courante incluse). Champ **rétro-compatible** : ajouté à la
+  carte sans modifier les champs existants ; la série suit la panne de la source
+  audience (carte `visits` → `unavailable`), la carte IA restant indépendante.
 - **Actions (B)** : `action_sessions` = sessions ayant au moins **une** action ;
   `share` = part de ces sessions dans les visites. Les `lines` comptent chaque
   action en sessions distinctes. **Chevauchement assumé** : une session qui

@@ -19,11 +19,15 @@ import calendar
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-PERIODS = ("7d", "1m", "3m")
+PERIODS = ("7d", "1m", "3m", "today")
+# La période « today » (« Aujourd'hui · en direct ») porte la **journée en cours**,
+# de 0 h à maintenant : c'est la seule fenêtre non terminée, rafraîchie en direct.
+LIVE_PERIOD = "today"
 PERIOD_LABELS = {
     "7d": "7 derniers jours",
     "1m": "1 mois glissant",
     "3m": "3 mois glissants",
+    "today": "Aujourd'hui",
 }
 
 # --- Canaux de provenance (ordre d'affichage souhaité, jamais l'ordre de tri) --
@@ -100,15 +104,38 @@ def _shift_months(value: date, months: int) -> date:
 def resolve_period(period: str, now: datetime, tz_name: str) -> dict:
     """Bornes exactes d'une période, calculées dans le fuseau de l'hôtel.
 
-    Les trois périodes se terminent **aujourd'hui à minuit** (la journée en cours
-    n'est pas comptée, elle n'est pas « complète »). Les bornes de la fenêtre
+    Les trois périodes **historiques** (`7d`, `1m`, `3m`) se terminent
+    **aujourd'hui à minuit** (la journée en cours n'est pas comptée, elle n'est
+    pas « complète ») : elles ne portent que des **journées complètes**, avec un
+    point de série par **jour** (`granularity: "day"`). Les bornes de la fenêtre
     précédente de même durée sont fournies pour la comparaison.
+
+    La période **`today`** (« Aujourd'hui · en direct ») est la seule fenêtre
+    **non terminée** : elle va de 0 h (heure de l'hôtel) à **maintenant**, avec un
+    point de série par **heure** (`granularity: "hour"`, `live: True`). Sa fenêtre
+    précédente est la journée de la veille, mais la comparaison est **écartée**
+    (une journée partielle ne se compare pas honnêtement à une journée complète).
     """
     if period not in PERIODS:
         raise ValueError(f"Période inconnue : {period}")
 
     tz = timezone.utc if not tz_name else _zone(tz_name)
     local_today = now.astimezone(tz).date()
+
+    if period == LIVE_PERIOD:
+        start = datetime.combine(local_today, datetime.min.time(), tzinfo=tz)
+        end = now.astimezone(tz)
+        return {
+            "key": period,
+            "label": PERIOD_LABELS[period],
+            "start": start,
+            "end": end,
+            "previous": {"start": start - timedelta(days=1), "end": start},
+            "days": 1,
+            "timezone": tz_name or "UTC",
+            "granularity": "hour",
+            "live": True,
+        }
 
     if period == "7d":
         start_day = local_today - timedelta(days=7)
@@ -128,6 +155,8 @@ def resolve_period(period: str, now: datetime, tz_name: str) -> dict:
         "previous": {"start": prev_start, "end": start},
         "days": span.days,
         "timezone": tz_name or "UTC",
+        "granularity": "day",
+        "live": False,
     }
 
 
@@ -384,16 +413,120 @@ def count_series(events: list[dict], window: dict, first_ts: Optional[datetime] 
 
     return {
         "unit": "visites",
-        "totals": {
-            "visits": len({e["session_id"] for e in events if e.get("session_id")}),
-            "action_visits": len(
-                {
-                    e["session_id"]
-                    for e in events
-                    if e.get("event_type") == "action" and e.get("session_id")
-                }
-            ),
-        },
+        "granularity": "day",
+        "totals": _series_totals(events),
+        "points": points,
+    }
+
+
+def _series_totals(events: list[dict]) -> dict:
+    """Totaux de la période, **dédupliqués** : une session compte une fois, quel
+    que soit le nombre de jours ou d'heures sur lesquels elle apparaît."""
+    return {
+        "visits": len({e["session_id"] for e in events if e.get("session_id")}),
+        "action_visits": len(
+            {
+                e["session_id"]
+                for e in events
+                if e.get("event_type") == "action" and e.get("session_id")
+            }
+        ),
+    }
+
+
+def _utc_offset_label(delta: timedelta) -> str:
+    """Décalage horaire lisible d'un créneau : « UTC+2 », « UTC+5:30 », « UTC-4 »."""
+    total_minutes = int(delta.total_seconds()) // 60
+    sign = "+" if total_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"UTC{sign}{hours}" + (f":{minutes:02d}" if minutes else "")
+
+
+def count_series_hours(events: list[dict], window: dict, first_ts: Optional[datetime] = None) -> dict:
+    """Carte A (courbe) en mode **« Aujourd'hui · en direct »** — un point par
+    **heure**, de 0 h à l'heure courante (`window["end"]`).
+
+    Mêmes règles de comptage que la série journalière (sessions **dédupliquées**
+    par heure ; totaux de la période fournis à part) : seule la **granularité**
+    change. Une heure **antérieure à la première mesure observée** est
+    `covered: False` avec des valeurs `null` (non mesurée) ; une heure **couverte
+    sans activité** porte `0`. La courbe s'**allonge** au fil de la journée : le
+    nombre de points suit l'heure courante.
+
+    Les créneaux suivent le temps **réellement écoulé** (arithmétique en UTC), et
+    non l'heure murale : au **passage à l'heure d'été**, l'heure sautée (02 h → 03 h
+    au printemps) n'a donc **aucun créneau** ; au **passage à l'heure d'hiver**,
+    les **deux** créneaux de 02 h existent et sont distingués par leur décalage
+    horaire (« 02:00 (UTC+2) » puis « 02:00 (UTC+1) »). La déduplication reste
+    faite par créneau, et le **total de la journée** dédupliqué à part.
+    """
+    zone = window["start"].tzinfo or timezone.utc
+    start_utc = window["start"].astimezone(timezone.utc)
+    end_utc = window["end"].astimezone(timezone.utc)
+    # Nombre d'heures écoulées depuis 0 h, heure courante **incluse** (en absolu :
+    # une journée de changement d'heure fait 23 ou 25 heures réelles).
+    elapsed = int((end_utc - start_utc).total_seconds() // 3600)
+    slots = [start_utc + timedelta(hours=offset) for offset in range(elapsed + 1)]
+
+    hour_delta = timedelta(hours=1)
+    visits: list[set[str]] = [set() for _ in slots]
+    action_visits: list[set[str]] = [set() for _ in slots]
+
+    for event in events:
+        session_id = event.get("session_id")
+        ts = event.get("ts")
+        if not session_id or ts is None:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        # Index par **instant absolu** : les deux créneaux de 02 h du passage à
+        # l'heure d'hiver (décalages différents) restent bien distincts.
+        index = (ts.astimezone(timezone.utc) - start_utc) // hour_delta
+        if not 0 <= index <= elapsed:
+            continue
+        visits[index].add(session_id)
+        if event.get("event_type") == "action":
+            action_visits[index].add(session_id)
+
+    # Couverture à l'**heure** près, comparée en **temps absolu** : une heure
+    # entamée avant la première mesure reste non couverte, les suivantes sont
+    # mesurées. Au passage à l'heure d'hiver, les deux créneaux de 02 h portent
+    # des décalages différents : abaisser la première mesure à l'heure pleine en
+    # **UTC** (et non en heure murale) distingue correctement celui qui est couvert.
+    coverage_from_utc = None
+    if first_ts is not None:
+        if first_ts.tzinfo is None:
+            first_ts = first_ts.replace(tzinfo=timezone.utc)
+        coverage_from_utc = first_ts.astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+
+    local_times = [slot.astimezone(zone) for slot in slots]
+    labels = [local.strftime("%H:00") for local in local_times]
+    duplicated = {label for label in labels if labels.count(label) > 1}
+
+    points = []
+    for i, local in enumerate(local_times):
+        hour = labels[i]
+        if hour in duplicated:
+            # Deux créneaux à la même heure murale (passage à l'heure d'hiver) :
+            # on les distingue par leur décalage horaire.
+            hour = f"{hour} ({_utc_offset_label(local.utcoffset())})"
+        covered = coverage_from_utc is not None and slots[i] >= coverage_from_utc
+        points.append(
+            {
+                "hour": hour,
+                "slot": local.isoformat(),
+                "covered": covered,
+                "visits": len(visits[i]) if covered else None,
+                "action_visits": len(action_visits[i]) if covered else None,
+            }
+        )
+
+    return {
+        "unit": "visites",
+        "granularity": "hour",
+        "totals": _series_totals(events),
         "points": points,
     }
 
