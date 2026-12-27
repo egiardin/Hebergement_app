@@ -41,10 +41,14 @@ from app.config import (
     MAIL_MAX_ATTACHMENTS_BYTES,
     MAIL_RETENTION_DAYS,
     MAIL_SNOOZE_POLL_SECONDS,
+    SIGNATURE_PHOTO_DRIVE_CREDENTIALS,
+    SIGNATURE_PHOTO_DRIVE_FOLDER_ID,
+    SIGNATURE_PHOTO_MAX_BYTES,
 )
 from app.db import get_connection
 from app.deps import get_current_user, get_db
 from app.services import mail_rules, mail_search
+from app.services.drive import DrivePhotoStore, SignaturePhotoError, detect_image
 from app.services.jmap_client import (
     DEFAULT_SESSION_URL,
     JMAP_ID,
@@ -135,7 +139,11 @@ DETAIL_PROPERTIES = [
     "id", "from", "to", "cc", "replyTo", "receivedAt", "sentAt", "subject",
     "keywords", "htmlBody", "textBody", "bodyValues", "attachments", "mailboxIds",
 ]
-SETTINGS_FIELDS = ("display_name", "signature_html", "color_tag")
+SETTINGS_FIELDS = (
+    "display_name",
+    "signature_html",
+    "color_tag",
+)
 ARRAY_FIELDS = {"to", "cc", "bcc", "attachment_ids", "inline_ids"}
 MIME_TYPE = re.compile(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
 MAX_JMAP_INT = (1 << 53) - 1
@@ -259,6 +267,7 @@ class MailRepository:
             cursor.execute(
                 """
                 SELECT id, address, display_name, color_tag, signature_html,
+                       signature_photo_file_id,
                        stalwart_principal, credentials_encrypted, is_default
                   FROM mailboxes
                  WHERE org_id = %s
@@ -340,6 +349,27 @@ class MailRepository:
             if cursor.rowcount != 1:
                 raise fail(404, "Cette boîte de messagerie est introuvable.")
 
+    def set_signature_photo(self, mailbox_id: int, file_id: str | None) -> None:
+        """Pose (`file_id`) ou retire (`None`) la photo de signature d'une boîte.
+
+        Une seule photo **active** par boîte expéditrice : la colonne porte la
+        référence de l'original courant (ou `NULL`). L'identifiant Drive n'est
+        **jamais** transmis par le client : il provient d'un dépôt fait par l'API.
+        """
+        if not self.is_visible(mailbox_id):
+            raise fail(404, "Cette boîte de messagerie est introuvable.")
+        with self.db, self.db.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE mailboxes
+                   SET signature_photo_file_id = %s
+                 WHERE id = %s AND org_id = %s
+                """,
+                (file_id, mailbox_id, self.org_id),
+            )
+            if cursor.rowcount != 1:
+                raise fail(404, "Cette boîte de messagerie est introuvable.")
+
     def _lock_draft(self, mailbox_id: int, draft_id: str) -> None:
         with self.db.cursor() as cursor:
             cursor.execute(
@@ -410,6 +440,34 @@ def unb64(value: str) -> bytes:
     return base64.b64decode(value + "=" * (-len(value) % 4), b"-_", validate=True)
 
 
+def photo_failure(exc: SignaturePhotoError) -> HTTPException:
+    """Traduction d'un échec de lecture Drive en réponse HTTP française."""
+    status, detail = {
+        "unavailable": (
+            503, "La bibliothèque de photos est momentanément indisponible."
+        ),
+        "notFound": (404, "Cette photo est introuvable dans le dossier autorisé."),
+        "forbidden": (
+            403,
+            "Cette photo n’est pas accessible avec l’identité de lecture autorisée.",
+        ),
+        "unsupported": (422, "La photo doit être au format PNG ou JPEG."),
+        "tooLarge": (413, "Cette photo dépasse la taille autorisée."),
+        "invalid": (422, "La référence de photo est invalide."),
+    }.get(exc.kind, (502, "La photo de signature n’a pas pu être lue."))
+    return fail(status, detail)
+
+
+def build_photo_store(http: httpx.AsyncClient) -> DrivePhotoStore | None:
+    """Magasin Drive depuis la configuration d'exécution, ou `None` si absent."""
+    return DrivePhotoStore.from_json(
+        http,
+        SIGNATURE_PHOTO_DRIVE_CREDENTIALS,
+        folder_id=SIGNATURE_PHOTO_DRIVE_FOLDER_ID,
+        max_bytes=SIGNATURE_PHOTO_MAX_BYTES,
+    )
+
+
 class MailContext:
     def __init__(self, repository: MailRepository, http: httpx.AsyncClient):
         self.repository = repository
@@ -422,6 +480,40 @@ class MailContext:
         self._folder_cache: dict[int, list[dict[str, Any]]] = {}
         self._fernet: Fernet | None = None
         self._attachment_key: bytes | None = None
+        self._photo_store: DrivePhotoStore | None = None
+        self._photo_ready = False
+
+    def photo_store(self) -> DrivePhotoStore | None:
+        """Magasin Drive de la photo de signature (construit une fois, ou `None`)."""
+        if not self._photo_ready:
+            self._photo_store = build_photo_store(self.http)
+            self._photo_ready = True
+        return self._photo_store
+
+    def photo_eligible(self) -> bool:
+        """La photo est-elle disponible pour **cette** session ?
+
+        La fonctionnalité est **ouverte à toutes les organisations** (équipe
+        Pierre **et** hôtels). Elle est disponible dès que l'identité de service
+        Drive est configurée (dossier racine privé + compte de service) : sans
+        elle, la fonctionnalité est **absente** et aucun réglage n'est exposé.
+        """
+        return self.photo_store() is not None
+
+    async def org_folder(self) -> str:
+        """Identifiant du dossier Drive de l'organisation **de la session**.
+
+        Un dossier par organisation, retrouvé (ou créé) sous le dossier racine
+        privé du Drive partagé. Le nom (`org-<id>`) est dérivé de l'organisation
+        **de la session** — le client ne fournit **aucun** identifiant Drive.
+        """
+        store = self.photo_store()
+        if store is None:
+            raise fail(503, "La bibliothèque de photos est momentanément indisponible.")
+        try:
+            return await store.folder(f"org-{self.repository.org_id}")
+        except SignaturePhotoError as exc:
+            raise photo_failure(exc) from exc
 
     def require(self, permission: str) -> None:
         """Contrôle d'accès centralisé pour une action de messagerie (envoi, gestion)."""
@@ -452,6 +544,18 @@ class MailContext:
     async def row(self, mailbox_id: int) -> dict[str, Any]:
         row = (await self.rows()).get(mailbox_id)
         if row is None:
+            raise fail(404, "Cette boîte de messagerie est introuvable.")
+        return row
+
+    async def scoped_row(self, mailbox_id: int) -> dict[str, Any]:
+        """Comme `row`, mais **revérifie la boîte précise** dans le périmètre du login.
+
+        `list()` filtre déjà par rattachement, mais un **retrait de boîte en cours
+        de session** (ou un dépôt technique non filtré) doit rester sans accès :
+        la visibilité est donc revérifiée, comme pour les flux ouverts.
+        """
+        row = await self.row(mailbox_id)
+        if not self.mailbox_visible(mailbox_id):
             raise fail(404, "Cette boîte de messagerie est introuvable.")
         return row
 
@@ -850,6 +954,22 @@ def unread(message: dict[str, Any]) -> bool:
     return not (message.get("keywords") or {}).get("$seen", False)
 
 
+def signature_photo_json(mail: MailContext, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Réglage « photo de signature » d'une boîte tel qu'exposé au client.
+
+    `eligible` vaut **faux** quand l'identité de service Drive n'est pas
+    configurée : le réglage est alors **absent** (aucune référence, aucune URL
+    d'aperçu). La référence Drive n'est jamais exposée — seule une URL d'aperçu
+    interne (`file_id` masqué) est renvoyée.
+    """
+    eligible = mail.photo_eligible()
+    file_id = row.get("signature_photo_file_id") if eligible else None
+    payload: dict[str, Any] = {"eligible": eligible, "file_id": file_id or None}
+    if file_id:
+        payload["preview_url"] = f"/api/mail/accounts/{row['id']}/signature-photo"
+    return payload
+
+
 @router.get("/accounts")
 async def accounts(mail: MailContext = Depends(get_mail)):
     rows = await mail.rows()
@@ -864,6 +984,7 @@ async def accounts(mail: MailContext = Depends(get_mail)):
             "color_tag": row["color_tag"],
             "unread_count": inbox["unreadEmails"] if inbox else 0,
             "signature_html": row["signature_html"],
+            "signature_photo": signature_photo_json(mail, row),
             "is_default": row["is_default"],
         })
     return result
@@ -2946,15 +3067,33 @@ async def download_message_source(
         raise
 
 
+async def _trash_quietly(store: DrivePhotoStore, file_id: str | None) -> None:
+    """Met un original remplacé ou retiré à la **corbeille**, sans échouer.
+
+    La corbeille n'est qu'un nettoyage : un échec (fichier déjà absent, Drive
+    momentanément indisponible) ne doit **pas** remonter — la référence en base
+    fait foi et la purge réelle reste celle de Google (30 jours). L'original
+    reste donc **récupérable** depuis la corbeille du Drive.
+    """
+    if not file_id:
+        return
+    try:
+        await store.trash(file_id)
+    except SignaturePhotoError:
+        logger.warning("Photo de signature %s non mise à la corbeille.", file_id)
+
+
 @router.patch("/accounts/{mailbox_id}/settings", status_code=204)
 async def patch_settings(
     mailbox_id: str,
     body: SettingsPatch,
-    repository: MailRepository = Depends(get_repository),
+    mail: MailContext = Depends(get_mail),
 ):
     account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
     # Modifier les réglages d'une boîte exige `mail.manage` (et une boîte visible).
-    repository.require(access.MAIL_MANAGE)
+    mail.require(access.MAIL_MANAGE)
+    # La boîte doit exister **et être visible** dans le périmètre du login (404 sinon).
+    await mail.scoped_row(account_id)
     values = body.dict(exclude_unset=True)
     if not values or any(value is None for value in values.values()):
         raise fail(422, "Indique au moins un réglage avec une valeur non nulle.")
@@ -2965,8 +3104,173 @@ async def patch_settings(
         values["display_name"] = name
     if "color_tag" in values and not re.fullmatch(r"#[0-9A-Fa-f]{6}", values["color_tag"]):
         raise fail(422, "La couleur doit être au format #RRGGBB.")
-    await run_in_threadpool(repository.update_settings, account_id, values)
+    await run_in_threadpool(mail.repository.update_settings, account_id, values)
     return Response(status_code=204)
+
+
+@router.post("/accounts/{mailbox_id}/signature-photo")
+async def set_signature_photo(
+    mailbox_id: str, request: Request, mail: MailContext = Depends(get_mail)
+):
+    """Ajoute, **remplace** ou retire la photo de signature d'une boîte.
+
+    Le navigateur **envoie le fichier** (PNG/JPEG) et ne fournit **aucun**
+    identifiant Drive : le dossier de destination est résolu **côté serveur**
+    depuis la session (organisation) et la boîte autorisée. Le format réel
+    (magic bytes) et la taille sont revérifiés. Une seule photo **active** par
+    boîte. En cas d'échec du dépôt, la photo **précédente est conservée** ; un
+    remplacement réussi met l'ancien original à la **corbeille** du Drive.
+    """
+    # Gérer la photo d'une boîte relève de la gestion des adresses.
+    mail.require(access.MAIL_MANAGE)
+    account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
+    row = await mail.scoped_row(account_id)
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "multipart/form-data"
+    ):
+        raise fail(415, "Utilise multipart/form-data pour déposer une photo.")
+    async with request.form() as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile) or len(form.getlist("file")) != 1:
+            raise fail(422, "Ajoute un seul fichier au champ file.")
+        # Borne **avant** lecture : Starlette annonce la taille reçue sur
+        # `UploadFile.size`. On refuse un fichier trop gros sans le matérialiser
+        # entièrement en mémoire (`await file.read()`). La taille réelle est
+        # revérifiée après lecture (filet si la taille annoncée était absente).
+        declared = getattr(file, "size", None)
+        if declared is not None and declared > SIGNATURE_PHOTO_MAX_BYTES:
+            raise fail(413, "Cette photo dépasse la taille autorisée.")
+        data = await file.read()
+        name = filename(file.filename)
+    if not data:
+        raise fail(422, "La photo est vide.")
+    # Format réel déduit des octets (jamais du type MIME annoncé par le client).
+    mime = detect_image(data)
+    if mime is None:
+        raise fail(422, "La photo doit être au format PNG ou JPEG.")
+    if len(data) > SIGNATURE_PHOTO_MAX_BYTES:
+        raise fail(413, "Cette photo dépasse la taille autorisée.")
+    store = mail.photo_store()
+    folder_id = await mail.org_folder()
+    previous = row.get("signature_photo_file_id")
+    try:
+        file_id = await store.upload(folder_id, name, data, mime)
+    except SignaturePhotoError as exc:
+        # Dépôt raté : rien n'a changé, la photo précédente reste active.
+        raise photo_failure(exc) from exc
+    try:
+        await run_in_threadpool(mail.repository.set_signature_photo, account_id, file_id)
+    except BaseException:
+        # Référence non enregistrée : on ne laisse pas d'orphelin et l'ancienne
+        # photo reste en place.
+        await _trash_quietly(store, file_id)
+        raise
+    if previous and previous != file_id:
+        await _trash_quietly(store, previous)
+    return {
+        "file_id": file_id,
+        "preview_url": f"/api/mail/accounts/{account_id}/signature-photo",
+        "name": name,
+        "size": len(data),
+        "type": mime,
+    }
+
+
+@router.delete("/accounts/{mailbox_id}/signature-photo", status_code=204)
+async def remove_signature_photo(
+    mailbox_id: str, mail: MailContext = Depends(get_mail)
+):
+    """Retire la photo de signature d'une boîte (original mis à la **corbeille**).
+
+    L'enregistrement (`NULL`) précède la mise à la corbeille : la référence est
+    détachée même si Drive est momentanément indisponible, et l'original reste
+    **récupérable** dans la corbeille du Drive (jamais de suppression définitive).
+    """
+    mail.require(access.MAIL_MANAGE)
+    account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
+    row = await mail.scoped_row(account_id)
+    previous = row.get("signature_photo_file_id")
+    if not previous:
+        return Response(status_code=204)
+    await run_in_threadpool(mail.repository.set_signature_photo, account_id, None)
+    store = mail.photo_store()
+    if store is not None:
+        await _trash_quietly(store, previous)
+    return Response(status_code=204)
+
+
+@router.get("/accounts/{mailbox_id}/signature-photo")
+async def read_signature_photo(
+    mailbox_id: str, mail: MailContext = Depends(get_mail)
+):
+    """Aperçu de la photo de signature (octets lus par l'identité autorisée).
+
+    Sert l'**aperçu local** du navigateur (réglages et rédaction), sans exposer
+    le dossier Drive. Boîte et organisation sont revérifiées : une boîte non
+    visible, une fonctionnalité non configurée ou une boîte sans photo répond
+    **404**. Le client HTTP suit le cycle de vie de `get_mail` : il est fermé par
+    la dépendance, **après une lecture réussie comme après un échec**.
+    """
+    account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
+    row = await mail.scoped_row(account_id)
+    file_id = row.get("signature_photo_file_id")
+    if not mail.photo_eligible() or not file_id:
+        raise fail(404, "Aucune photo de signature pour cette adresse.")
+    store = mail.photo_store()
+    try:
+        photo = await store.fetch(file_id)
+    except SignaturePhotoError as exc:
+        raise photo_failure(exc) from exc
+    return Response(
+        photo.data,
+        media_type=photo.mime_type,
+        headers={
+            "Content-Disposition": "inline",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.post("/accounts/{mailbox_id}/signature-photo/prepare")
+async def prepare_signature_photo(
+    mailbox_id: str, mail: MailContext = Depends(get_mail)
+):
+    """Prépare la photo de la boîte comme image **incorporée** (`inline`, `cid`).
+
+    Le dépôt est fait **une fois** par rédaction : le client renvoie la référence
+    obtenue dans `attachment_ids` **et** `inline_ids`, et insère `cid:<cid>` dans
+    le corps — le destinataire voit alors la photo par le message, sans accès au
+    dossier Drive.
+    """
+    # Composer avec la photo relève de l'envoi : même droit que `/send`.
+    mail.require(access.MAIL_SEND)
+    account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
+    row = await mail.scoped_row(account_id)
+    file_id = row.get("signature_photo_file_id")
+    if not mail.photo_eligible() or not file_id:
+        raise fail(404, "Aucune photo de signature pour cette adresse.")
+    store = mail.photo_store()
+    try:
+        photo = await store.fetch(file_id)
+    except SignaturePhotoError as exc:
+        raise photo_failure(exc) from exc
+    client = await mail.client(account_id)
+
+    async def chunks():
+        yield photo.data
+
+    uploaded = await client.upload(chunks(), photo.mime_type, len(photo.data))
+    return {
+        "blob_id": mail.attachment_ref(
+            account_id, uploaded["blobId"], photo.name, photo.mime_type, uploaded["size"]
+        ),
+        "cid": uploaded["blobId"],
+        "name": photo.name,
+        "size": uploaded["size"],
+        "type": photo.mime_type,
+    }
 
 
 # --------------------------------------------------------------------------- #

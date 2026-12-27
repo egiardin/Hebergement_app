@@ -1,0 +1,30 @@
+# Surcharge **optionnelle** — photo de signature dans le Drive partagé privé de
+# Pierre. À combiner avec la pile de base :
+#
+#   docker compose -f docker-compose.yml -f docker-compose.signature-drive.yml up -d
+#
+# Sans ce fichier, la messagerie démarre **normalement** et la photo de signature
+# reste **désactivée** : l'API n'expose aucun réglage photo tant que
+# `SIGNATURE_PHOTO_DRIVE_FOLDER_ID` et le compte de service ne sont pas fournis.
+#
+# Le compte de service (identité d'exécution) est monté en **secret** en lecture
+# seule : la clé privée n'apparaît ni dans l'image ni dans l'environnement du
+# processus. Déposer le JSON dans `secrets/drive-signature.json` (dossier ignoré
+# par Git) avant de démarrer. Ordre de mise en service : voir
+# `docs/API_CONTRACT.md`.
+services:
+  api:
+    environment:
+      # Dossier racine **privé** du Drive partagé où sont créés les
+      # sous-dossiers d'organisation (un par organisation).
+      SIGNATURE_PHOTO_DRIVE_FOLDER_ID: ${SIGNATURE_PHOTO_DRIVE_FOLDER_ID:-}
+      # Chemin **dans le conteneur** du compte de service monté ci-dessous.
+      SIGNATURE_PHOTO_DRIVE_CREDENTIALS_FILE: /run/secrets/drive-signature.json
+      # Borne de taille de l'original (octets réels), surchargeable.
+      SIGNATURE_PHOTO_MAX_BYTES: ${SIGNATURE_PHOTO_MAX_BYTES:-2000000}
+    secrets:
+      - drive-signature
+
+secrets:
+  drive-signature:
+    file: ./secrets/drive-signature.json
