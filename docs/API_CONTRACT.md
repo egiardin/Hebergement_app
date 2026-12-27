@@ -303,12 +303,21 @@ Réponse 200 :
   "cards": {
     "visits":  { "status": "ok", "sessions": 3,
                  "top_pages": [ { "path": "/chambres", "sessions": 2 } ],
-                 "previous_sessions": 1, "delta": 2 },
+                 "previous_sessions": 1, "delta": 2,
+                 "series": { "unit": "visites",
+                             "totals": { "visits": 3, "action_visits": 2 },
+                             "points": [
+                               { "day": "2026-12-03", "covered": true,  "visits": 2, "action_visits": 1 },
+                               { "day": "2026-12-04", "covered": true,  "visits": 1, "action_visits": 1 },
+                               { "day": "2026-12-05", "covered": false, "visits": null, "action_visits": null } ] } },
     "actions": { "status": "ok", "action_sessions": 2, "share": 0.6667,
                  "sessions": 3,
-                 "lines": [ { "action": "form", "label": "Formulaire de contact",
-                              "measure": "envoi confirmé par le serveur du formulaire",
-                              "sessions": 1 } ],
+                 "lines": [ { "action": "call", "label": "Appeler",
+                              "measure": "clic sur le lien téléphonique", "sessions": 1 },
+                            { "action": "book", "label": "Réserver",
+                              "measure": "clic vers le moteur de réservation", "sessions": 1 },
+                            { "action": "form", "label": "Formulaire envoyé",
+                              "measure": "envoi confirmé par le serveur du formulaire", "sessions": 1 } ],
                  "overlap_note": "Une même visite peut cumuler plusieurs actions…" },
     "sources": { "status": "ok", "total_sessions": 3,
                  "channels": [ { "channel": "search_engines", "label": "Moteurs de recherche",
@@ -333,6 +342,17 @@ Réponse 200 :
   si elle échoue, `coverage` retombe à `none` **sans** faire tomber les cartes.
 - **Visites (A)** : `sessions` = `session_id` **distincts** ; `top_pages` = top 3
   des pages **après l'accueil**, classées par nombre de sessions distinctes.
+- **Série journalière (A, champ `series`)** : un **point par jour** de la
+  période, dans le fuseau de l'hôtel (`points[].day` au format `AAAA-MM-JJ`),
+  deux séries `visits` et `action_visits`. Les sessions sont **dédupliquées par
+  jour** ; les totaux de la période sont fournis **séparément** dans `totals`
+  (une session à cheval sur deux jours compte une fois par jour, une seule fois
+  au total — la somme des points n'est donc pas le total). Un jour **antérieur à
+  la première mesure observée** porte `covered: false` et des valeurs `null`
+  (non couvert) ; un jour **couvert sans activité** porte `0`. `unit` vaut
+  « visites ». Champ **rétro-compatible** : ajouté à la carte sans modifier les
+  champs existants ; la série suit la panne de la source audience (carte
+  `visits` → `unavailable`), la carte IA restant indépendante.
 - **Actions (B)** : `action_sessions` = sessions ayant au moins **une** action ;
   `share` = part de ces sessions dans les visites. Les `lines` comptent chaque
   action en sessions distinctes. **Chevauchement assumé** : une session qui

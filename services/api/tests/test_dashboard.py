@@ -6,11 +6,13 @@ Deux niveaux :
   isolation par hôtel. Tout tourne hors réseau (`FakeRepo` + `TestClient`).
 """
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from app import dashboard
 from app.security import create_access_token
 
 UTC = timezone.utc
+PARIS = ZoneInfo("Europe/Paris")
 
 
 def _header(user: dict) -> dict:
@@ -148,6 +150,74 @@ def test_count_sources_total_equals_visits():
 
 
 # ===========================================================================
+# Moteur — série journalière (courbe de la carte A)
+# ===========================================================================
+def _paris(day: int, hour: int = 10) -> datetime:
+    return datetime(2026, 12, day, hour, 0, tzinfo=PARIS)
+
+
+def test_count_series_dedupes_par_jour_et_garde_les_totaux():
+    # Fenêtre 7 j : un point par jour, du 3 au 9 décembre 2026 (heure de Paris).
+    window = dashboard.resolve_period("7d", datetime(2026, 12, 10, 12, 0, tzinfo=UTC), "Europe/Paris")
+    events = [
+        {"id": 1, "session_id": "S1", "event_type": "pageview", "path": "/", "ts": _paris(5)},
+        {"id": 2, "session_id": "S1", "event_type": "action", "action": "call", "path": "/", "ts": _paris(5, 11)},
+        # La même session revient le lendemain : une visite par jour, une seule au total.
+        {"id": 3, "session_id": "S1", "event_type": "pageview", "path": "/chambres", "ts": _paris(6)},
+        {"id": 4, "session_id": "S2", "event_type": "pageview", "path": "/", "ts": _paris(6)},
+        {"id": 5, "session_id": "S2", "event_type": "action", "action": "book", "path": "/", "ts": _paris(6, 12)},
+    ]
+    # La mesure a démarré le 5 : les 3 et 4 décembre ne sont pas couverts.
+    series = dashboard.count_series(events, window, first_ts=_paris(5, 9))
+
+    assert len(series["points"]) == 7
+    assert series["unit"] == "visites"
+    by_day = {point["day"]: point for point in series["points"]}
+
+    # Jours antérieurs à la première mesure : « non couverts », jamais zéro.
+    for day in ("2026-12-03", "2026-12-04"):
+        assert by_day[day]["covered"] is False
+        assert by_day[day]["visits"] is None
+        assert by_day[day]["action_visits"] is None
+
+    assert by_day["2026-12-05"] == {
+        "day": "2026-12-05", "covered": True, "visits": 1, "action_visits": 1
+    }
+    assert by_day["2026-12-06"] == {
+        "day": "2026-12-06", "covered": True, "visits": 2, "action_visits": 1
+    }
+    # Jour couvert et sans activité observée : un vrai zéro (pas une absence).
+    assert by_day["2026-12-07"]["covered"] is True
+    assert by_day["2026-12-07"]["visits"] == 0
+    assert by_day["2026-12-07"]["action_visits"] == 0
+
+    # Totaux de la période dédupliqués (2 sessions), distincts de la somme des
+    # points (S1 comptée le 5 et le 6 → 1 + 2 = 3).
+    assert series["totals"] == {"visits": 2, "action_visits": 2}
+    assert sum(point["visits"] for point in series["points"] if point["covered"]) == 3
+
+
+def test_count_series_uses_hotel_timezone_for_the_day_boundary():
+    window = dashboard.resolve_period("7d", datetime(2026, 12, 10, 12, 0, tzinfo=UTC), "Europe/Paris")
+    # 2026-12-05T23:30Z = 06/12 00:30 à Paris → rattaché au 6, pas au 5.
+    event = {
+        "id": 1, "session_id": "S", "event_type": "pageview", "path": "/",
+        "ts": datetime(2026, 12, 5, 23, 30, tzinfo=UTC),
+    }
+    series = dashboard.count_series([event], window, first_ts=datetime(2026, 12, 1, tzinfo=UTC))
+    by_day = {point["day"]: point for point in series["points"]}
+    assert by_day["2026-12-06"]["visits"] == 1
+    assert by_day["2026-12-05"]["visits"] == 0
+
+
+def test_count_series_marks_every_day_uncovered_without_measure():
+    window = dashboard.resolve_period("7d", datetime(2026, 12, 10, 12, 0, tzinfo=UTC), "Europe/Paris")
+    series = dashboard.count_series([], window, first_ts=None)
+    assert all(point["covered"] is False and point["visits"] is None for point in series["points"])
+    assert series["totals"] == {"visits": 0, "action_visits": 0}
+
+
+# ===========================================================================
 # Moteur — services IA
 # ===========================================================================
 def test_count_ai_ranks_by_success_and_drops_technical():
@@ -216,6 +286,28 @@ def test_collect_is_idempotent_and_feeds_summary(client, client_user):
     stable = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
     assert stable["cards"]["visits"]["sessions"] == 3
     assert stable["cards"]["actions"]["action_sessions"] == 2
+
+
+def test_summary_exposes_the_daily_series(client, client_user):
+    # La carte Visites porte la série journalière : un point par jour de la
+    # période, et les totaux dédupliqués fournis à part.
+    client.post(
+        "/api/dashboard/collect",
+        json={
+            "events": [
+                _event("A", "pageview"),
+                _event("A", "action", action="call", key="A-call"),
+            ]
+        },
+    )
+    body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    series = body["cards"]["visits"]["series"]
+    assert series["unit"] == "visites"
+    assert len(series["points"]) == body["period"]["days"] == 7
+    assert series["totals"] == {"visits": 1, "action_visits": 1}
+    covered = [point for point in series["points"] if point["covered"]]
+    assert sum(point["visits"] for point in covered) == 1
+    assert sum(point["action_visits"] for point in covered) == 1
 
 
 def test_collect_validates_site_action_and_batch(client):
