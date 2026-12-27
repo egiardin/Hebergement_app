@@ -73,6 +73,20 @@ const UNCERTAIN_MESSAGE =
   "L’envoi n’a pas pu être confirmé : il a peut-être été accepté. " +
   "Vérifie les messages envoyés avant de réessayer.";
 
+/** Message d'état : la photo de signature **préparée** a expiré côté serveur. */
+const EXPIRED_PHOTO_MESSAGE =
+  "La photo de signature préparée a expiré. Réessaie de la préparer, ou envoie sans photo.";
+
+/**
+ * Un refus **certain** (422) signalant qu'une pièce référencée a expiré : le
+ * blob temporaire déposé lors de la préparation de la photo a été purgé entre la
+ * reprise du brouillon et l'envoi. La référence `cid`/`blob_id` n'est donc plus
+ * valable — inutile de la renvoyer telle quelle.
+ */
+function isExpiredReference(failure) {
+  return Number(failure?.status) === 422 && /expir/i.test(String(failure?.detail || ""));
+}
+
 /**
  * Une panne **réseau** (ou un serveur momentanément indisponible) justifie de
  * mettre l'action en attente ; un refus métier (4xx) est définitif et ne doit
@@ -139,6 +153,9 @@ function emptyCompose(mailboxId) {
     minimized: false,
     maximized: false,
     textMode: false,
+    // Photo de signature (organisation interne) : état **transitoire** de la
+    // préparation du `cid:` durable. Nul pour une boîte sans photo.
+    signaturePhoto: null,
   };
 }
 
@@ -150,10 +167,94 @@ function emptyCompose(mailboxId) {
  * avant insertion. Un HTML piégé enregistré dans le profil s'exécuterait sinon
  * dans l'éditeur ; les images distantes qu'elle contiendrait restent bloquées
  * par défaut.
+ *
+ * Photo de signature (organisation interne) : quand la boîte porte une photo,
+ * le bloc l'affiche **à gauche**, le texte **à droite**, dans une mise en page
+ * par tableau (lisible partout, y compris chez le destinataire). L'aperçu ci-
+ * dessous est l'**aperçu local du navigateur** (URL de prévisualisation) ; à
+ * l'envoi, `composePayload` remplace ce `src` par la référence `cid:` durable.
  */
+export function signaturePhotoPreviewUrl(mailboxId) {
+  return `/api/mail/accounts/${mailboxId}/signature-photo`;
+}
+
+/**
+ * Chemin **relatif** de la photo, pour les appels `api.*` (`request`,
+ * `uploadFile`, `downloadBlob`) qui préfixent eux-mêmes `/api`. Le passer par
+ * `signaturePhotoPreviewUrl` produirait un double préfixe `/api/api/…` et un
+ * 404 côté serveur.
+ */
+export function signaturePhotoPath(mailboxId) {
+  return `/mail/accounts/${mailboxId}/signature-photo`;
+}
+
 function signatureBlock(account) {
   const html = sanitizeHtml((account?.signature_html || "").trim()).trim();
-  return html ? `<p></p><div class="pw-signature">${html}</div>` : "";
+  const photo = account?.signature_photo;
+  const withPhoto = Boolean(photo?.eligible && photo.file_id);
+  if (!withPhoto) return html ? `<p></p><div class="pw-signature">${html}</div>` : "";
+  const url = photo.preview_url || signaturePhotoPreviewUrl(account.id);
+  return (
+    `<p></p><div class="pw-signature"><table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse"><tbody><tr>` +
+    `<td style="vertical-align:top;padding-right:12px">` +
+    `<img data-signature-photo="1" src="${url}" alt="Photo de signature" width="48" height="48" style="display:block;border-radius:6px">` +
+    `</td><td style="vertical-align:top">${html}</td>` +
+    `</tr></tbody></table></div>`
+  );
+}
+
+/**
+ * Réglage photo initial d'une composition : présent seulement pour une boîte
+ * **éligible** portant une référence Drive. L'aperçu local n'est pas posé ici :
+ * la fenêtre de rédaction le charge par la **session** (`api.downloadBlob`), un
+ * `src` nu vers l'API déclenchant un GET sans `Authorization` (401). La
+ * préparation serveur (`cid:` durable) suit, **une seule fois** par rédaction.
+ */
+function initialSignaturePhoto(account) {
+  const photo = account?.signature_photo;
+  if (!photo?.eligible || !photo.file_id) return null;
+  return {
+    status: "preparing",
+    cid: null,
+    blob_id: null,
+    name: "",
+    size: 0,
+    type: "",
+    error: "",
+  };
+}
+
+/**
+ * Référence photo **réutilisable** d'une copie locale : un `cid`/`blob_id` déjà
+ * préparés restent valides d'une session à l'autre (le blob Stalwart survit au
+ * rechargement). Une reprise les réemploie au lieu de redéposer la photo.
+ */
+function reusableSignaturePhoto(stored) {
+  if (!stored || stored.status !== "ready" || !stored.blob_id || !stored.cid) return null;
+  return {
+    status: "ready",
+    cid: stored.cid,
+    blob_id: stored.blob_id,
+    name: stored.name || "",
+    size: stored.size || 0,
+    type: stored.type || "",
+    error: "",
+  };
+}
+
+/**
+ * Réécrit le `src` de la photo de signature dans un corps HTML, sans toucher au
+ * reste. `src` fourni ⇒ référence `cid:` durable (envoi) ; `null` ⇒ l'image est
+ * retirée (le texte de signature et le reste du message sont préservés).
+ */
+function mapSignaturePhoto(html, src) {
+  if (!html || !html.includes("data-signature-photo")) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("img[data-signature-photo]").forEach((image) => {
+    if (src) image.setAttribute("src", src);
+    else image.remove();
+  });
+  return doc.body.innerHTML;
 }
 
 /**
@@ -229,6 +330,9 @@ function composeFromLocal(entry) {
     minimized: false,
     maximized: false,
     textMode: Boolean(entry.textMode),
+    // Référence photo **déjà préparée**, conservée avec la copie : la reprise
+    // réemploie le `cid`/`blob_id` valides au lieu de redéposer inutilement.
+    signaturePhoto: entry.signaturePhoto || null,
   };
 }
 
@@ -299,6 +403,11 @@ export function MailProvider({ children }) {
   // qu'une pièce « en préparation » n'est récupérée **qu'une fois**, que la
   // relance vienne de l'ouverture, d'une reprise ou d'une nouvelle tentative.
   const recoveriesRef = useRef(new Map());
+  // Préparations de photo de signature en vol, par composition : garantit un
+  // **seul** dépôt Stalwart par rédaction (montage de la fenêtre et « Réessayer »).
+  // Chaque entrée porte un **jeton** et la **boîte** visée : une réponse tardive
+  // d'une rédaction ou d'une boîte qui n'est plus la sienne est ignorée.
+  const photoPrepRef = useRef(new Map());
   const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState([]);
   const [undo, setUndo] = useState(null);
@@ -1250,6 +1359,9 @@ export function MailProvider({ children }) {
         ...partial,
         attachments: (partial.attachments || []).map(asAttachment),
         htmlBody: `${partial.htmlBody || ""}${signatureBlock(account)}`,
+        // Photo de signature : l'aperçu local est posé avec le bloc ; la
+        // préparation serveur démarre au montage de la fenêtre (une seule fois).
+        signaturePhoto: initialSignaturePhoto(account),
       };
       replaceComposes([...composesRef.current, compose]);
       return compose.id;
@@ -1361,12 +1473,76 @@ export function MailProvider({ children }) {
   );
 
   /**
+   * Prépare la photo de signature d'une composition **une seule fois par
+   * rédaction et par boîte** : le serveur lit le fichier Drive avec l'identité
+   * autorisée, le dépose chez Stalwart et renvoie `{ blob_id, cid }`. Un garde
+   * par composition absorbe les appels concurrents (montage de la fenêtre
+   * **et** « Réessayer »). Une réponse **tardive** n'est appliquée que si la
+   * rédaction existe encore, vise la **même boîte** et n'a pas été devancée par
+   * une préparation plus récente : elle ne peut donc pas se perdre sur une autre
+   * rédaction ni une autre boîte.
+   */
+  const prepareSignaturePhoto = useCallback(
+    async (id) => {
+      const compose = composesRef.current.find((item) => item.id === id);
+      const photo = compose?.signaturePhoto;
+      if (!compose || !photo) return;
+      const mailboxId = compose.mailboxId;
+      const inFlight = photoPrepRef.current.get(id);
+      if (inFlight && Number(inFlight.mailboxId) === Number(mailboxId)) return;
+      const token = (inFlight?.token || 0) + 1;
+      photoPrepRef.current.set(id, { token, mailboxId });
+
+      /** Applique une réponse **encore pertinente** pour cette rédaction. */
+      const apply = (patch) => {
+        const guard = photoPrepRef.current.get(id);
+        const current = composesRef.current.find((item) => item.id === id);
+        if (!guard || guard.token !== token) return; // devancée
+        if (!current || Number(current.mailboxId) !== Number(mailboxId)) return; // autre boîte
+        updateCompose(id, {
+          signaturePhoto: { ...(current.signaturePhoto || {}), ...patch },
+        });
+      };
+
+      updateCompose(id, { signaturePhoto: { ...photo, status: "preparing", error: "" } });
+      try {
+        const result = await api.post(`/mail/accounts/${mailboxId}/signature-photo/prepare`);
+        apply({
+          status: "ready",
+          cid: result?.cid || null,
+          blob_id: result?.blob_id || null,
+          name: result?.name || "",
+          size: result?.size || 0,
+          type: result?.type || "",
+          error: "",
+        });
+      } catch (failure) {
+        apply({
+          status: "error",
+          error: failure?.detail || "La photo de signature n’a pas pu être préparée.",
+        });
+      } finally {
+        const guard = photoPrepRef.current.get(id);
+        if (guard?.token === token) photoPrepRef.current.delete(id);
+      }
+    },
+    [updateCompose]
+  );
+
+  /**
    * Charge utile d'enregistrement/envoi. Seules les pièces jointes **déposées**
    * sont envoyées ; `inline_ids` reprend les références des images incorporées
    * (`cid`) pour que le serveur les rattache au corps (`disposition: inline`).
+   *
+   * Photo de signature : à l'**envoi** seulement (`forSend`), le `src` d'aperçu
+   * local du corps est remplacé par la référence `cid:` durable et la photo est
+   * ajoutée aux `attachment_ids`/`inline_ids` — le destinataire la voit donc
+   * **sans accès au dossier Drive**. Les brouillons gardent l'aperçu local.
    */
-  const composePayload = (compose) => {
+  const composePayload = (compose, { forSend = false } = {}) => {
     const ready = (compose.attachments || []).filter(attachmentReady);
+    const photo = compose.signaturePhoto;
+    const inlinePhoto = forSend && photo?.status === "ready" && photo.blob_id;
     const payload = {
       mailbox_id: compose.mailboxId,
       to: parseRecipients(compose.to),
@@ -1384,6 +1560,19 @@ export function MailProvider({ children }) {
       attachment_ids: ready.map((item) => item.blob_id ?? item.blobId),
       inline_ids: ready.filter((item) => item.cid && item.blob_id).map((item) => item.blob_id),
     };
+    if (forSend) {
+      if (inlinePhoto) {
+        payload.html_body = mapSignaturePhoto(compose.htmlBody, `cid:${photo.cid}`);
+        payload.attachment_ids = [...payload.attachment_ids, photo.blob_id];
+        payload.inline_ids = [...payload.inline_ids, photo.blob_id];
+      } else {
+        // « Envoyer sans photo », photo indisponible, ou simple marqueur sans
+        // état (boîte devenue non éligible) : on retire uniquement l'image ; le
+        // texte de signature et le reste du message sont préservés, et aucune
+        // URL d'aperçu locale ne part vers le destinataire.
+        payload.html_body = mapSignaturePhoto(compose.htmlBody, null);
+      }
+    }
     // Envoi retenu (T14) : date programmée **ou** délai d'annulation, jamais les
     // deux (le serveur le refuserait). Absents ⇒ envoi immédiat (T13).
     if (compose.sendAt) payload.send_at = compose.sendAt;
@@ -1514,9 +1703,18 @@ export function MailProvider({ children }) {
       if (existing) return existing.id;
       const entry = resumableDrafts.find((compose) => compose.id === id);
       if (!entry) return null;
+      // Photo de signature : le corps repris porte encore son marqueur. On
+      // **réutilise la référence déjà préparée** (`cid`/`blob_id` valides) quand
+      // la copie en porte une ; sinon on reconstitue l'état de préparation pour
+      // **redéposer une seule fois**, sans doubler la signature.
+      const account = accounts.find((box) => box.id === entry.mailboxId);
+      const hasPhotoMarker = /data-signature-photo/.test(entry.htmlBody || "");
       const compose = {
         ...entry,
         attachments: (entry.attachments || []).map((item) => ({ ...item })),
+        signaturePhoto: hasPhotoMarker
+          ? reusableSignaturePhoto(entry.signaturePhoto) || initialSignaturePhoto(account)
+          : null,
         status: "idle",
         error: "",
         minimized: false,
@@ -1525,7 +1723,7 @@ export function MailProvider({ children }) {
       replaceComposes([...composesRef.current, compose]);
       return compose.id;
     },
-    [resumableDrafts, replaceComposes]
+    [accounts, resumableDrafts, replaceComposes]
   );
 
   /**
@@ -1562,6 +1760,15 @@ export function MailProvider({ children }) {
         }
         const compose = composesRef.current.find((item) => item.id === id);
         if (!compose) return false;
+        // La photo de signature se prépare encore : on n'envoie pas un message
+        // dont la photo serait absente sans que l'utilisateur l'ait décidé.
+        if (compose.signaturePhoto?.status === "preparing") {
+          updateCompose(id, {
+            status: "error",
+            error: "La photo de signature se prépare encore : patiente un instant, ou envoie sans photo.",
+          });
+          return false;
+        }
         const blocked = (compose.attachments || []).find((item) => !attachmentReady(item));
         if (blocked) {
           updateCompose(id, {
@@ -1572,7 +1779,7 @@ export function MailProvider({ children }) {
         }
         updateCompose(id, { status: "sending", error: "" });
         try {
-          const result = await api.post("/mail/send", composePayload(compose));
+          const result = await api.post("/mail/send", composePayload(compose, { forSend: true }));
           // Issue incertaine (202) : le message a peut-être été accepté. On garde
           // la composition et sa copie locale pour réconcilier — jamais un rejeu.
           if (result && result.status === "uncertain") {
@@ -1601,6 +1808,24 @@ export function MailProvider({ children }) {
           }
           return true;
         } catch (failure) {
+          // La photo **préparée** d'un brouillon repris peut avoir **expiré**
+          // côté serveur (blob temporaire purgé) : le refus (422) est certain.
+          // On ramène la photo à son état d'échec pour proposer « Réessayer »
+          // (nouveau dépôt, **même** clé d'idempotence) ou « Envoyer sans
+          // photo » (texte, signature écrite et autres pièces conservés) — sans
+          // jamais rejouer l'envoi automatiquement.
+          if (compose.signaturePhoto?.status === "ready" && isExpiredReference(failure)) {
+            updateCompose(id, {
+              signaturePhoto: {
+                ...compose.signaturePhoto,
+                status: "error",
+                error: EXPIRED_PHOTO_MESSAGE,
+              },
+              status: "error",
+              error: EXPIRED_PHOTO_MESSAGE,
+            });
+            return false;
+          }
           updateCompose(id, {
             status: "error",
             error: failure?.detail || "L'envoi a échoué. Ton message est conservé.",
@@ -1614,6 +1839,22 @@ export function MailProvider({ children }) {
       return promise;
     },
     [userId, updateCompose, removeCompose]
+  );
+
+  /**
+   * Envoie malgré une photo indisponible : l'image est retirée à l'envoi, le
+   * texte de signature et le reste du message sont **préservés**.
+   */
+  const sendWithoutSignaturePhoto = useCallback(
+    (id) => {
+      const compose = composesRef.current.find((item) => item.id === id);
+      if (!compose) return false;
+      updateCompose(id, {
+        signaturePhoto: { ...(compose.signaturePhoto || {}), status: "skipped" },
+      });
+      return sendCompose(id);
+    },
+    [sendCompose, updateCompose]
   );
 
   /** Remplace l'état d'une pièce jointe identifiée par sa clé. */
@@ -1962,6 +2203,45 @@ export function MailProvider({ children }) {
     );
   }, []);
 
+  /** Range la photo d'une boîte dans l'état des adresses (nouvelle référence). */
+  const setSignaturePhotoAccount = useCallback((mailboxId, photo) => {
+    setAccounts((current) =>
+      current.map((box) =>
+        box.id === mailboxId ? { ...box, signature_photo: photo } : box
+      )
+    );
+  }, []);
+
+  /**
+   * Ajoute ou **remplace** la photo de signature d'une boîte depuis l'ordinateur.
+   * Le navigateur n'envoie que le fichier : l'API choisit le dossier Drive de
+   * l'organisation à partir de la session et de la boîte autorisée, vérifie le
+   * format réel et la taille, et conserve l'ancienne photo si l'opération échoue.
+   */
+  const uploadSignaturePhoto = useCallback(
+    async (mailboxId, file) => {
+      const form = new FormData();
+      form.append("file", file, file.name || "signature.png");
+      const result = await uploadFile(signaturePhotoPath(mailboxId), form);
+      setSignaturePhotoAccount(mailboxId, {
+        eligible: true,
+        file_id: result?.file_id || null,
+        preview_url: result?.preview_url || null,
+      });
+      return result;
+    },
+    [setSignaturePhotoAccount]
+  );
+
+  /** Retire la photo active d'une boîte (l'original part à la corbeille Drive). */
+  const removeSignaturePhoto = useCallback(
+    async (mailboxId) => {
+      await api.delete(signaturePhotoPath(mailboxId));
+      setSignaturePhotoAccount(mailboxId, { eligible: true, file_id: null });
+    },
+    [setSignaturePhotoAccount]
+  );
+
   const activeMailbox = useMemo(
     () => (activeMailboxId === "all" ? null : accounts.find((box) => box.id === activeMailboxId)),
     [accounts, activeMailboxId]
@@ -2023,6 +2303,8 @@ export function MailProvider({ children }) {
       resumeDraft,
       saveCompose,
       sendCompose,
+      prepareSignaturePhoto,
+      sendWithoutSignaturePhoto,
       addAttachments,
       cancelAttachment,
       retryAttachment,
@@ -2034,6 +2316,8 @@ export function MailProvider({ children }) {
       setPref,
       setTemplates,
       updateAccount,
+      uploadSignaturePhoto,
+      removeSignaturePhoto,
     }),
     [
       accounts,
@@ -2089,6 +2373,8 @@ export function MailProvider({ children }) {
       resumeDraft,
       saveCompose,
       sendCompose,
+      prepareSignaturePhoto,
+      sendWithoutSignaturePhoto,
       addAttachments,
       cancelAttachment,
       retryAttachment,
@@ -2099,6 +2385,8 @@ export function MailProvider({ children }) {
       dismissUndoToast,
       setPref,
       updateAccount,
+      uploadSignaturePhoto,
+      removeSignaturePhoto,
     ]
   );
 
