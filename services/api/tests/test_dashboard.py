@@ -328,6 +328,27 @@ def test_count_series_hours_distinguishes_the_two_hours_repeated_in_autumn():
     assert series["totals"] == {"visits": 1, "action_visits": 0}
 
 
+def test_count_series_hours_compares_coverage_in_absolute_time():
+    """Régression — la couverture est comparée en **temps absolu**.
+
+    Si la première mesure tombe à **02:10 UTC+1** (second 02 h), alors le créneau
+    **02:00 UTC+2** (premier 02 h, une heure plus tôt en absolu) doit rester **non
+    mesuré**, tandis que **02:00 UTC+1** est **couvert**. Une comparaison en heure
+    murale marquerait à tort les deux créneaux comme couverts.
+    """
+    window = dashboard.resolve_period("today", datetime(2026, 10, 25, 22, 0, tzinfo=UTC), "Europe/Paris")
+    # 02:10 UTC+1 = 01:10 UTC (deuxième occurrence de 02 h).
+    series = dashboard.count_series_hours(
+        [], window, first_ts=datetime(2026, 10, 25, 1, 10, tzinfo=UTC)
+    )
+    by_hour = {point["hour"]: point for point in series["points"]}
+
+    assert by_hour["02:00 (UTC+2)"]["covered"] is False
+    assert by_hour["02:00 (UTC+2)"]["visits"] is None
+    assert by_hour["02:00 (UTC+1)"]["covered"] is True
+    assert by_hour["02:00 (UTC+1)"]["visits"] == 0
+
+
 # ===========================================================================
 # Moteur — services IA
 # ===========================================================================

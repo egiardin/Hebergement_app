@@ -303,6 +303,15 @@ function barWidth(value, max) {
 function SeriesChart({ series }) {
   const points = series?.points ?? [];
   const [active, setActive] = useState(null);
+  // Sur mobile, après un toucher, Chromium **synthétise** une séquence souris
+  // (mouseenter, mousedown, focus, mouseup, click, puis mouseleave). Sans
+  // garde-fou, cette sortie de survol fermerait l'infobulle : la sélection
+  // tactile serait perdue. On retient donc que la sélection vient d'un toucher.
+  const touchSelected = useRef(false);
+  // Appui en cours (souris, ou appui synthétisé après un toucher) : sert à
+  // reconnaître le **focus** qui en découle, pour ne pas confondre le focus
+  // donné par un toucher avec un focus clavier.
+  const pressedByPointer = useRef(false);
   if (!points.length) return null;
 
   const covered = points.filter((point) => point.covered);
@@ -535,12 +544,35 @@ function SeriesChart({ series }) {
               aria-label={seriesPointLabel(point)}
               className="absolute top-0 z-[1] cursor-pointer border-0 bg-transparent p-0"
               style={{ left: `${(left / width) * 100}%`, width: `${widthPct}%`, height: "100%" }}
-              onMouseEnter={() => setActive(index)}
-              onMouseLeave={() => setActive((cur) => (cur === index ? null : cur))}
-              onFocus={() => setActive(index)}
+              onMouseEnter={() => {
+                // Un `mouseenter` synthétisé après un toucher ne doit ni rouvrir
+                // ni déplacer la sélection tactile.
+                if (!touchSelected.current) setActive(index);
+              }}
+              onMouseLeave={() => {
+                // Sortie de survol synthétisée par Chromium après un toucher :
+                // on l'ignore pour laisser l'infobulle tactile affichée.
+                if (!touchSelected.current) setActive((cur) => (cur === index ? null : cur));
+              }}
+              onFocus={() => {
+                // Chromium donne le focus au bouton lors d'un **toucher** (l'appui
+                // synthétisé qui suit le toucher donne le focus) : ce focus ne
+                // doit pas lever la garde tactile, sinon le `mouseleave` suivant
+                // refermerait l'infobulle. Un focus **clavier** (Tab) n'est pas
+                // précédé d'un appui : il reprend la main sur la sélection.
+                if (!pressedByPointer.current) touchSelected.current = false;
+                pressedByPointer.current = false;
+                setActive(index);
+              }}
               onBlur={() => setActive((cur) => (cur === index ? null : cur))}
               onClick={() => setActive(index)}
-              onTouchStart={() => setActive(index)}
+              onMouseDown={() => {
+                pressedByPointer.current = true;
+              }}
+              onTouchStart={() => {
+                touchSelected.current = true;
+                setActive(index);
+              }}
             />
           );
         })}
@@ -922,7 +954,14 @@ export default function DashboardPage() {
       })
       .finally(settle);
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // Nettoyage d'effet (StrictMode : montage → démontage → remontage) : on
+      // libère **immédiatement** la requête annulée pour que le remontage puisse
+      // en lancer une nouvelle. La protection contre les réponses tardives reste
+      // assurée par `requestId` (l'ancienne réponse est ignorée).
+      if (inFlight.current?.controller === controller) inFlight.current = null;
+    };
   }, [period, domain, needsHotelPicker]);
 
   useEffect(() => load(), [load]);

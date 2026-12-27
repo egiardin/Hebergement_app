@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 const { auth, get } = vi.hoisted(() => ({
@@ -272,6 +273,21 @@ describe("DashboardPage — rendu du résumé", () => {
       screen.queryByRole("img", { name: /Courbe journalière/ })
     ).toBeNull();
   });
+
+  it("relance une requête après le remontage StrictMode (nettoyage libère la requête)", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(
+      <StrictMode>
+        <DashboardPage />
+      </StrictMode>
+    );
+
+    // Montage → démontage → remontage : sans libération **immédiate** de la
+    // requête annulée, le remontage croirait une requête encore en vol et
+    // resterait bloqué sur les squelettes (aucune donnée affichée).
+    expect(await screen.findByText(/des 9 visites mesurées/)).toBeTruthy();
+    expect(screen.getByText("GPTBot")).toBeTruthy();
+  });
 });
 
 /** Infobulle unique : la date et **les deux** valeurs exactes, au survol comme au clavier. */
@@ -304,6 +320,57 @@ describe("Courbe — infobulle et zone non mesurée", () => {
     expect(within(tip).getByText("05 décembre 2026")).toBeTruthy();
     expect(within(tip).getByText("4")).toBeTruthy();
     fireEvent.blur(other);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("garde l'infobulle après un toucher malgré un survol synthétisé (mobile)", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    const hit = screen.getByRole("button", {
+      name: "04 décembre 2026 : 5 visites, 1 avec action",
+    });
+    // Toucher : la sélection tactile ouvre l'infobulle (date + deux valeurs).
+    fireEvent.touchStart(hit);
+    let tip = screen.getByRole("tooltip");
+    expect(within(tip).getByText("04 décembre 2026")).toBeTruthy();
+    expect(within(tip).getByText("Visites :")).toBeTruthy();
+    expect(within(tip).getByText("Visites avec action :")).toBeTruthy();
+    expect(within(tip).getByText("5")).toBeTruthy();
+    expect(within(tip).getByText("1")).toBeTruthy();
+
+    // Chromium synthétise ensuite la séquence souris complète :
+    // mouseenter → mousedown → **focus** → mouseup → click → mouseleave.
+    // Le focus donné au bouton ne doit **pas** lever la garde tactile, sinon la
+    // sortie de survol qui suit refermerait l'infobulle.
+    fireEvent.mouseEnter(hit);
+    fireEvent.mouseDown(hit);
+    fireEvent.focus(hit);
+    fireEvent.mouseUp(hit);
+    fireEvent.click(hit);
+    fireEvent.mouseLeave(hit);
+    tip = screen.getByRole("tooltip");
+    expect(within(tip).getByText("04 décembre 2026")).toBeTruthy();
+    expect(within(tip).getByText("5")).toBeTruthy();
+    expect(within(tip).getByText("1")).toBeTruthy();
+
+    // Un second toucher sur un autre point déplace l'infobulle.
+    const other = screen.getByRole("button", {
+      name: "05 décembre 2026 : 4 visites, 2 avec action",
+    });
+    fireEvent.touchStart(other);
+    tip = screen.getByRole("tooltip");
+    expect(within(tip).getByText("05 décembre 2026")).toBeTruthy();
+
+    // Un focus **clavier** (sans appui préalable) reprend la main : la sortie de
+    // survol referme alors l'infobulle comme d'habitude.
+    const third = screen.getByRole("button", {
+      name: "04 décembre 2026 : 5 visites, 1 avec action",
+    });
+    fireEvent.focus(third);
+    expect(within(screen.getByRole("tooltip")).getByText("04 décembre 2026")).toBeTruthy();
+    fireEvent.mouseLeave(third);
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 

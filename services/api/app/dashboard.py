@@ -488,13 +488,18 @@ def count_series_hours(events: list[dict], window: dict, first_ts: Optional[date
         if event.get("event_type") == "action":
             action_visits[index].add(session_id)
 
-    # Couverture à l'**heure** près : une heure entamée avant la première mesure
-    # reste non couverte, les suivantes sont mesurées.
-    coverage_from = None
+    # Couverture à l'**heure** près, comparée en **temps absolu** : une heure
+    # entamée avant la première mesure reste non couverte, les suivantes sont
+    # mesurées. Au passage à l'heure d'hiver, les deux créneaux de 02 h portent
+    # des décalages différents : abaisser la première mesure à l'heure pleine en
+    # **UTC** (et non en heure murale) distingue correctement celui qui est couvert.
+    coverage_from_utc = None
     if first_ts is not None:
         if first_ts.tzinfo is None:
             first_ts = first_ts.replace(tzinfo=timezone.utc)
-        coverage_from = first_ts.astimezone(zone).replace(minute=0, second=0, microsecond=0)
+        coverage_from_utc = first_ts.astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
 
     local_times = [slot.astimezone(zone) for slot in slots]
     labels = [local.strftime("%H:00") for local in local_times]
@@ -507,7 +512,7 @@ def count_series_hours(events: list[dict], window: dict, first_ts: Optional[date
             # Deux créneaux à la même heure murale (passage à l'heure d'hiver) :
             # on les distingue par leur décalage horaire.
             hour = f"{hour} ({_utc_offset_label(local.utcoffset())})"
-        covered = coverage_from is not None and local >= coverage_from
+        covered = coverage_from_utc is not None and slots[i] >= coverage_from_utc
         points.append(
             {
                 "hour": hour,
