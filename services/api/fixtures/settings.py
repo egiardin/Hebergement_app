@@ -62,6 +62,20 @@ PILOT_REQUIRED = (
     "PILOT_MAILBOX_PASSWORD",
 )
 
+# --- Raccordement du super-admin à l'organisation Pierre ---------------------------
+# Le login **déployé** (super-admin) est rattaché à l'**organisation Pierre** — une
+# organisation ordinaire — et à **sa** boîte explicite par la commande
+# `fixtures admin`. Rien n'est **automatique** : la commande rattache un compte
+# **existant** et un rejeu préserve mot de passe, rôle global et boîtes déjà
+# attribuées (jamais réécrits). Le domaine et le nom de Pierre ne sont pas des
+# secrets (défauts alignés sur la recette `pierre-ai.fr`) ; le **login** et
+# l'**adresse de sa boîte**, eux, sont exigés pour ne rien deviner.
+PIERRE_ORG_NAME = (os.environ.get("PIERRE_ORG_NAME") or "Pierre").strip()
+PIERRE_DOMAIN = (os.environ.get("PIERRE_DOMAIN") or "pierre-ai.fr").strip().lower()
+PIERRE_PLAN = (os.environ.get("PIERRE_PLAN") or "heberge").strip()
+
+PIERRE_REQUIRED = ("PIERRE_ADMIN_EMAIL", "PIERRE_ADMIN_MAILBOX")
+
 # --- Relais sortant Stalwart → prestataire SMTP externe ---------------------------
 # Le port **587 interne** ne couvre que Pierre → Stalwart (soumission). Le trajet
 # **Stalwart → boîte externe** passe par un relais sortant authentifié, décrit
@@ -93,6 +107,23 @@ def pilot_env() -> dict[str, str]:
             + ", ".join(missing)
         )
     return {name: os.environ[name].strip() for name in PILOT_REQUIRED}
+
+
+def pierre_env() -> dict[str, str]:
+    """Login déployé du super-admin et adresse de sa boîte, ou arrêt nommant ce qui manque.
+
+    La commande `fixtures admin` **rattache un compte existant** : on exige donc
+    explicitement **quel** login rattacher et **quelle** boîte lui attribuer,
+    plutôt que de deviner (aucune valeur n'est fabriquée).
+    """
+    missing = [name for name in PIERRE_REQUIRED if not (os.environ.get(name) or "").strip()]
+    if missing:
+        raise SystemExit(
+            "Raccordement du super-admin à l'organisation Pierre : identifiants requis "
+            "(le login déployé et l'adresse de sa boîte) — manquants : "
+            + ", ".join(missing)
+        )
+    return {name: os.environ[name].strip() for name in PIERRE_REQUIRED}
 
 
 def relay_env() -> dict[str, object] | None:
@@ -185,6 +216,10 @@ __all__ = [
     "PILOT_HOTEL_NAME",
     "PILOT_MAILBOXES",
     "PILOT_REQUIRED",
+    "PIERRE_ORG_NAME",
+    "PIERRE_DOMAIN",
+    "PIERRE_PLAN",
+    "PIERRE_REQUIRED",
     "RELAY_HOST",
     "RELAY_PORT",
     "RELAY_IMPLICIT_TLS",
@@ -193,6 +228,7 @@ __all__ = [
     "RELAY_NAME",
     "mask_dsn",
     "pilot_env",
+    "pierre_env",
     "relay_env",
     "new_mailbox_password",
     "recovery_credentials",

@@ -6,6 +6,7 @@ Ces tests exercent les routes réelles (contrôle d'accès centralisé dans
 dernier administrateur, invitations et révocation. Aucune base PostgreSQL n'est
 requise ; les tests sur base réelle (migration, transaction) sont ailleurs.
 """
+import re
 from datetime import datetime, timedelta, timezone
 
 from app import mailer
@@ -16,6 +17,18 @@ from app.security import create_access_token, hash_password
 
 def _header(user: dict) -> dict:
     return {"Authorization": f"Bearer {create_access_token(user)}"}
+
+
+def _outbox_token(repo, index: int = -1) -> str:
+    """Lit le lien d'activation dans la **boîte de capture** (canal d'envoi).
+
+    Les réponses de gestion ne portent plus ni lien ni jeton : le seul endroit
+    où le lien apparaît est le message remis au destinataire.
+    """
+    body = repo.outbox[index]["body"]
+    match = re.search(r"/invitation/(\S+)", body)
+    assert match is not None, "lien d'activation introuvable dans la boîte de capture"
+    return match.group(1)
 
 
 def _member(
@@ -53,10 +66,6 @@ def _member(
     repo.grants[user_id] = set(mailbox_ids)
     repo.user_permissions[user_id] = set(permissions)
     return user
-
-
-def _token(url: str) -> str:
-    return url.rsplit("/", 1)[-1]
 
 
 # --- Isolation entre deux hôtels -------------------------------------------
@@ -271,8 +280,12 @@ def test_invitation_stores_only_a_hashed_token_and_captures_the_mail(client, fak
     body = resp.json()
     assert body["email"] == "nouveau@hotel-a.localhost"  # normalisée
     assert body["delivery"]["status"] == "captured"
+    # La réponse de gestion ne porte ni lien ni jeton : seul l'état et le
+    # statut d'envoi sont rendus à l'opérateur.
+    assert "invitation_url" not in body
+    assert "token" not in body
 
-    token = _token(body["invitation_url"])
+    token = _outbox_token(fake_repo)
     invitation = next(iter(fake_repo.invitations.values()))
     # Seule l'empreinte est stockée : la base ne permet pas de reconstruire le lien.
     assert invitation["token_hash"] == mailer.hash_token(token)
@@ -328,7 +341,7 @@ def test_invitation_acceptance_creates_an_account_with_rights(client, fake_repo)
             "mailbox_ids": [1],
         },
     ).json()
-    token = _token(created["invitation_url"])
+    token = _outbox_token(fake_repo)
 
     opened = client.get(f"/api/invitations/{token}")
     assert opened.status_code == 200
@@ -369,7 +382,7 @@ def test_acceptance_with_only_an_unrouted_right_has_no_landing(client, fake_repo
             "mailbox_ids": [],
         },
     ).json()
-    token = _token(created["invitation_url"])
+    token = _outbox_token(fake_repo)
 
     accepted = client.post(
         f"/api/invitations/{token}/accept",
@@ -391,16 +404,70 @@ def test_resend_rotates_the_token_and_invalidates_the_old_link(client, fake_repo
         headers=admin,
         json={"email": "collab@hotel-a.localhost"},
     ).json()
-    old_token = _token(created["invitation_url"])
+    old_token = _outbox_token(fake_repo)
 
     resent = client.post(
         f"/api/hotel/invitations/{created['id']}/resend", headers=admin
     ).json()
-    new_token = _token(resent["invitation_url"])
+    # La relance non plus ne rend ni lien ni jeton : le nouveau lien part par le
+    # canal d'envoi (dernier message de la boîte de capture).
+    assert "invitation_url" not in resent
+    assert "token" not in resent
+    new_token = _outbox_token(fake_repo)
 
     assert new_token != old_token
     assert client.get(f"/api/invitations/{old_token}").status_code == 404
     assert client.get(f"/api/invitations/{new_token}").status_code == 200
+
+
+def test_invitation_link_stays_in_the_sending_channel_for_every_actor(
+    client, admin_user, fake_repo
+):
+    """Création **et** renvoi vus de la console Pierre, d'un compte d'établissement
+    et d'une session d'assistance : aucune réponse ne porte de lien ni de jeton ;
+    le destinataire active via la boîte de capture ; l'ancien lien est invalidé."""
+    assistance = {
+        "Authorization": f"Bearer {create_access_token(admin_user, org_id=1, impersonating=True)}"
+    }
+    actors = {
+        "console": (_header(admin_user), {"org_id": 1}),
+        "etablissement": (_header(fake_repo.get_user_by_id(2)), {}),
+        "assistance": (assistance, {"org_id": 1}),
+    }
+    for name, (headers, params) in actors.items():
+        created = client.post(
+            "/api/hotel/invitations",
+            headers=headers,
+            params=params,
+            json={"email": f"{name}@hotel-a.localhost", "permissions": ["dashboard.read"]},
+        )
+        assert created.status_code == 201, name
+        body = created.json()
+        assert body["delivery"]["status"] == "captured", name
+        assert "invitation_url" not in body, name
+        assert "token" not in body, name
+
+        old_token = _outbox_token(fake_repo)
+        resent = client.post(
+            f"/api/hotel/invitations/{body['id']}/resend", headers=headers, params=params
+        )
+        assert resent.status_code == 200, name
+        assert "invitation_url" not in resent.json(), name
+        assert "token" not in resent.json(), name
+        new_token = _outbox_token(fake_repo)
+
+        # Renvoi = nouveau jeton : l'ancien lien ne fonctionne plus.
+        assert new_token != old_token, name
+        assert client.get(f"/api/invitations/{old_token}").status_code == 404, name
+        assert client.get(f"/api/invitations/{new_token}").status_code == 200, name
+
+        # Le destinataire active avec le lien reçu par le canal d'envoi.
+        accepted = client.post(
+            f"/api/invitations/{new_token}/accept",
+            json={"password": "motdepasse", "full_name": name},
+        )
+        assert accepted.status_code == 201, name
+        assert accepted.json()["user"]["email"] == f"{name}@hotel-a.localhost", name
 
 
 def test_revoked_invitation_is_refused(client, fake_repo):
@@ -410,7 +477,7 @@ def test_revoked_invitation_is_refused(client, fake_repo):
         headers=admin,
         json={"email": "collab@hotel-a.localhost"},
     ).json()
-    token = _token(created["invitation_url"])
+    token = _outbox_token(fake_repo)
 
     revoked = client.post(f"/api/hotel/invitations/{created['id']}/revoke", headers=admin)
     assert revoked.status_code == 200
@@ -442,7 +509,7 @@ def test_acceptance_refused_when_the_inviter_lost_its_rights(client, fake_repo):
         headers=admin,
         json={"email": "collab@hotel-a.localhost"},
     ).json()
-    token = _token(created["invitation_url"])
+    token = _outbox_token(fake_repo)
 
     # L'invitant perd son administration d'hôtel avant l'activation.
     fake_repo.users_by_id[2]["org_role"] = "member"
@@ -452,6 +519,115 @@ def test_acceptance_refused_when_the_inviter_lost_its_rights(client, fake_repo):
         json={"password": "motdepasse", "full_name": "Collab"},
     )
     assert resp.status_code == 403
+
+
+# --- Archivage : l'invitation suit l'état de l'hôtel -----------------------
+
+def _archive(client, admin_user, org_id: int = 1):
+    return client.post(
+        f"/api/admin/organizations/{org_id}/archive", headers=_header(admin_user)
+    )
+
+
+def _reactivate(client, admin_user, org_id: int = 1):
+    return client.post(
+        f"/api/admin/organizations/{org_id}/reactivate", headers=_header(admin_user)
+    )
+
+
+def test_archived_hotel_blocks_creation_and_resend(client, admin_user, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost"},
+    )
+    assert created.status_code == 201
+    invitation_id = created.json()["id"]
+
+    assert _archive(client, admin_user).status_code == 200
+
+    # Création bloquée (contrôle central d'état).
+    blocked = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "autre@hotel-a.localhost"},
+    )
+    assert blocked.status_code == 409
+    # Renvoi bloqué.
+    resend = client.post(
+        f"/api/hotel/invitations/{invitation_id}/resend", headers=admin
+    )
+    assert resend.status_code == 409
+
+
+def test_archived_hotel_suspends_a_pending_invitation_then_reactivates(
+    client, admin_user, fake_repo
+):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost", "permissions": ["dashboard.read"]},
+    ).json()
+    token = _outbox_token(fake_repo)
+    expires_before = fake_repo.invitations[created["id"]]["expires_at"]
+
+    assert _archive(client, admin_user).status_code == 200
+
+    # Suspendue pendant l'archivage : ouverture **et** acceptation refusées.
+    assert client.get(f"/api/invitations/{token}").status_code == 409
+    assert client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Collab"},
+    ).status_code == 409
+    # La date d'expiration est **inchangée** : l'archivage ne la prolonge pas.
+    assert fake_repo.invitations[created["id"]]["expires_at"] == expires_before
+
+    assert _reactivate(client, admin_user).status_code == 200
+
+    # Réactivée et encore valide : l'invitation redevient utilisable.
+    assert client.get(f"/api/invitations/{token}").status_code == 200
+    accepted = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Collab"},
+    )
+    assert accepted.status_code == 201
+
+
+def test_reactivation_does_not_revive_an_expired_invitation(
+    client, admin_user, fake_repo
+):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "collab@hotel-a.localhost"},
+    ).json()
+    token = _outbox_token(fake_repo)
+
+    assert _archive(client, admin_user).status_code == 200
+    # L'échéance est franchie pendant l'archivage.
+    fake_repo.invitations[created["id"]]["expires_at"] = (
+        datetime.now(timezone.utc) - timedelta(hours=1)
+    )
+    assert _reactivate(client, admin_user).status_code == 200
+
+    # « Utilisable seulement si encore valide » : expirée, elle reste refusée.
+    assert client.get(f"/api/invitations/{token}").status_code == 410
+
+
+def test_assistance_session_cannot_invite_into_an_archived_hotel(
+    client, admin_user, fake_repo
+):
+    assert _archive(client, admin_user).status_code == 200
+    token = create_access_token(admin_user, org_id=1, impersonating=True)
+    resp = client.post(
+        "/api/hotel/invitations?org_id=1",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"email": "collab@hotel-a.localhost"},
+    )
+    assert resp.status_code == 409
 
 
 # --- Révocation d'accès -----------------------------------------------------

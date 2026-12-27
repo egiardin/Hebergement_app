@@ -19,9 +19,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .. import access, mailer, validation
-from ..db import PgRepo
+from ..db import OrgArchived, PgRepo
 from ..deps import get_repo
 from ..security import create_access_token, hash_password
+from ..services import organizations
 from .auth import public_user, session_user
 
 router = APIRouter()
@@ -63,6 +64,14 @@ def _load(repo: PgRepo, token: str) -> dict:
     state = _state(invitation, datetime.now(timezone.utc))
     if state != "pending":
         raise _reject(state)
+    # État de l'organisation revérifié **au moment de l'ouverture et de
+    # l'acceptation** : une invitation **en attente** reste suspendue tant que
+    # l'organisation est archivée, sans changer sa date d'expiration. Après
+    # réactivation, elle redevient utilisable si elle est encore valide.
+    try:
+        organizations.ensure_invitable(repo, invitation["org_id"])
+    except organizations.OrganizationError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
     return invitation
 
 
@@ -132,6 +141,13 @@ def accept_invitation(
         raise HTTPException(
             status_code=409,
             detail="Cette adresse a déjà un compte Pierre. Utilise « mot de passe oublié ».",
+        )
+    except OrgArchived:
+        # L'organisation a été archivée dans l'intervalle : la consommation du
+        # jeton est annulée (aucun compte créé, le lien reste non consommé).
+        raise HTTPException(
+            status_code=409,
+            detail="Cette organisation est archivée : l'activation est suspendue.",
         )
 
     if created is None:

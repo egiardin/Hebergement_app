@@ -40,6 +40,7 @@ ORG_A="${ORG_A:-11}"
 ORG_B="${ORG_B:-12}"
 MAILBOX_ID_A="${MAILBOX_ID_A:-25}"
 STALWART_CONTAINER="${STALWART_CONTAINER:-hebergeur_stalwart}"
+PG_CONTAINER="${PG_CONTAINER:-hebergeur_postgres}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@pierre-ai.fr}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin1234}"
 CLIENT_A_EMAIL="${CLIENT_A_EMAIL:-direction@${HOTEL_A_DOMAIN}}"
@@ -88,8 +89,12 @@ echo "3. Invitation et activation d'un membre ($MEMBER_EMAIL)"
 BODY="{\"email\":\"$MEMBER_EMAIL\",\"full_name\":\"Membre Pilote\",\"permissions\":[\"dashboard.read\",\"mail.read\",\"mail.send\"],\"mailbox_ids\":[$MAILBOX_ID_A]}"
 OUT="$(api POST "/api/hotel/invitations?org_id=$ORG_A" "$ADMIN_TOKEN" "$BODY")"
 check "Invitation créée" 201 "$(printf '%s' "$OUT" | tail -1)"
-INVITE_URL="$(printf '%s' "$OUT" | sed '$d' | python3 -c 'import sys,json;print(json.load(sys.stdin).get("invitation_url",""))' 2>/dev/null)"
-TOKEN="${INVITE_URL##*/}"
+# Le lien ne figure plus dans la réponse (aucun secret rendu à l'opérateur) : il
+# est remis au destinataire par le canal d'envoi configuré. Pile locale = mode
+# `outbox` (boîte de capture) : le message est lisible dans `mail_outbox`.
+INVITE_BODY="$(docker exec "$PG_CONTAINER" sh -c "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -tAc \"SELECT body FROM mail_outbox WHERE to_address = '$MEMBER_EMAIL' ORDER BY id DESC LIMIT 1\"")"
+TOKEN="$(printf '%s' "$INVITE_BODY" | python3 -c 'import sys,re;m=re.search(r"/invitation/(\S+)",sys.stdin.read());print(m.group(1) if m else "")')"
+[ -n "$TOKEN" ] && { echo "  ✓ Lien reçu dans la boîte de capture"; PASS=$((PASS + 1)); } || { echo "  ✗ Lien absent de la boîte de capture"; FAIL=$((FAIL + 1)); }
 OUT="$(api GET "/api/invitations/$TOKEN" "")"
 check "Lien d'invitation ouvert (public)" 200 "$(printf '%s' "$OUT" | tail -1)"
 OUT="$(api POST "/api/invitations/$TOKEN/accept" "" "{\"password\":\"$MEMBER_PASSWORD\",\"full_name\":\"Membre Pilote\"}")"

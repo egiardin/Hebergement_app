@@ -93,21 +93,57 @@ le serveur renvoie **403** « Ton accès ne couvre pas cette fonction. » sinon.
   - Réponse 200 : `[{ "id": 1, "doc_type": "weekly_report", "title": "Bilan semaine 49", "period_start": "2026-11-30", "period_end": "2026-12-06", "amount_cents": null, "status": "ready", "created_at": "2026-12-07T08:00:00Z" }]`
 - `GET /api/documents/{id}/download?inline=true|false` -> stream `application/pdf` (vérifie que `doc.org_id == user.org_id` ou `role == admin`).
 
-## 4. Admin Pierre & Impersonation (Lot 2 — TRAE ; droits d'accès Lot 8 — TRAE ; désignation d'admin d'hôtel — TRAE)
+## 4. Admin Pierre & Impersonation (Lot 2 — TRAE ; droits d'accès Lot 8 — TRAE ; désignation d'admin d'hôtel — TRAE ; console Administration Pierre / organisations — TRAE)
 Toutes ces routes exigent l'**admin Pierre en session normale** (`admin.global`) :
 une session d'assistance (JWT d'impersonation) en est **exclue** (403).
 
-- `GET /api/admin/organizations` -> liste toutes les organisations + nb de boîtes mail + nb de hits 7j.
-- `POST /api/admin/impersonate/{org_id}` -> renvoie un nouveau JWT **temporaire** scopé sur `org_id` (`"impersonating": true`, expiration plus courte). La session d'assistance est bornée à cet hôtel et **refusée** sur les routes d'administration globale ci-dessus.
-- `GET /api/admin/organizations/{org_id}/access` -> état des accès : `{ "organization": {...}, "mailboxes": [{ "id", "address", "display_name" }], "users": [{ "id", "email", "full_name", "role", "org_role", "status", "permissions", "mailbox_ids": [int] }] }`.
+Pierre est modélisée comme une **organisation ordinaire** (création, modification, archivage/réactivation, invitation de son premier admin : mêmes routes, mêmes règles, aucune branche « spéciale Pierre »).
+
+- `GET /api/admin/organizations` -> liste toutes les organisations + nb de boîtes mail + nb de hits 7j + **état** + **verrouillage du domaine**.
+  - Réponse 200 : `[{ "id", "name", "domain", "plan", "status": "active|archived", "archived_at": null|ISO8601, "mailbox_count", "hits_7d", "domain_locked": bool, "domain_lock_reasons": [string] }]`. Pierre est une organisation **ordinaire** de cette liste. `domain_locked` vaut `true` dès que l'organisation a un **site, des boîtes ou des mesures** rattachés ; `domain_lock_reasons` en donne les motifs lisibles (voir `PUT` ci-dessous).
+- `POST /api/admin/organizations` -> crée une organisation (hôtel, restaurant **ou Pierre elle-même**, même table, mêmes règles).
+  - Corps : `{ "name", "domain", "plan": "heberge|analyse" }` (`plan` défaut `analyse`). Le domaine est **normalisé** (`https://Nouveau.Example.fr/` ⇒ `nouveau.example.fr`).
+  - Le créateur **ne reçoit aucun rattachement automatique** : ni compte, ni boîte (l'accès se donne ensuite, explicitement).
+  - Réponses : `201` `{ "id", "name", "domain", "plan", "status", "archived_at" }` ; `409` domaine déjà pris ; `422` nom vide, domaine invalide ou formule inconnue.
+- `PUT /api/admin/organizations/{org_id}` -> modifie l'identité d'une organisation. Même corps que la création (`name`, `domain`, `plan` requis).
+  - **Le nom et la formule restent modifiables** en toutes circonstances. Le **domaine** ne se change que si l'organisation n'a **aucune dépendance** : un **site**, des **boîtes** ou des **mesures historiques** rattachés sont indexés sur le domaine, et le changer les orphelinerait. Une tentative de changement verrouillé est refusée en **409 explicite** nommant les motifs (« cette organisation a un site web rattaché, des boîtes e-mail, … ») ; l'interface l'affiche pour expliquer **pourquoi**. Sans dépendance, le domaine se modifie librement (contrôle des **doublons** : 409 si déjà pris par une autre organisation).
+  - Réponses : `200` (organisation à jour) ; `404` introuvable ; `409` domaine déjà pris par une **autre** organisation **ou** domaine verrouillé par des dépendances ; `422` entrée invalide.
+- `POST /api/admin/organizations/{org_id}/archive` -> **archive** l'organisation : **réversible**, rien n'est supprimé (comptes, boîtes, droits et historiques conservés). Idempotent. Une organisation archivée reste **lisible** mais **n'accepte ni création ni renvoi d'invitation, ni activation d'un lien déjà émis** (`409`). Le contrôle est **centralisé** (`organizations.ensure_invitable`) et s'applique à **tous** les parcours d'invitation : console Pierre, « Gérer mon hôtel » et assistance. Une invitation **en attente est suspendue** pendant l'archivage — sa **date d'expiration ne change pas** ; après réactivation, elle n'est **utilisable que si elle est encore valide**.
+  - **Contrôle transactionnel** : l'état de l'organisation est relu **dans la même transaction** que l'écriture d'invitation (création, rotation ou consommation), sous **verrou de ligne** (`SELECT … FOR UPDATE` sur `organizations`). L'archivage prend ce même verrou : si l'archivage est **validé en premier**, l'opération d'invitation concurrente est **refusée en `409`** et **annulée** — aucun jeton n'est consommé, aucune invitation ni aucun compte n'est écrit ; l'échéance de l'invitation en attente est **préservée**.
+  - Réponses : `200` `{ ..., "status": "archived", "archived_at": ISO8601 }` ; `404` introuvable.
+- `POST /api/admin/organizations/{org_id}/reactivate` -> **réactive** une organisation archivée (retour à `active`, `archived_at` effacé). Idempotent.
+  - Réponses : `200` `{ ..., "status": "active", "archived_at": null }` ; `404` introuvable.
+- `POST /api/admin/organizations/{org_id}/invitations` -> **invite l'administrateur** d'une organisation (premier admin). Réutilise le circuit d'invitation (`§7`) : jeton à usage unique, expirant, stocké **haché**. L'invitation porte `org_role = "admin"` : l'activation crée **directement un admin d'hôtel** (droits dérivés du rôle, aucune permission stockée, aucun rattachement de boîte). **Le client choisit son mot de passe** à l'activation, par le lien reçu.
+  - Corps : `{ "email", "full_name"? }`.
+  - Réponses : `201` `{ "id", "email", "full_name", "org_role": "admin", "permissions": [], "mailbox_ids": [], "state": "pending", "expires_at": ISO8601, "delivery": { "channel", "status", "recipient", "error" } }` — **aucun secret d'activation** n'est renvoyé : le jeton/lien reste **uniquement** dans le canal d'envoi (le lien est visible dans le e-mail), la réponse ne porte que le **statut d'envoi** ; `404` organisation introuvable ; `409` organisation archivée, adresse déjà prise ou invitation déjà en attente ; `422` e-mail invalide.
+- `POST /api/admin/impersonate/{org_id}` -> renvoie un nouveau JWT **temporaire** scopé sur `org_id` (`"impersonating": true`, expiration plus courte). La session d'assistance est bornée à cet hôtel et **refusée** sur les routes d'administration globale ci-dessus. **Elle ne donne accès à aucune boîte** : l'admin Pierre ne voit que les boîtes **explicitement rattachées** à son propre login (une liste vide vaut zéro boîte), même privilégié.
+- `GET /api/admin/organizations/{org_id}/access` -> état des accès : `{ "organization": {...}, "mailboxes": [{ "id", "address", "display_name" }], "catalog": [{ "key", "label" }], "permission_labels": { "<permission>": "<libellé>" }, "users": [{ "id", "email", "full_name", "role", "org_role", "status", "permissions", "effective_permissions", "mailbox_ids": [int] }] }`.
+  - `catalog` et `permission_labels` **proviennent du serveur** (`access.catalog()` / `access.PERMISSION_LABELS`) : l'interface affiche exactement le catalogue de permissions par module (dashboard, lecture/envoi/gestion messagerie, boîtes attribuées, …) sans liste codée en dur.
+  - `permissions` = droits **explicites** (stockés) ; `effective_permissions` = droits **effectifs** : ceux d'un **membre** se limitent à ses droits explicites, ceux d'un **administrateur d'hôtel** sont **dérivés de son rôle** (aucun stockage). Les deux sont lisibles côte à côte pour distinguer un droit accordé d'un droit hérité du rôle.
   - **Une liste de boîtes vide vaut zéro boîte accessible** (nouveau sens ; l'ancien « propriétaire voit toutes les boîtes » n'existe plus, voir la migration 003 et `docs/ACCESS_MIGRATION.md`).
-- `POST /api/admin/organizations/{org_id}/users` -> crée un compte d'hôtel **avec ses droits, en une seule transaction** (`create_user_with_access` : création et enregistrement des droits réussissent ou s'annulent ensemble).
-  - Corps : `{ "email", "password", "full_name", "mailbox_ids": [int], "permissions": [string]?, "org_role": "member|admin"? }`.
+- `PUT /api/admin/users/{user_id}/access` -> règle les **permissions par module** **et** les boîtes d'un **membre**. Corps : `{ "permissions": [string], "mailbox_ids": [int] }` (remplacement **transactionnel** et **journalisé** : `permissions_updated`, acteur + cible).
+  - Réutilise le **service métier existant** (`repo.set_user_access`, le même que « Gérer mon hôtel ») : le changement prend effet **à la requête suivante**, y compris sur une **session déjà ouverte** (les droits sont relus en base à chaque requête).
+  - Réponses : `200` `{ "id", "permissions", "mailbox_ids", "effective_now": true }` ; `404` compte inconnu ; **403** si la cible est un **administrateur d'hôtel** (ses droits **dérivent de son rôle** : il faut d'abord retirer son rôle) ; `422` permission hors catalogue ou adresse **hors de l'organisation** de la cible.
+- `POST /api/admin/organizations/{org_id}/users` -> **invite** un compte d'organisation — **le client choisit son mot de passe**. C'est l'**ancien point d'entrée** de la console Pierre, désormais **aligné** sur le circuit d'invitation (`§7`) : un jeton à **usage unique**, expirant et stocké **haché** part par le canal d'envoi, et la réponse ne porte **aucun secret d'activation** (seulement le **statut d'envoi**).
+  - Corps : `{ "email", "full_name", "mailbox_ids": [int], "permissions": [string]?, "org_role": "member|admin"? }` — **plus de mot de passe** (c'est le client qui le choisit à l'activation).
   - `org_role: "admin"` **désigne** le premier (ou un suivant) administrateur de l'hôtel ; défaut `member`. Un admin d'hôtel ne reçoit **aucune** permission stockée (droits dérivés du rôle).
   - `permissions` absent ⇒ droits par défaut des membres (`DELEGABLE_PERMISSIONS`) ; une permission hors catalogue ⇒ **422**.
-  - Réponses : `201` `{ "id", "email", "full_name", "role", "org_role", "permissions", "mailbox_ids" }` ; `409` e-mail déjà utilisé ; `422` (e-mail/mot de passe/nom invalide, rôle d'hôtel invalide, permission inconnue, ou adresse hors organisation).
+  - Réponses : `201` `{ "id", "email", "full_name", "org_role", "permissions", "mailbox_ids", "state": "pending", "expires_at": ISO8601, "delivery": {...} }` (**aucun jeton ni lien**) ; `409` e-mail déjà utilisé **ou** organisation archivée ; `422` (e-mail/nom invalide, rôle d'hôtel invalide, permission inconnue, ou adresse hors organisation).
 - `PUT /api/admin/users/{user_id}/mailboxes` -> remplace les adresses autorisées d'un compte. Corps : `{ "mailbox_ids": [int] }`. **Liste vide = zéro boîte.** Réponses : `200` `{ "id", "mailbox_ids" }`, `404` compte inconnu, `422` adresse hors organisation.
 - `PUT /api/admin/users/{user_id}/org-role` -> **désigne ou retire** un administrateur d'hôtel (`org_role`). Corps : `{ "org_role": "admin|member" }`. Réponses : `200` `{ "id", "email", "org_id", "org_role" }`, `404` compte inconnu, `422` rôle invalide, **409** si l'on retire le rôle au **dernier** administrateur de l'hôtel (protection contre la suppression du dernier admin).
+
+### Raccordement du super-admin à l'organisation Pierre (commande opérateur)
+
+Le login **déployé** du super-admin est rattaché à l'organisation Pierre (une organisation **ordinaire**) et à **sa** boîte explicite par une commande **séparée**, **rejouable** et **jamais automatique** — aucun provisionnement ne la déclenche :
+
+```
+python3 -m fixtures admin   # services/api
+```
+
+- **Identifiants vérifiés côté serveur** : `PIERRE_ADMIN_EMAIL` (le login **existant**) et `PIERRE_ADMIN_MAILBOX` (l'adresse de sa boîte) sont **requis** ; `PIERRE_ORG_NAME`/`PIERRE_DOMAIN`/`PIERRE_PLAN` fixent l'organisation Pierre. Un identifiant manquant **arrête** la commande en le nommant.
+- **Le compte doit exister** : la commande **rattache** le login déployé, elle n'en crée **aucun** (login introuvable ⇒ arrêt explicite). Elle **préserve l'identité, le mot de passe et le rôle global** (aucun `password_hash`, aucun rôle réécrit).
+- **Un rejeu ne défait rien** : l'organisation et la boîte sont réutilisées (`ON CONFLICT DO NOTHING`), le rattachement de boîte est **non destructif** — une boîte retirée depuis Pierre le reste.
+- Le **même** login cumule alors deux usages **indépendants** : il **administre les clients** (`/api/admin/*`) **et** **consulte sa boîte Pierre** (jamais une boîte cliente : ses boîtes visibles se limitent à ses **rattachements explicites**). Une session d'assistance, elle, est **refusée** sur `/api/admin/*` (403).
 
 ## 5. Messagerie JMAP Multi-Comptes (Lot 3 — ChatGPT ; permissions & photo de signature — TRAE)
 Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `?mailbox_id=all` (boîte unifiée).
@@ -477,8 +513,11 @@ un lien. Ces deux routes sont **publiques** (aucune session).
     son droit d'administrer l'hôtel a disparu (compte désactivé, rôle retiré), ⇒ **403**.
   - Réponse 201 : `{ "access_token", "token_type", "user": { ...objet « user » §1... } }` (connexion immédiate).
   - Erreurs : **404** jeton inconnu ; **410** jeton non valable ; **409** l'adresse a
-    déjà un compte (ou jeton consommé par une validation concurrente) ; **422** mot
+    déjà un compte (ou jeton consommé par une validation concurrente), ou
+    l'**organisation a été archivée** pendant l'activation (la consommation est
+    **annulée** : aucun compte créé, le lien reste non consommé) ; **422** mot
     de passe invalide.
+  - Une invitation peut porter `org_role = "admin"` (invitation du **premier admin** d'une organisation, voir §4) : l'activation crée alors un **admin d'hôtel** (droits dérivés du rôle, **aucune** permission stockée) ; défaut `member`.
 
 ## 8. Gérer mon hôtel (Comptes et permissions hôtel — TRAE)
 Routes de gestion d'**un seul** hôtel. Permission : `hotel.manage` (admin d'hôtel,
@@ -492,11 +531,12 @@ via `?org_id=<id>` (sinon **400**) ; un admin d'hôtel est borné à **son** hô
 - `POST /api/hotel/invitations[?org_id=<id>]` — crée une invitation et tente de l'envoyer (statut 201).
   - Corps : `{ "email", "full_name"?, "permissions": [string], "mailbox_ids": [int] }`.
   - Un admin d'hôtel ne délègue que des droits qu'il **possède** (`403` sinon) et des boîtes de **son** hôtel (`422` sinon).
-  - Réponse 201 : `{ "id", "email", "full_name", "permissions", "mailbox_ids", "state": "pending", "expires_at", "created_at", "delivery_status", "delivery_error", "invited_by", "delivery": { "channel": "outbox|smtp", "status": "captured|sent|failed", "recipient", "error" }, "invitation_url": "..." }`.
-    - `invitation_url` (le jeton en clair) n'est **montré qu'ici**.
+  - Réponse 201 : `{ "id", "email", "full_name", "permissions", "mailbox_ids", "state": "pending", "expires_at", "created_at", "delivery_status", "delivery_error", "invited_by", "delivery": { "channel": "outbox|smtp", "status": "captured|sent|failed", "recipient", "error" } }`.
+    - La réponse ne porte **aucun lien ni jeton** (aligné sur la console Pierre, §4) : seul l'**état de l'invitation** et son **statut d'envoi** sont rendus.
+    - Le destinataire reçoit le lien d'activation par le **canal d'envoi configuré** (message de la boîte d'envoi en mode `outbox`, e-mail en `smtp`).
     - `delivery` rapporte honnêtement l'état d'envoi ; un **échec** (`failed`) **n'annule pas** l'invitation (elle reste en attente et peut être relancée).
-  - Erreurs : **409** l'adresse a déjà un compte Pierre (message distinct selon qu'il est déjà rattaché à cet hôtel ou à un autre), ou une invitation est **déjà en attente** pour cette adresse ; **422** adresse invalide ou boîte hors hôtel ; **403** droit non délégable.
-- `POST /api/hotel/invitations/{id}/resend[?org_id=<id>]` — relance : nouvel envoi, **nouveau jeton** (l'invitation en cours est conservée). Réponses identiques à la création. **404** invitation inconnue ; **409** invitation non ré-envoyable (déjà utilisée, révoquée, expirée).
+  - Erreurs : **409** l'adresse a déjà un compte Pierre (message distinct selon qu'il est déjà rattaché à cet hôtel ou à un autre), une invitation est **déjà en attente** pour cette adresse, ou l'**hôtel a été archivé** (annulation : rien n'est écrit) ; **422** adresse invalide ou boîte hors hôtel ; **403** droit non délégable.
+- `POST /api/hotel/invitations/{id}/resend[?org_id=<id>]` — relance : nouvel envoi, **nouveau jeton** (l'invitation en cours est conservée). Réponses identiques à la création (**aucun lien ni jeton** ; l'ancien jeton est invalidé par la rotation). **404** invitation inconnue ; **409** invitation non ré-envoyable (déjà utilisée, révoquée, expirée) **ou hôtel archivé** (rotation annulée, l'ancien lien reste tel quel).
 - `POST /api/hotel/invitations/{id}/revoke[?org_id=<id>]` — révoque une invitation en attente. Réponse 200 : `{ "id", "state": "revoked" }`. **404** si introuvable, déjà utilisée ou déjà révoquée.
 - `PUT /api/hotel/members/{user_id}/access[?org_id=<id>]` — règle les droits et les boîtes d'un membre (**remplacement complet**).
   - Corps : `{ "permissions": [string], "mailbox_ids": [int] }`. Le changement est **écrit en base** et prend effet à la requête suivante du membre.

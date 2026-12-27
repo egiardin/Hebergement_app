@@ -22,6 +22,27 @@ class InvitationConflict(Exception):
     """
 
 
+class OrgConflict(Exception):
+    """Un **domaine** est déjà rattaché à une autre organisation.
+
+    Levée quand la création ou la modification se heurte à la contrainte
+    `UNIQUE` de `organizations.domain` — y compris lors de deux demandes
+    concurrentes pour le même domaine. Le routeur la traduit en **409**.
+    """
+
+
+class OrgArchived(Exception):
+    """L'organisation est **archivée** : l'opération d'invitation est refusée.
+
+    Levée par `PgRepo` quand le verrou de ligne sur `organizations`
+    (`SELECT … FOR UPDATE`) révèle, **dans la même transaction** que l'écriture,
+    que l'organisation vient d'être archivée — éventuellement par une
+    transaction concurrente validée en premier. La transaction est alors
+    annulée : aucun jeton n'est consommé, aucune invitation ni aucun compte n'est
+    écrit. Les appelants la traduisent en **409**.
+    """
+
+
 def get_connection():
     """Ouvre une connexion PostgreSQL (utilisée en dépendance FastAPI)."""
     return psycopg2.connect(DATABASE_URL)
@@ -155,14 +176,63 @@ class PgRepo:
     # --- Organisations / Admin --------------------------------------------
     def get_org(self, org_id: int) -> Optional[dict]:
         return self._one(
-            "SELECT id, name, domain, plan FROM organizations WHERE id = %s",
+            "SELECT id, name, domain, plan, status, archived_at "
+            "FROM organizations WHERE id = %s",
             (org_id,),
         )
+
+    @staticmethod
+    def _lock_org_for_write(cur, org_id: int) -> str:
+        """Verrouille la ligne d'organisation et refuse si elle est archivée.
+
+        À appeler **dans la même transaction** que l'écriture d'invitation
+        (création, rotation, consommation). Le `SELECT … FOR UPDATE` sérialise
+        l'opération avec l'archivage (`set_org_status`, qui verrouille la même
+        ligne) : si l'archivage est validé en premier, cette transaction attend
+        son commit, constate l'état `archived` et lève `OrgArchived` — l'appelant
+        annule alors l'opération sans consommer le lien ni créer de compte. Levée
+        `KeyError` si l'organisation n'existe pas.
+        """
+        cur.execute(
+            "SELECT status FROM organizations WHERE id = %s FOR UPDATE", (org_id,)
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(org_id)
+        status = (row["status"] if isinstance(row, dict) else row[0]) or "active"
+        if status == "archived":
+            raise OrgArchived(org_id)
+        return status
+
+    def org_domain_dependencies(self, org_id: int, domain: str) -> dict:
+        """Compte les dépendances d'une organisation à son **domaine**.
+
+        Sert au verrouillage du domaine : tant qu'un site, des boîtes ou des
+        mesures historiques (événements de site ou hits GEO) sont rattachés au
+        domaine, le changer orphelinerait ces données. Renvoie
+        ``{"sites", "mailboxes", "measurements"}`` (entiers ≥ 0).
+        """
+        row = self._one(
+            """
+            SELECT
+              (SELECT COUNT(*) FROM sites WHERE org_id = %s)       AS sites,
+              (SELECT COUNT(*) FROM mailboxes WHERE org_id = %s)   AS mailboxes,
+              (SELECT COUNT(*) FROM site_events WHERE domain = %s) AS site_events,
+              (SELECT COUNT(*) FROM bot_hits WHERE domain = %s)    AS bot_hits
+            """,
+            (org_id, org_id, domain, domain),
+        ) or {}
+        return {
+            "sites": int(row.get("sites") or 0),
+            "mailboxes": int(row.get("mailboxes") or 0),
+            "measurements": int(row.get("site_events") or 0)
+            + int(row.get("bot_hits") or 0),
+        }
 
     def list_orgs_with_stats(self, days: int = 7) -> list[dict]:
         return self._query(
             """
-            SELECT o.id, o.name, o.domain, o.plan,
+            SELECT o.id, o.name, o.domain, o.plan, o.status, o.archived_at,
                    (SELECT COUNT(*) FROM mailboxes m WHERE m.org_id = o.id) AS mailbox_count,
                    (SELECT COUNT(*) FROM bot_hits b
                      WHERE b.domain = o.domain
@@ -172,6 +242,128 @@ class PgRepo:
             """,
             (days,),
         )
+
+    def create_org(
+        self,
+        name: str,
+        domain: str,
+        plan: str,
+        actor_user_id: Optional[int] = None,
+    ) -> dict:
+        """Crée une organisation (état `active`) **et** journalise l'acte.
+
+        Aucun compte ni rattachement de boîte n'est créé ici : **le créateur
+        d'une organisation ne reçoit aucun rattachement automatique** (l'accès se
+        donne ensuite, explicitement, par invitation ou par désignation).
+        Un domaine déjà pris lève `OrgConflict` (contrainte `UNIQUE`).
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO organizations (name, domain, plan, status)
+                    VALUES (%s, %s, %s, 'active')
+                    RETURNING id, name, domain, plan, status, archived_at
+                    """,
+                    (name, domain, plan),
+                )
+            except psycopg2.errors.UniqueViolation as exc:
+                raise OrgConflict(domain) from exc
+            org = dict(cur.fetchone())
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'organization_created', %s::jsonb)
+                """,
+                (org["id"], actor_user_id, json.dumps({"domain": domain, "plan": plan})),
+            )
+            return org
+
+    def update_org(
+        self,
+        org_id: int,
+        name: str,
+        domain: str,
+        plan: str,
+        actor_user_id: Optional[int] = None,
+    ) -> dict:
+        """Met à jour l'identité d'une organisation et journalise l'acte.
+
+        Un domaine déjà pris par une **autre** organisation lève `OrgConflict`.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            try:
+                cur.execute(
+                    """
+                    UPDATE organizations SET name = %s, domain = %s, plan = %s
+                     WHERE id = %s
+                    RETURNING id, name, domain, plan, status, archived_at
+                    """,
+                    (name, domain, plan, org_id),
+                )
+            except psycopg2.errors.UniqueViolation as exc:
+                raise OrgConflict(domain) from exc
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(org_id)
+            org = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'organization_updated', %s::jsonb)
+                """,
+                (org_id, actor_user_id, json.dumps({"domain": domain, "plan": plan})),
+            )
+            return org
+
+    def set_org_status(
+        self, org_id: int, status: str, actor_user_id: Optional[int] = None
+    ) -> dict:
+        """Archive (`archived`) ou réactive (`active`) une organisation.
+
+        Opération **réversible** : rien n'est supprimé (comptes, boîtes, droits
+        et historiques conservés). L'archivage date l'organisation, la
+        réactivation efface cette date.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            # Verrou de ligne **avant** l'écriture : l'archivage et la
+            # réactivation se sérialisent avec les écritures d'invitation
+            # (`create_invitation`, `rotate_invitation_token`,
+            # `accept_invitation`), qui prennent le même verrou. On ne refuse
+            # **pas** l'état `archived` ici : réactiver doit rester possible.
+            cur.execute("SELECT id FROM organizations WHERE id = %s FOR UPDATE", (org_id,))
+            cur.execute(
+                """
+                UPDATE organizations
+                   SET status = %s,
+                       archived_at = CASE WHEN %s = 'archived' THEN NOW() ELSE NULL END
+                 WHERE id = %s
+                RETURNING id, name, domain, plan, status, archived_at
+                """,
+                (status, status, org_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(org_id)
+            org = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, %s, '{}'::jsonb)
+                """,
+                (
+                    org_id,
+                    actor_user_id,
+                    "organization_archived" if status == "archived" else "organization_reactivated",
+                ),
+            )
+            return org
 
     # --- Analytics GEO -----------------------------------------------------
     def analytics_summary(self, domain: str, days: int) -> dict:
@@ -641,8 +833,13 @@ class PgRepo:
         expires_at: datetime,
         invited_by: Optional[int] = None,
         full_name: str = "",
+        org_role: str = "member",
     ) -> dict:
         """Crée une invitation **en attente** pour (hôtel, adresse).
+
+        `org_role` porte le rôle d'hôtel visé : `member` (défaut) ou `admin`
+        (inviter l'administrateur de l'organisation). L'activation crée le compte
+        avec ce rôle ; un admin d'hôtel ne reçoit aucune permission stockée.
 
         L'index unique partiel `idx_invitations_pending_email` ne tient pas
         compte de l'échéance : une invitation **expirée** encore non consommée
@@ -656,6 +853,10 @@ class PgRepo:
             with self.conn, self.conn.cursor(
                 cursor_factory=psycopg2.extras.RealDictCursor
             ) as cur:
+                # Verrou d'organisation dans la **même transaction** que la
+                # clôture/insertion ci-dessous : si l'archivage est validé en
+                # premier, `OrgArchived` annule tout — aucune invitation écrite.
+                self._lock_org_for_write(cur, org_id)
                 cur.execute(
                     """
                     UPDATE invitations
@@ -670,10 +871,10 @@ class PgRepo:
                     """
                     INSERT INTO invitations
                         (org_id, email, full_name, token_hash, permissions, mailbox_ids,
-                         expires_at, invited_by)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                         expires_at, invited_by, org_role)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id, org_id, email, full_name, permissions, mailbox_ids,
-                              expires_at, consumed_at, revoked_at, delivery_status
+                              expires_at, consumed_at, revoked_at, delivery_status, org_role
                     """,
                     (
                         org_id,
@@ -684,6 +885,7 @@ class PgRepo:
                         list(mailbox_ids),
                         expires_at,
                         invited_by,
+                        org_role,
                     ),
                 )
                 row = dict(cur.fetchone())
@@ -703,7 +905,7 @@ class PgRepo:
             """
             SELECT i.id, i.email, i.full_name, i.permissions, i.mailbox_ids,
                    i.expires_at, i.consumed_at, i.revoked_at, i.created_at,
-                   i.delivery_status, i.delivery_error, u.email AS invited_by_email
+                   i.delivery_status, i.delivery_error, i.org_role, u.email AS invited_by_email
               FROM invitations i
               LEFT JOIN users u ON u.id = i.invited_by
              WHERE i.org_id = %s
@@ -716,7 +918,7 @@ class PgRepo:
         return self._one(
             """
             SELECT id, org_id, email, full_name, permissions, mailbox_ids,
-                   expires_at, consumed_at, revoked_at, invited_by
+                   expires_at, consumed_at, revoked_at, invited_by, org_role
               FROM invitations
              WHERE token_hash = %s
             """,
@@ -727,7 +929,7 @@ class PgRepo:
         return self._one(
             """
             SELECT id, org_id, email, full_name, permissions, mailbox_ids,
-                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error
+                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error, org_role
               FROM invitations
              WHERE id = %s AND org_id = %s
             """,
@@ -757,8 +959,22 @@ class PgRepo:
             return True
 
     def rotate_invitation_token(self, invitation_id: int, token_hash: str, expires_at: datetime) -> None:
-        """Relance : un seul jeton reste valide (l'ancien cesse de fonctionner)."""
-        with self.conn, self.conn.cursor() as cur:
+        """Relance : un seul jeton reste valide (l'ancien cesse de fonctionner).
+
+        Le verrou d'organisation est pris **avant** la rotation : un archivage
+        validé en premier fait échouer la relance (`OrgArchived`) et l'ancien
+        jeton reste inchangé. Aucune échéance n'est modifiée par ailleurs.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "SELECT org_id FROM invitations WHERE id = %s", (invitation_id,)
+            )
+            row = cur.fetchone()
+            if row is None:
+                return
+            self._lock_org_for_write(cur, row["org_id"])
             cur.execute(
                 """
                 UPDATE invitations
@@ -794,10 +1010,34 @@ class PgRepo:
         validations concurrentes ne peuvent pas produire deux comptes (la seconde
         ne trouve plus de ligne). Toute erreur (e-mail déjà pris, attribution
         invalide) annule la consommation du jeton.
+
+        L'état de l'organisation est vérifié **dans la même transaction** : le
+        verrou de ligne (`_lock_org_for_write`) précède la consommation du jeton,
+        si bien qu'un archivage validé en premier lève `OrgArchived` et annule
+        **tout** — le lien n'est pas consommé et aucun compte n'est créé.
         """
         with self.conn, self.conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor
         ) as cur:
+            # 1) Lire l'invitation candidate (sans verrou) pour connaître son
+            #    organisation.
+            cur.execute(
+                """
+                SELECT org_id FROM invitations
+                 WHERE token_hash = %s
+                   AND consumed_at IS NULL
+                   AND revoked_at IS NULL
+                   AND expires_at > NOW()
+                """,
+                (token_hash,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            # 2) Verrou d'organisation (annule tout si archivée).
+            self._lock_org_for_write(cur, row["org_id"])
+            # 3) Consommer le jeton : la course entre deux activations se résout
+            #    ici (la seconde ne trouve plus de ligne).
             cur.execute(
                 """
                 UPDATE invitations
@@ -806,7 +1046,7 @@ class PgRepo:
                    AND consumed_at IS NULL
                    AND revoked_at IS NULL
                    AND expires_at > NOW()
-                RETURNING id, org_id, email, full_name, permissions, mailbox_ids
+                RETURNING id, org_id, email, full_name, permissions, mailbox_ids, org_role
                 """,
                 (token_hash,),
             )
@@ -814,11 +1054,12 @@ class PgRepo:
             if row is None:
                 return None
             invitation = dict(row)
+            org_role = invitation.get("org_role") or "member"
             cur.execute(
                 """
                 INSERT INTO users
                     (org_id, email, password_hash, full_name, role, org_role, access_migrated_at)
-                VALUES (%s, %s, %s, %s, 'client', 'member', NOW())
+                VALUES (%s, %s, %s, %s, 'client', %s, NOW())
                 RETURNING id, email, full_name, role, org_role, status
                 """,
                 (
@@ -826,10 +1067,17 @@ class PgRepo:
                     email,
                     password_hash,
                     full_name or invitation["full_name"] or email,
+                    org_role,
                 ),
             )
             created = dict(cur.fetchone())
-            permissions = [value for value in (invitation["permissions"] or [])]
+            # Un administrateur d'hôtel tire tous ses droits de son rôle : on ne
+            # lui stocke aucune permission (invariant « droits dérivés du rôle »).
+            permissions = (
+                []
+                if org_role == "admin"
+                else [value for value in (invitation["permissions"] or [])]
+            )
             cur.execute(
                 """
                 SELECT id FROM mailboxes

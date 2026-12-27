@@ -20,8 +20,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import access, mailer, validation
-from ..db import InvitationConflict, PgRepo
+from ..db import InvitationConflict, OrgArchived, PgRepo
 from ..deps import get_repo, hotel_scope, require_hotel_manage
+from ..services import organizations
 
 router = APIRouter()
 
@@ -46,6 +47,18 @@ def _org(repo: PgRepo, org_id: int) -> dict:
     if org is None:
         raise HTTPException(status_code=404, detail="Hôtel introuvable.")
     return org
+
+
+def _ensure_invitable(repo: PgRepo, org_id: int) -> dict:
+    """Contrôle **central** d'état (partagé avec la console Pierre et l'assistance).
+
+    Une organisation archivée bloque la **création** et le **renvoi** d'une
+    invitation : le message d'erreur (409) invite à réactiver l'hôtel.
+    """
+    try:
+        return organizations.ensure_invitable(repo, org_id)
+    except organizations.OrganizationError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
 def _member(repo: PgRepo, org_id: int, user_id: int) -> dict:
@@ -156,7 +169,7 @@ def create_invitation(
     repo: PgRepo = Depends(get_repo),
 ):
     scope = hotel_scope(actor, org_id)
-    org = _org(repo, scope)
+    org = _ensure_invitable(repo, scope)
 
     email = validation.normalize_email(body.email)
     error = validation.email_error(email)
@@ -197,17 +210,25 @@ def create_invitation(
             status_code=409,
             detail="Une invitation est déjà en attente pour cette adresse.",
         )
+    except OrgArchived:
+        # Archivage validé par une transaction concurrente entre le pré-contrôle
+        # et l'écriture : rien n'est écrit.
+        raise HTTPException(
+            status_code=409,
+            detail="Cet hôtel est archivé : réactive-le avant d'inviter.",
+        )
 
     url = mailer.invitation_url(token)
     subject, message = mailer.invitation_email(org["name"], url, expires_at)
     delivery = mailer.deliver(repo, email, subject, message)
     repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
 
+    # Aligné sur la console Pierre : la réponse ne porte **aucun lien ni jeton**
+    # (seule l'empreinte est stockée). Le destinataire reçoit le lien par le
+    # canal d'envoi configuré ; l'API ne rend que l'état et le statut d'envoi.
     return {
         **_invitation_json(created, now),
         "delivery": delivery.as_dict(),
-        # Le jeton n'est montré qu'ici : seul son empreinte est stockée.
-        "invitation_url": url,
     }
 
 
@@ -220,7 +241,7 @@ def resend_invitation(
 ):
     """Relance : nouvel envoi, nouveau jeton — l'invitation en cours est conservée."""
     scope = hotel_scope(actor, org_id)
-    org = _org(repo, scope)
+    org = _ensure_invitable(repo, scope)
     invitation = repo.get_invitation(invitation_id, scope)
     if invitation is None:
         raise HTTPException(status_code=404, detail="Invitation introuvable.")
@@ -239,7 +260,15 @@ def resend_invitation(
 
     token, token_hash = mailer.issue_token()
     expires_at = mailer.invitation_expiry()
-    repo.rotate_invitation_token(invitation_id, token_hash, expires_at)
+    try:
+        repo.rotate_invitation_token(invitation_id, token_hash, expires_at)
+    except OrgArchived:
+        # Archivage validé en premier : la rotation est annulée, l'ancien lien
+        # reste tel quel.
+        raise HTTPException(
+            status_code=409,
+            detail="Cet hôtel est archivé : réactive-le avant de relancer.",
+        )
 
     url = mailer.invitation_url(token)
     subject, message = mailer.invitation_email(org["name"], url, expires_at)
@@ -250,10 +279,11 @@ def resend_invitation(
     )
 
     refreshed = repo.get_invitation(invitation_id, scope) or invitation
+    # Comme à la création : aucun lien ni jeton dans la réponse (le nouveau lien
+    # part par le canal d'envoi, l'ancien jeton est déjà invalidé par la rotation).
     return {
         **_invitation_json(refreshed, now),
         "delivery": delivery.as_dict(),
-        "invitation_url": url,
     }
 
 
