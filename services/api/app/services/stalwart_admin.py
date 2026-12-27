@@ -13,10 +13,9 @@ complet même en fonctionnement normal et doit être retiré en production.
 
 from __future__ import annotations
 
-import secrets
 from typing import Any
 
-from .jmap_client import CORE, JMAP_ID, JMAPClient, JMAPError
+from .jmap_client import CORE, MAIL, JMAP_ID, JMAPClient, JMAPError
 
 STALWART = "urn:stalwart:jmap"
 
@@ -25,6 +24,13 @@ ACCOUNT = "Account"
 LISTENER = "NetworkListener"
 MTA_ROUTE = "MtaRoute"
 MTA_OUTBOUND_STRATEGY = "MtaOutboundStrategy"
+
+# Permissions Stalwart coupées par une **suspension** (`permissions` du compte).
+# `authenticate` ferme toute connexion (JMAP, IMAP, SMTP de soumission) ; les deux
+# suivantes coupent la **réception** et l'**émission** SMTP, y compris pour une
+# session déjà authentifiée. Les **données** (messages, dossiers, brouillons) ne
+# sont **pas** touchées : seule l'autorisation l'est.
+SUSPENDED_PERMISSIONS = ("authenticate", "emailReceive", "emailSend")
 
 # Relais sortant (soumission + STARTTLS) attendu par l'application. Stalwart ne
 # définit par défaut qu'un écouteur `submissions` sur 465 (TLS implicite) : 587
@@ -69,6 +75,35 @@ def _reject_refusals(
         first = next(iter(failures.values()))
         reason = (first or {}).get("type") if isinstance(first, dict) else None
         raise JMAPError(f"{kind}:{reason or kind}")
+
+
+def _permissions_type(permissions: Any) -> str | None:
+    """`@type` d'un bloc `permissions` Stalwart (`Inherit`, `Merge`…), ou `None`.
+
+    Distingue un compte **sans** permission personnalisée (`Inherit` : écrire le
+    bloc entier est sûr) d'un compte qui en porte (`Merge` : on doit alors patcher
+    par **chemin** pour ne rien écraser).
+    """
+    if isinstance(permissions, dict):
+        value = permissions.get("@type")
+        if isinstance(value, str):
+            return value
+    return None
+
+
+def _confirm_updated(result: dict[str, Any], target_id: str) -> None:
+    """Confirme qu'une modification a **réellement** porté sur `target_id`.
+
+    RFC 8620 « /set » : `updated` associe l'identifiant modifié à ses propriétés
+    renvoyées par le serveur — une valeur `null` **confirme** la modification
+    (aucune propriété serveur à revenir). Un identifiant **absent**, un `updated`
+    vide ou manquant laisse l'opération **non confirmée** : on lève
+    `JMAPError(uncertain=True)`, que l'appelant traduit en état **reprenable**
+    plutôt qu'en réussite supposée.
+    """
+    updated = result.get("updated")
+    if not isinstance(updated, dict) or target_id not in updated:
+        raise JMAPError("updateUnconfirmed", uncertain=True)
 
 
 class StalwartAdmin(JMAPClient):
@@ -220,6 +255,40 @@ class StalwartAdmin(JMAPClient):
             ACCOUNT, update={account_id: {"credentials/0/secret": password}}
         )
         _reject_refusals(result, update=account_id)
+        # Le changement n'est retenu que si le **même** identifiant est confirmé
+        # dans `updated` (une réponse vide ou ambiguë n'est **pas** une réussite).
+        _confirm_updated(result, account_id)
+
+    async def identify_account(self, address: str, password: str) -> str | None:
+        """Identifiant du compte distant **prouvé par le secret prévu** pour la boîte.
+
+        Une **adresse identique ne suffit pas** à rattacher un compte existant : on
+        ouvre une session JMAP avec l'adresse et le mot de passe **prévus** par
+        Pierre et on lit le compte principal (`primaryAccounts`). Si le secret ouvre
+        un compte, son identifiant est rendu — **preuve** que le compte distant est
+        bien celui créé pour cette boîte (il a été créé avec ce secret). Sinon
+        `None` : aucun compte prouvé (secret différent, compte tiers, compte absent
+        ou suspendu) — **rien n'est modifié** par cette lecture.
+        """
+        if not address or not password:
+            return None
+        probe = JMAPClient(
+            self.http,
+            address,
+            password,
+            self.session_url,
+            endpoint_origin=self.endpoint_origin,
+        )
+        try:
+            data = await probe.session()
+        except JMAPError:
+            return None
+        accounts = data.get("primaryAccounts") or {}
+        for capability in (MAIL, STALWART, CORE):
+            account_id = accounts.get(capability)
+            if isinstance(account_id, str) and JMAP_ID.fullmatch(account_id):
+                return account_id
+        return None
 
     async def ensure_submission_listener(self, port: int = SUBMISSION_PORT) -> bool:
         """Garantit un écouteur SMTP de **soumission** (STARTTLS) sur `port`.
@@ -360,20 +429,31 @@ class StalwartAdmin(JMAPClient):
         )
 
     async def suspend_account(self, address: str, *, expected_id: str | None = None) -> bool:
-        """Coupe les **accès directs** d'un compte **sans le supprimer**.
+        """Coupe les **accès** d'un compte **sans le supprimer**.
 
-        La boîte (messages, dossiers, brouillons) et le compte Stalwart sont
-        conservés : on remplace simplement le secret d'authentification par une
-        valeur aléatoire **inconnue de tous**, ce qui rend toute connexion (JMAP,
-        IMAP, SMTP de soumission) impossible. Stalwart 1.2.4 n'expose pas de champ
-        « désactivé » sur `User` : la révocation du secret est l'opération de
-        suspension **supportée** par cette version.
+        La coupure porte sur le champ `permissions` du compte : on **désactive**
+        `authenticate`, `emailReceive` et `emailSend` (voir `SUSPENDED_PERMISSIONS`),
+        ce qui ferme toute connexion (JMAP, IMAP, SMTP de soumission) et coupe la
+        réception et l'émission SMTP — y compris pour une session **déjà ouverte**.
+        Les **données** (messages, dossiers, brouillons) sont **conservées**, et le
+        mot de passe n'est **pas** touché : changer seul le secret ne couperait ni
+        une session déjà authentifiée ni la réception.
 
-        L'état de boîte fait foi dans **la base Pierre** (`mailboxes.state`) ; ce
-        geste n'est que la partie Stalwart. ``expected_id`` est la **preuve de
-        propriété** : l'identifiant distant déjà enregistré. Un compte trouvé sans
-        preuve (`expected_id` absent) ou dont l'identifiant diffère n'est **pas**
-        le nôtre ⇒ `AccountConflict` (on ne coupe pas un compte tiers). Renvoie
+        Deux écritures selon l'état des permissions :
+
+        * compte en `Inherit` (aucune permission personnalisée) ⇒ on écrit le bloc
+          **entier** `Merge` — c'est le **seul** moyen de le faire basculer (un
+          patch de chemin y est inopérant) et il n'y a rien à écraser ;
+        * compte déjà en `Merge` (permissions personnalisées) ⇒ on **patche par
+          chemin** (`permissions/disabledPermissions/<nom>`) : les autres
+          permissions du compte sont **préservées**.
+
+        ``expected_id`` est la **preuve de propriété** : l'identifiant distant déjà
+        enregistré. Un compte trouvé sans preuve (`expected_id` absent) ou dont
+        l'identifiant diffère n'est **pas** le nôtre ⇒ `AccountConflict` (on ne
+        touche pas un compte tiers). La modification n'est retenue que si la
+        **confirmation JMAP** de l'identifiant visé est présente ; sinon
+        `JMAPError(uncertain=True)` — la coupure reste **reprenable**. Renvoie
         `True` si un compte existait (et a été coupé).
         """
         account = (await self.accounts()).get(address)
@@ -381,25 +461,79 @@ class StalwartAdmin(JMAPClient):
             return False
         if expected_id is None or account.get("id") != expected_id:
             raise AccountConflict(address)
-        await self.set_password(account["id"], secrets.token_urlsafe(32))
+        account_id = account["id"]
+
+        if _permissions_type(account.get("permissions")) == "Merge":
+            update: dict[str, Any] = {
+                f"permissions/disabledPermissions/{name}": True
+                for name in SUSPENDED_PERMISSIONS
+            }
+        else:
+            update = {
+                "permissions": {
+                    "@type": "Merge",
+                    "disabledPermissions": {
+                        name: True for name in SUSPENDED_PERMISSIONS
+                    },
+                }
+            }
+
+        result = await self._set(ACCOUNT, update={account_id: update})
+        _reject_refusals(result, update=account_id)
+        _confirm_updated(result, account_id)
         return True
 
     async def reactivate_account(
         self, address: str, password: str, *, expected_id: str | None = None
     ) -> bool:
-        """Rend un compte suspendu de nouveau utilisable avec un **mot de passe neuf**.
+        """Rend un compte suspendu de nouveau utilisable, **sans écraser** ses droits.
 
-        La suspension a révoqué l'ancien secret : la réactivation en pose un
-        nouveau, chiffré côté application. ``expected_id`` joue le même rôle de
-        preuve de propriété que ci-dessus (absent ou différent ⇒
-        `AccountConflict`). Renvoie `True` si un compte existait.
+        On **lève** les coupures posées par la suspension puis on réaffirme le mot
+        de passe **prévu** côté Pierre :
+
+        * compte en `Merge` ne portant **que** nos coupures ⇒ retour à `Inherit`
+          (l'état d'origine) ;
+        * compte en `Merge` portant d'**autres** permissions ⇒ on lève **nos**
+          entrées par **chemin** (`permissions/disabledPermissions/<nom>` = `null`)
+          : les autres permissions du compte sont **préservées** ;
+        * compte sans `Merge` ⇒ aucune coupure à lever, seul le mot de passe est
+          réaffirmé.
+
+        ``expected_id`` joue le même rôle de preuve de propriété que ci-dessus
+        (absent ou différent ⇒ `AccountConflict`). La levée de coupure et le mot de
+        passe n'agissent que si la **confirmation JMAP** de l'identifiant visé est
+        présente ; sinon `JMAPError(uncertain=True)` — la réactivation reste
+        **reprenable**. Renvoie `True` si un compte existait.
         """
         account = (await self.accounts()).get(address)
         if account is None:
             return False
         if expected_id is None or account.get("id") != expected_id:
             raise AccountConflict(address)
-        await self.set_password(account["id"], password)
+        account_id = account["id"]
+        permissions = account.get("permissions")
+
+        if _permissions_type(permissions) == "Merge":
+            disabled = dict(permissions.get("disabledPermissions") or {})
+            ours = [name for name in SUSPENDED_PERMISSIONS if name in disabled]
+            enabled = permissions.get("enabledPermissions") or {}
+            if ours:
+                if not enabled and set(disabled) <= set(SUSPENDED_PERMISSIONS):
+                    # Le bloc ne portait **que** nos coupures : on revient à
+                    # l'héritage d'origine, comme avant la suspension.
+                    update: dict[str, Any] = {"permissions": {"@type": "Inherit"}}
+                else:
+                    # Permissions personnalisées : on retire **nos** entrées par
+                    # chemin, en préservant toutes les autres.
+                    update = {
+                        f"permissions/disabledPermissions/{name}": None for name in ours
+                    }
+                result = await self._set(ACCOUNT, update={account_id: update})
+                _reject_refusals(result, update=account_id)
+                _confirm_updated(result, account_id)
+
+        # Mot de passe **prévu** par Pierre, réaffirmé : aucune donnée n'est touchée.
+        await self.set_password(account_id, password)
         return True
 
     async def remove_account(self, address: str, *, expected_id: str | None = None) -> bool:

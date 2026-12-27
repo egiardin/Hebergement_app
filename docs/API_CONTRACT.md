@@ -184,6 +184,30 @@ python3 -m fixtures admin   # services/api
 - **Un rejeu ne défait rien** : l'organisation et la boîte sont réutilisées (`ON CONFLICT DO NOTHING`), le rattachement de boîte est **non destructif** — une boîte retirée depuis Pierre le reste.
 - Le **même** login cumule alors deux usages **indépendants** : il **administre les clients** (`/api/admin/*`) **et** **consulte sa boîte Pierre** (jamais une boîte cliente : ses boîtes visibles se limitent à ses **rattachements explicites**). Une session d'assistance, elle, est **refusée** sur `/api/admin/*` (403).
 
+### Rapprochement des boîtes déjà en service (commande opérateur)
+
+La migration `007` laisse `stalwart_account_id` **vide** sur les boîtes créées **avant** elle (boîtes de fixture ou d'opérateur, `state = 'active'`). La **preuve de propriété** manque alors pour ces boîtes : une opération ultérieure qui exige de **prouver** que Pierre gère le compte distant (suspension, réactivation, suppression) les signalerait en **409**. Une commande opérateur **explicite**, **rejouable** et **vérifiable** la rétablit **sans rien détruire** :
+
+```
+python3 -m fixtures reconcile [--domain <domaine> | --org-id <id>] [--dry-run]
+```
+
+- **Preuve fiable — jamais la seule adresse** : la commande **déchiffre** le secret **déjà enregistré** (`credentials_encrypted`) et l'**essaie** sur Stalwart (`identify_account`, session JMAP + `primaryAccounts`) — le compte est **reconnu comme celui de Pierre** si **ce** secret l'ouvre, et alors seulement `stalwart_account_id` est posé. Une **adresse identique ne suffit pas**.
+- **Ambiguïté signalée, service préservé** : un compte **tiers** (le secret prévu ne l'ouvre pas) ou un secret **illisible** (clé absente/erronée) n'est **jamais** rattaché de force — la boîte est **listée « à traiter manuellement »** avec sa raison et **continue de fonctionner** (état et rattachements intacts).
+- **Aucun secret réécrit, aucun message touché** : la commande ne change **ni** le mot de passe Stalwart **ni** `credentials_encrypted`, et ne modifie **aucun** message, brouillon ni rattachement. Elle n'**écrit que la preuve**.
+- **Rejouable** : un second passage ne retraite plus les boîtes déjà rapprochées (`WHERE stalwart_account_id IS NULL`) et se contente de confirmer. `--dry-run` examine **sans écrire**.
+- **Périmètre** : `--domain <domaine>` (ou `--org-id <id>`) borne l'examen à une organisation ; sans option, **toutes** les boîtes sans preuve sont examinées. La logique vit dans le **service métier partagé** (`services/mailboxes.reconcile_mailboxes`), réutilisable par le futur MCP ; le **rejeu** des fixtures `pilot`/`mailboxes` applique **les mêmes garde-fous**.
+- **Panne circonscrite** : un échec de **lecture** Stalwart sur une boîte n'interrompt **pas** le lot — la boîte est signalée (« échec : … »), les autres continuent, et un **rejeu** la reprend. Rapport renvoyé : `{ "checked", "reconciled", "ambiguous", "dry_run" }` (aucun secret, aucun identifiant distant).
+
+### Reprise des opérations (état réel, identifiant prévu)
+
+Une opération qui **parle à Stalwart** peut ne pas recevoir sa réponse (timeout, arrêt, réponse perdue) : la base conserve alors un état **explicite** et **reprenable**, jamais un état incohérent.
+
+- **Prise en charge relue après réservation** : une opération **réclame** la boîte par un jeton unique (`op_token`) **puis relit son état** avant d'agir ; l'état lu (et non celui mémorisé avant l'attente du verrou) fait foi. Un **retour tardif** n'écrase **jamais** un état plus récent (compare-and-set strict).
+- **Création dont la confirmation s'est perdue** : le compte est **réellement créé** dans Stalwart mais l'API n'a pas reçu la réponse (état `failed`, réponse **502**). À la **relance**, le compte créé est **reconnu par une preuve vérifiable** (le **secret prévu** ouvre le compte → `stalwart_account_id` retrouvé), la **même réservation** et le **même identifiant chiffré** sont **réutilisés** : la boîte redevient `active` **sans intervention SQL manuelle** et **sans rester bloquée en 409**. Si la preuve **manque** (compte introuvable, tiers), l'état explicite est **conservé** et documenté.
+- **Suspension confirmée** : la coupure est **confirmée par JMAP** pour l'**ID visé** (champ `permissions` : `disabledPermissions` `authenticate`/`emailSend`/`emailReceive`). Dans `updated`, une entrée à **valeur `null` confirme** la modification (RFC 8620). Réponse **vide, ambiguë ou refusée** ⇒ état **`suspending`** (blocage Pierre **acquis**, coupure **reprenable**) ; la relance rappelle Stalwart **sans remettre la boîte en service**. La **réactivation** restaure les accès prévus **sans écraser** les autres permissions du compte.
+- **Suppression** : la **place et les rattachements** ne sont libérés **qu'après** destruction **confirmée** du compte distant (ou **absence vérifiée**). Sinon l'état est conservé (place non libérée) et la réponse est **502** — l'opération reste **reprenable**. Un **compte tiers préexistant n'est jamais détruit** (409).
+
 ## 5. Messagerie JMAP Multi-Comptes (Lot 3 — ChatGPT ; permissions & photo de signature — TRAE)
 Header ou paramètre obligatoire sur les routes boîte : `?mailbox_id=<id>` ou `?mailbox_id=all` (boîte unifiée).
 

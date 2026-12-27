@@ -10,12 +10,16 @@ place) et des accès directs Stalwart est vérifié séparément sur PostgreSQL 
 """
 from __future__ import annotations
 
+import asyncio
+import threading
+
 import pytest
 from cryptography.fernet import Fernet
 
 from app import access, deps
 from app.main import app as fastapi_app
 from app.security import create_access_token
+from app.services import mailboxes as service
 from app.services.stalwart_admin import AccountConflict
 
 FERNET_KEY = Fernet.generate_key()
@@ -37,6 +41,9 @@ class FakeProvisioner:
         self.reactivated: list[str] = []
         self.removed: list[str] = []
         self.fail = False
+        # Réponse **perdue** après une création **réellement exécutée** : le compte
+        # distant existe, mais l'API ne reçoit pas la réponse.
+        self.lose_create_response = False
 
     def seed(self, address, *, account_id=None):
         """Prépare un compte **déjà présent** dans Stalwart (compte tiers/préexistant)."""
@@ -63,7 +70,23 @@ class FakeProvisioner:
             current = f"id-{address}"
             self.accounts[address] = current
         self.created[address] = password
+        if self.lose_create_response:
+            # Le compte est bien créé côté Stalwart ; seule la **réponse** s'est perdue.
+            self.lose_create_response = False
+            raise RuntimeError("réponse perdue après création")
         return current
+
+    async def identify_account(self, address, password):
+        """Preuve **par le secret prévu** : le compte est le nôtre si ce secret l'ouvre.
+
+        Une **adresse identique ne suffit pas** : un secret différent (compte tiers)
+        ne reconnaît rien. Aucune écriture, rien n'est modifié.
+        """
+        if self.fail:
+            raise RuntimeError("Stalwart indisponible")
+        if self.accounts.get(address) is None:
+            return None
+        return self.accounts[address] if self.created.get(address) == password else None
 
     async def suspend_account(self, address, *, expected_id=None):
         if self.fail:
@@ -341,15 +364,144 @@ def test_suspend_failure_keeps_the_box_blocked_and_resumable(
     assert provisioner.suspended == ["contact@hotel-a.localhost"]
 
 
-def test_reactivate_uses_a_fresh_password(mail_client, admin_user, fake_repo, provisioner):
+def test_reactivation_reuses_the_secret_kept_by_pierre(mail_client, admin_user, fake_repo, provisioner):
+    """La réactivation **ne change pas** le secret conservé par Pierre.
+
+    La suspension n'efface plus l'identifiant chiffré : la réactivation réaffirme
+    **le même** secret, celui que Pierre détient — les données et les accès prévus
+    sont restaurés.
+    """
+    cipher = Fernet(FERNET_KEY)
+    address = "contact@hotel-a.localhost"
+    password = "secret-conserve-par-pierre"
+    row = fake_repo._find_mailbox(1)
+    row["stalwart_account_id"] = "id-contact"
+    row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    provisioner.accounts[address] = "id-contact"
+
     mail_client.post("/api/admin/organizations/1/mailboxes/1/suspend", headers=_header(admin_user))
     resp = mail_client.post(
         "/api/admin/organizations/1/mailboxes/1/reactivate", headers=_header(admin_user)
     )
     assert resp.status_code == 200
     assert resp.json()["state"] == "active"
-    assert provisioner.reactivated == ["contact@hotel-a.localhost"]
-    assert provisioner.created["contact@hotel-a.localhost"]
+    assert provisioner.reactivated == [address]
+    # Le mot de passe posé dans Stalwart est **exactement** celui que Pierre détient.
+    assert provisioner.created[address] == password
+    stored = cipher.decrypt(fake_repo.get_mailbox(1)["credentials_encrypted"].encode()).decode()
+    assert stored == password
+
+
+# --- Concurrence : sérialisation des mutations d'une même boîte ------------
+
+def _run_concurrently(attempts):
+    """Exécute `attempts` (fonctions sans argument) **en parallèle**, départ synchronisé.
+
+    Chaque tentative tourne dans son **propre fil** (et sa propre boucle asyncio) :
+    c'est la condition pour éprouver le **verrou par boîte** qui sérialise les
+    mutations entre appelants (même depuis deux processus API).
+    """
+    barrier = threading.Barrier(len(attempts))
+    outcomes: list = []
+    errors: list[BaseException] = []
+
+    def runner(fn):
+        barrier.wait()  # départ synchronisé : course réelle sur la boîte
+        try:
+            outcomes.append(fn())
+        except BaseException as exc:  # noqa: BLE001 - signalé pour diagnostic
+            errors.append(exc)
+
+    threads = [threading.Thread(target=runner, args=(fn,)) for fn in attempts]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return outcomes, errors
+
+
+def test_two_concurrent_reactivations_leave_an_accessible_box(
+    mail_client, admin_user, fake_repo, provisioner
+):
+    """Deux réactivations **concurrentes** : la boîte finit `active`, accessible, secret conservé.
+
+    Le verrou par boîte **sérialise** les deux : la seconde relit un état déjà
+    `active` et devient une lecture. Aucune n'écrase le compte Stalwart en parallèle.
+    """
+    cipher = Fernet(FERNET_KEY)
+    address = "contact@hotel-a.localhost"
+    password = "secret-conserve-par-pierre"
+    row = fake_repo._find_mailbox(1)
+    row["state"] = "suspended"
+    row["stalwart_account_id"] = "id-contact"
+    row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    provisioner.accounts[address] = "id-contact"
+    provisioner.created[address] = password
+
+    def reactivate():
+        return asyncio.run(
+            service.reactivate_mailbox(fake_repo, provisioner, cipher, admin_user, 1)
+        )["state"]
+
+    outcomes, errors = _run_concurrently([reactivate, reactivate])
+
+    assert errors == []
+    assert outcomes == ["active", "active"]  # les deux rendent un état cohérent
+    assert fake_repo.get_mailbox(1)["state"] == "active"
+    stored = cipher.decrypt(fake_repo.get_mailbox(1)["credentials_encrypted"].encode()).decode()
+    assert stored == password                    # le secret de Pierre est conservé
+    assert provisioner.created[address] == password  # et reste celui de Stalwart
+
+
+def test_concurrent_delete_and_reactivation_stay_consistent(
+    mail_client, admin_user, fake_repo, provisioner
+):
+    """Suppression **concurrente** avec une réactivation : jamais d'état incohérent.
+
+    Selon l'ordre, la suppression ou la réactivation gagne — mais la place et le
+    compte distant restent toujours **cohérents** : une boîte absente localement a
+    bien son compte distant retiré ; une boîte présente n'a **pas** été supprimée.
+    """
+    cipher = Fernet(FERNET_KEY)
+    address = "contact@hotel-a.localhost"
+    password = "secret-conserve-par-pierre"
+    row = fake_repo._find_mailbox(1)
+    row["state"] = "suspended"
+    row["stalwart_account_id"] = "id-contact"
+    row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    provisioner.accounts[address] = "id-contact"
+
+    def delete():
+        try:
+            asyncio.run(
+                service.delete_mailbox(fake_repo, provisioner, admin_user, 1, confirm=True)
+            )
+            return "deleted"
+        except service.MailboxError as exc:
+            return f"delete:{exc.status}"
+
+    def reactivate():
+        try:
+            asyncio.run(
+                service.reactivate_mailbox(fake_repo, provisioner, cipher, admin_user, 1)
+            )
+            return "reactivated"
+        except service.MailboxError as exc:
+            return f"reactivate:{exc.status}"
+
+    outcomes, errors = _run_concurrently([delete, reactivate])
+
+    assert errors == []
+    final = fake_repo.get_mailbox(1)
+    if final is None:
+        # La suppression a gagné : le compte distant est bien retiré (place libérée).
+        assert address in provisioner.removed
+        assert address not in provisioner.accounts
+    else:
+        # La réactivation a gagné : la boîte est active et **pas** supprimée.
+        assert final["state"] == "active"
+        assert address not in provisioner.removed
+        assert address in provisioner.accounts
 
 
 def test_reactivation_allowed_even_below_usage(mail_client, admin_user, fake_repo):
@@ -502,6 +654,160 @@ def test_create_refuses_a_foreign_account_without_touching_it(
     assert fake_repo.get_mailbox_by_address("news@hotel-a.localhost")["state"] == "failed"
     assert provisioner.accounts["news@hotel-a.localhost"] == "compte-tiers"
     assert "news@hotel-a.localhost" not in provisioner.created
+
+
+def test_create_with_lost_confirmation_is_recovered_with_the_same_secret(
+    mail_client, admin_user, fake_repo, provisioner
+):
+    """Stalwart crée le compte mais l'API ne reçoit **pas** la réponse.
+
+    À la reprise, Pierre **reconnaît** le compte créé par cette opération grâce au
+    **secret prévu** (preuve vérifiable) : la boîte redevient `active` **sans
+    intervention SQL manuelle**, avec le **même** secret prévu — et sans rester
+    bloquée en 409.
+    """
+    cipher = Fernet(FERNET_KEY)
+    provisioner.lose_create_response = True
+    failed = mail_client.post(
+        "/api/admin/organizations/1/mailboxes",
+        json={"local_part": "news"},
+        headers=_header(admin_user),
+    )
+    assert failed.status_code == 502
+    row = fake_repo.get_mailbox_by_address("news@hotel-a.localhost")
+    assert row["state"] == "failed"
+    intended = cipher.decrypt(row["credentials_encrypted"].encode()).decode()
+    # Le compte existe bel et bien sur le serveur (création exécutée, réponse perdue).
+    assert provisioner.accounts["news@hotel-a.localhost"] == "id-news@hotel-a.localhost"
+    assert provisioner.created["news@hotel-a.localhost"] == intended
+
+    # Reprise : le compte est **reconnu par le secret prévu** (aucun nouveau secret).
+    retried = mail_client.post(
+        "/api/admin/organizations/1/mailboxes",
+        json={"local_part": "news"},
+        headers=_header(admin_user),
+    )
+    assert retried.status_code == 201
+    assert retried.json()["id"] == row["id"]      # même réservation
+    assert retried.json()["state"] == "active"
+    stored = fake_repo.get_mailbox_by_address("news@hotel-a.localhost")
+    assert cipher.decrypt(stored["credentials_encrypted"].encode()).decode() == intended
+    assert provisioner.created["news@hotel-a.localhost"] == intended
+
+
+# --- Rapprochement des boîtes déjà en service (migration 007) ---------------
+# Cible l'organisation 2 (sans boîte) pour isoler le rapprochement des boîtes
+# déjà posées par la fixture sur l'organisation 1.
+
+def _legacy_mailbox(fake_repo, *, mailbox_id, address, token, org_id=2):
+    """Boîte **en service avant** la migration 007 : secret posé, preuve absente."""
+    box = {
+        "id": mailbox_id,
+        "org_id": org_id,
+        "address": address,
+        "display_name": address.split("@")[0],
+        "state": "active",
+        "created_at": None,
+        "provisioned_at": None,
+        "suspended_at": None,
+        "last_error": None,
+        "stalwart_account_id": None,
+        "op_token": "",
+        "credentials_encrypted": token,
+    }
+    fake_repo.org_mailboxes.setdefault(org_id, []).append(box)
+    return box
+
+
+def test_reconcile_records_the_proof_and_preserves_everything_else(fake_repo, provisioner):
+    """Preuve **prouvée par le secret prévu** : l'identifiant est enregistré, rien d'autre.
+
+    Le rapprochement ne réinitialise **aucun** secret et ne touche ni l'état, ni les
+    messages, ni les rattachements : la seule écriture est `stalwart_account_id`.
+    """
+    cipher = Fernet(FERNET_KEY)
+    password = "secret-prevu"
+    token = cipher.encrypt(password.encode()).decode()
+    _legacy_mailbox(fake_repo, mailbox_id=77, address="ancienne@resto-b.localhost", token=token)
+    provisioner.accounts["ancienne@resto-b.localhost"] = "id-ancienne"
+    provisioner.created["ancienne@resto-b.localhost"] = password
+
+    report = asyncio.run(service.reconcile_mailboxes(fake_repo, provisioner, cipher, org_id=2))
+
+    assert report["checked"] == 1
+    assert report["ambiguous"] == []
+    assert report["reconciled"] == [
+        {
+            "id": 77,
+            "address": "ancienne@resto-b.localhost",
+            "org_id": 2,
+            "stalwart_account_id": "id-ancienne",
+        }
+    ]
+    stored = fake_repo.get_mailbox(77)
+    assert stored["stalwart_account_id"] == "id-ancienne"
+    assert stored["credentials_encrypted"] == token  # aucun secret réinitialisé
+
+    # **Rejouable** : un second passage ne retrouve plus la boîte.
+    again = asyncio.run(service.reconcile_mailboxes(fake_repo, provisioner, cipher, org_id=2))
+    assert again["checked"] == 0
+
+
+def test_reconcile_signals_an_unproven_account_without_touching_it(fake_repo, provisioner):
+    """Secret différent du compte distant (compte tiers) : **ambigu**, rien écrit.
+
+    Une **adresse identique ne suffit pas** : le compte est **laissé en l'état** et
+    **signalé** — la boîte continue de fonctionner.
+    """
+    cipher = Fernet(FERNET_KEY)
+    token = cipher.encrypt(b"secret-prevu").decode()
+    _legacy_mailbox(fake_repo, mailbox_id=78, address="tiers@resto-b.localhost", token=token)
+    # Le compte distant existe mais est ouvert par **un autre** secret.
+    provisioner.accounts["tiers@resto-b.localhost"] = "compte-tiers"
+    provisioner.created["tiers@resto-b.localhost"] = "un-autre-secret"
+
+    report = asyncio.run(service.reconcile_mailboxes(fake_repo, provisioner, cipher, org_id=2))
+
+    assert report["reconciled"] == []
+    assert len(report["ambiguous"]) == 1
+    assert report["ambiguous"][0]["id"] == 78
+    assert report["ambiguous"][0]["reason"]
+    assert fake_repo.get_mailbox(78)["stalwart_account_id"] is None
+    assert provisioner.accounts["tiers@resto-b.localhost"] == "compte-tiers"
+
+
+def test_reconcile_circumscribes_a_stalwart_read_failure(fake_repo, provisioner):
+    """Panne de lecture Stalwart : **circonscrite** à chaque boîte, sans interruption."""
+    cipher = Fernet(FERNET_KEY)
+    token = cipher.encrypt(b"secret-prevu").decode()
+    _legacy_mailbox(fake_repo, mailbox_id=79, address="panne@resto-b.localhost", token=token)
+    _legacy_mailbox(fake_repo, mailbox_id=80, address="ok@resto-b.localhost", token=token)
+    provisioner.fail = True  # toute lecture échoue
+
+    report = asyncio.run(service.reconcile_mailboxes(fake_repo, provisioner, cipher, org_id=2))
+
+    assert report["checked"] == 2
+    assert report["reconciled"] == []
+    assert len(report["ambiguous"]) == 2
+    assert all("échec" in entry["reason"] for entry in report["ambiguous"])
+
+
+def test_reconcile_dry_run_writes_nothing(fake_repo, provisioner):
+    """`dry_run=True` rend le rapport de ce qui **serait** fait, sans écrire."""
+    cipher = Fernet(FERNET_KEY)
+    password = "secret-prevu"
+    token = cipher.encrypt(password.encode()).decode()
+    _legacy_mailbox(fake_repo, mailbox_id=81, address="simul@resto-b.localhost", token=token)
+    provisioner.accounts["simul@resto-b.localhost"] = "id-simul"
+    provisioner.created["simul@resto-b.localhost"] = password
+
+    report = asyncio.run(
+        service.reconcile_mailboxes(fake_repo, provisioner, cipher, org_id=2, dry_run=True)
+    )
+
+    assert report["dry_run"] is True
+    assert len(report["reconciled"]) == 1
+    assert fake_repo.get_mailbox(81)["stalwart_account_id"] is None  # aucune écriture
 
 
 def test_suspend_refuses_a_foreign_account(mail_client, admin_user, fake_repo, provisioner):

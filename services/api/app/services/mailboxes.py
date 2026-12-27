@@ -37,14 +37,28 @@ possible) → ``suspended`` (suspension **confirmée**) ; ``failed``
 ------------------------------------------------------------------------------
 Concurrence et retours tardifs
 ------------------------------------------------------------------------------
-Chaque opération pose un **jeton d'opération** (`mailboxes.op_token`, migration
-007) et n'applique ses écritures que si ce jeton est **encore le sien**
-(compare-and-set). Un **retour tardif** d'une opération plus ancienne — réponse
+Chaque opération sur une boîte **existante** prend un **verrou par boîte**
+(`PgRepo.mailbox_guard`, verrou consultatif PostgreSQL) qui **sérialise** les
+mutations d'une même boîte **entre processus API** : le temps de l'appel Stalwart,
+une seconde mutation de la même boîte **attend** au lieu d'atteindre le serveur en
+parallèle. L'état est **relu sous le verrou** avant toute écriture.
+
+En complément, chaque opération pose un **jeton d'opération**
+(`mailboxes.op_token`, migration 007) par **compare-and-set strict** : le jeton
+courant doit encore être celui lu, sinon l'opération n'est **pas** prise en charge
+(un seul appelant réussit). Une écriture n'est appliquée que si le jeton est
+**encore le sien** : un **retour tardif** d'une opération plus ancienne — réponse
 Stalwart arrivée après qu'une autre opération a pris la main — est donc **sans
-effet** : il ne peut pas écraser un état plus récent. La **preuve de propriété**
-(`stalwart_account_id`) est vérifiée contre le compte distant **avant** toute
-modification : un compte Stalwart que Pierre ne peut pas prouver gérer n'est
-**jamais** modifié (ni identifiants, ni messages) — la réponse est un **409**.
+effet**. La **preuve de propriété** (`stalwart_account_id`) est vérifiée contre le
+compte distant **avant** toute modification : un compte Stalwart que Pierre ne peut
+pas prouver gérer n'est **jamais** modifié (ni identifiants, ni messages) — la
+réponse est un **409**.
+
+Après un **timeout**, un **arrêt du processus** ou une réponse perdue, la
+réservation locale est **conservée** (`provisioning`/`failed`/`suspending`) et le
+secret **prévu** reste chiffré en base : une **relance** de la même opération
+reprend son état, **réutilise le même identifiant chiffré**, et réaffirme le même
+secret dans Stalwart — aucune intervention SQL manuelle n'est nécessaire.
 
 ------------------------------------------------------------------------------
 Erreurs
@@ -111,6 +125,12 @@ DELETE_IMPACT = (
     "La boîte est retirée du serveur de messagerie : ses messages, brouillons et "
     "rattachements sont définitivement perdus. Les personnes qui y avaient accès "
     "ne la voient plus. Cette action est irréversible."
+)
+
+# Message d'un conflit d'opération : une autre mutation de la même boîte a pris la
+# main entre la lecture et la pose du jeton (compare-and-set).
+OPERATION_BUSY = (
+    "La boîte a changé depuis le début de l'opération ; recharge et réessaie."
 )
 
 
@@ -294,6 +314,23 @@ def _intended_password(cipher, stored: str | None) -> tuple[str, str]:
     return password, _encrypt(cipher, password)
 
 
+async def _recover_account(
+    provisioner, address: str, password: str, expected_id: str | None
+) -> str | None:
+    """Reconnaît un compte créé par une opération **dont la réponse s'est perdue**.
+
+    Preuve **par le secret prévu** (voir `StalwartAdmin.identify_account`) : une
+    adresse identique **ne suffit pas**, on exige que l'authentification avec le
+    mot de passe **prévu** pour cette boîte ouvre bien un compte, et on rend son
+    identifiant. Un compte **tiers** (autre mot de passe) n'est donc **jamais**
+    reconnu. Si la base porte déjà un identifiant (`expected_id` fourni), il n'y a
+    rien à récupérer : le compte distant qui ne correspond pas n'est pas le nôtre.
+    """
+    if expected_id is not None:
+        return None
+    return await provisioner.identify_account(address, password)
+
+
 async def _provision(
     repo, provisioner, cipher, actor: dict, mailbox_id: int, *, op_token: str
 ) -> dict:
@@ -321,28 +358,36 @@ async def _provision(
         return mailbox_json(mailbox)
 
     password, _encrypted = _intended_password(cipher, mailbox.get("credentials_encrypted"))
+    expected_id = mailbox.get("stalwart_account_id")
     try:
         account_id = await provisioner.ensure_account(
             mailbox["address"],
             password,
             description=(mailbox.get("display_name") or None),
             reset_password=True,
-            expected_id=mailbox.get("stalwart_account_id"),
+            expected_id=expected_id,
         )
     except AccountConflict:
-        # Compte distant non maîtrisé : on **ne touche à rien** — état explicite,
-        # aucune écriture du compte tiers.
-        repo.set_mailbox_state(
-            mailbox_id,
-            FAILED,
-            op_token=op_token,
-            last_error="Adresse déjà présente sur le serveur et non gérée par Pierre.",
+        # Compte distant présent mais **non** reconnu par la preuve enregistrée.
+        # C'est peut-être le compte créé par une opération **dont la réponse s'est
+        # perdue** : on le reconnaît par le **secret prévu** (une adresse identique
+        # ne suffit pas). Sans preuve, rien n'est touché : état explicite, 409.
+        recovered = await _recover_account(
+            provisioner, mailbox["address"], password, expected_id
         )
-        raise MailboxError(
-            409,
-            "Cette adresse existe déjà sur le serveur de messagerie et n'est pas gérée "
-            "par Pierre : elle n'a pas été modifiée.",
-        )
+        if recovered is None:
+            repo.set_mailbox_state(
+                mailbox_id,
+                FAILED,
+                op_token=op_token,
+                last_error="Adresse déjà présente sur le serveur et non gérée par Pierre.",
+            )
+            raise MailboxError(
+                409,
+                "Cette adresse existe déjà sur le serveur de messagerie et n'est pas gérée "
+                "par Pierre : elle n'a pas été modifiée.",
+            )
+        account_id = recovered
     except Exception as exc:  # échec ou réponse tardive : état explicite, reprenable
         repo.set_mailbox_state(mailbox_id, FAILED, op_token=op_token, last_error=str(exc)[:300])
         raise MailboxError(
@@ -423,7 +468,10 @@ async def create_mailbox(
             cipher, existing.get("credentials_encrypted")
         )
         claimed = repo.claim_mailbox_operation(
-            existing["id"], op_token=op_token, credentials_encrypted=credentials_encrypted
+            existing["id"],
+            op_token=op_token,
+            expected_token=existing.get("op_token"),
+            credentials_encrypted=credentials_encrypted,
         )
         if claimed is None:
             raise MailboxError(409, "Cette adresse est déjà utilisée.")
@@ -435,7 +483,12 @@ async def create_mailbox(
             409, "Cet établissement est archivé : réactive-le avant de créer une boîte."
         )
 
-    return await _provision(repo, provisioner, cipher, actor, mailbox_id, op_token=op_token)
+    # Verrou par boîte : la création/réaffirmation du compte Stalwart ne peut pas
+    # croiser une autre mutation de la même boîte (y compris d'un autre processus).
+    with repo.mailbox_guard(mailbox_id):
+        return await _provision(
+            repo, provisioner, cipher, actor, mailbox_id, op_token=op_token
+        )
 
 
 async def suspend_mailbox(repo, provisioner, actor: dict, mailbox_id: int, *, org_id=None) -> dict:
@@ -444,136 +497,142 @@ async def suspend_mailbox(repo, provisioner, actor: dict, mailbox_id: int, *, or
     La boîte est d'abord basculée dans l'état ``suspending`` (**source de vérité**
     côté Pierre) : la consultation, l'envoi et la réception sont coupés
     **immédiatement**, y compris pour une session déjà ouverte. On coupe ensuite
-    les **accès directs Stalwart** (mot de passe révoqué) et l'on confirme par
-    ``suspended`` **seulement** si l'opération a réussi.
+    les **accès Stalwart** (permissions `authenticate`/`emailReceive`/`emailSend`
+    désactivées) et l'on confirme par ``suspended`` **seulement** si Stalwart a
+    confirmé la modification de l'identifiant visé.
 
-    Si la coupure Stalwart échoue ou n'est pas confirmée, l'état reste
-    ``suspending`` : la coupure est **reprenable** (une relance rappelle
+    Si la coupure Stalwart échoue, est refusée ou **n'est pas confirmée**, l'état
+    reste ``suspending`` : la coupure est **reprenable** (une relance rappelle
     réellement Stalwart) sans jamais remettre la boîte en service.
 
-    Idempotent : une boîte déjà ``suspended`` est rendue telle quelle.
+    La mutation entière est prise sous le **verrou par boîte** : deux suspensions
+    concurrentes (même depuis deux processus API) ne peuvent pas atteindre Stalwart
+    en parallèle ; la seconde, une fois le verrou obtenu, relit un état déjà
+    ``suspended`` et devient une simple lecture. Idempotent : une boîte déjà
+    ``suspended`` est rendue telle quelle.
     Erreurs : 403, 404, 409 (compte non maîtrisé), 502 (coupure non confirmée).
     """
-    mailbox = _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
-    if (mailbox.get("state") or ACTIVE) == SUSPENDED:
-        return mailbox_json(mailbox)
-
-    # Nouvelle opération : jeton neuf ⇒ tout retour tardif antérieur est neutralisé.
-    claimed = repo.claim_mailbox_operation(mailbox_id, op_token=_new_op_token())
-    if claimed is None:
-        current = repo.get_mailbox(mailbox_id)
-        if current is None:
+    _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
+    with repo.mailbox_guard(mailbox_id):
+        # Relecture **sous verrou** : l'état a pu changer avant l'acquisition.
+        mailbox = repo.get_mailbox(mailbox_id)
+        if mailbox is None:
             raise MailboxError(404, "Boîte introuvable.")
-        return mailbox_json(current)
-    op_token = claimed["op_token"]
-    address = claimed["address"]
+        if (mailbox.get("state") or ACTIVE) == SUSPENDED:
+            return mailbox_json(mailbox)
 
-    # 1) Blocage **immédiat** côté Pierre : l'état n'est plus `active`, donc
-    #    consultation, envoi et réception sont coupés — y compris session ouverte.
-    pending = repo.set_mailbox_state(mailbox_id, SUSPENDING, op_token=op_token)
-    if pending is None:
-        return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
+        # Nouvelle opération : jeton neuf (compare-and-set strict) ⇒ un seul
+        # appelant la prend en charge, tout retour tardif antérieur est neutralisé.
+        claimed = repo.claim_mailbox_operation(
+            mailbox_id, op_token=_new_op_token(), expected_token=mailbox.get("op_token")
+        )
+        if claimed is None:
+            raise MailboxError(409, OPERATION_BUSY)
+        op_token = claimed["op_token"]
+        address = claimed["address"]
 
-    # 2) Coupure des **accès directs** Stalwart, avec preuve de propriété.
-    try:
-        await provisioner.suspend_account(
-            address, expected_id=mailbox.get("stalwart_account_id")
-        )
-    except AccountConflict:
-        repo.set_mailbox_state(
-            mailbox_id,
-            SUSPENDING,
-            op_token=op_token,
-            last_error="Compte du serveur non reconnu comme géré par Pierre.",
-        )
-        raise MailboxError(
-            409,
-            "Le compte trouvé sur le serveur de messagerie n'est pas géré par Pierre : "
-            "il n'a pas été coupé. La boîte reste bloquée côté Pierre.",
-        )
-    except Exception as exc:
-        # Coupure Stalwart **non confirmée** : la boîte reste `suspending`
-        # (accès déjà bloqué côté Pierre, jamais remise en service) et le motif
-        # est conservé pour une relance.
-        repo.set_mailbox_state(
-            mailbox_id, SUSPENDING, op_token=op_token, last_error=str(exc)[:300]
-        )
-        raise MailboxError(
-            502,
-            "La coupure du compte de messagerie n'a pas pu être confirmée ; la boîte "
-            "reste bloquée et la coupure peut être relancée.",
-        )
+        # 1) Blocage **immédiat** côté Pierre : l'état n'est plus `active`, donc
+        #    consultation, envoi et réception sont coupés — y compris session ouverte.
+        pending = repo.set_mailbox_state(mailbox_id, SUSPENDING, op_token=op_token)
+        if pending is None:
+            return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
 
-    # 3) Confirmation : suspension effective (état + date), sous le même jeton.
-    updated = repo.set_mailbox_state(mailbox_id, SUSPENDED, op_token=op_token)
-    if updated is None:
-        return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
-    _log(repo, actor, updated.get("org_id"), "mailbox_suspended", updated["address"])
-    return mailbox_json(updated)
+        # 2) Coupure des **accès** Stalwart, avec preuve de propriété.
+        try:
+            await provisioner.suspend_account(
+                address, expected_id=claimed.get("stalwart_account_id")
+            )
+        except AccountConflict:
+            repo.set_mailbox_state(
+                mailbox_id,
+                SUSPENDING,
+                op_token=op_token,
+                last_error="Compte du serveur non reconnu comme géré par Pierre.",
+            )
+            raise MailboxError(
+                409,
+                "Le compte trouvé sur le serveur de messagerie n'est pas géré par Pierre : "
+                "il n'a pas été coupé. La boîte reste bloquée côté Pierre.",
+            )
+        except Exception as exc:
+            # Coupure Stalwart **non confirmée** (refus, réponse vide, ambiguë ou
+            # perdue) : la boîte reste `suspending` (accès déjà bloqué côté Pierre,
+            # jamais remise en service) et le motif est conservé pour une relance.
+            repo.set_mailbox_state(
+                mailbox_id, SUSPENDING, op_token=op_token, last_error=str(exc)[:300]
+            )
+            raise MailboxError(
+                502,
+                "La coupure du compte de messagerie n'a pas pu être confirmée ; la boîte "
+                "reste bloquée et la coupure peut être relancée.",
+            )
+
+        # 3) Confirmation : suspension effective (état + date), sous le même jeton.
+        updated = repo.set_mailbox_state(mailbox_id, SUSPENDED, op_token=op_token)
+        if updated is None:
+            return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
+        _log(repo, actor, updated.get("org_id"), "mailbox_suspended", updated["address"])
+        return mailbox_json(updated)
 
 
 async def reactivate_mailbox(
     repo, provisioner, cipher, actor: dict, mailbox_id: int, *, org_id=None
 ) -> dict:
-    """Réactive une boîte (suspendue, en échec ou en cours) avec un **mot de passe neuf**.
+    """Réactive une boîte (suspendue, en échec ou en cours) avec le **secret prévu**.
 
     Reprend l'opération **là où elle s'est arrêtée** :
 
-    * ``suspended``/``suspending`` : la coupure est levée (mot de passe neuf) ;
-      messages et brouillons sont **conservés** ;
+    * ``suspended``/``suspending`` : la **coupure est levée** (permissions
+      Stalwart restaurées, autres permissions préservées) et le mot de passe
+      **conservé par Pierre** est réaffirmé ; messages et brouillons restent
+      **intacts** ;
     * ``failed``/``provisioning`` : on repart du **même** point que la création,
-      en **réutilisant** l'identifiant chiffré prévu pour l'opération.
+      en **réutilisant** l'identifiant chiffré prévu pour l'opération (aucun
+      nouveau secret : une relance reprend le secret prévu).
 
     La **preuve de propriété** (`stalwart_account_id`) est vérifiée avant toute
     modification : un compte Stalwart non maîtrisé donne un **409** sans être
-    touché. La confirmation (identifiants + état) est rattachée au jeton
-    d'opération : un **retour tardif** ne peut pas écraser un état plus récent.
+    touché. Si la base ne porte pas encore d'identifiant mais que le **secret
+    prévu** ouvre un compte (création dont la réponse s'est perdue), le compte est
+    **reconnu** par cette preuve et rattaché. La confirmation (identifiants + état)
+    est rattachée au jeton d'opération : un **retour tardif** ne peut pas écraser
+    un état plus récent.
+
+    Toute la mutation est prise sous le **verrou par boîte** : deux réactivations
+    concurrentes (même depuis deux processus API) n'atteignent pas Stalwart en
+    parallèle ; la seconde relit un état déjà ``active`` et devient une lecture.
 
     Une boîte déjà ``active`` est rendue telle quelle (idempotent). La
     réactivation d'une boîte **déjà comptée** reste possible même si le quota a
     été abaissé sous l'usage courant. Erreurs : 403, 404, 409, 502.
     """
-    mailbox = _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
-    state = mailbox.get("state") or ACTIVE
-    if state == ACTIVE:
-        return mailbox_json(mailbox)
-
-    claimed = repo.claim_mailbox_operation(mailbox_id, op_token=_new_op_token())
-    if claimed is None:
-        current = repo.get_mailbox(mailbox_id)
-        if current is None:
+    _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
+    with repo.mailbox_guard(mailbox_id):
+        mailbox = repo.get_mailbox(mailbox_id)
+        if mailbox is None:
             raise MailboxError(404, "Boîte introuvable.")
-        return mailbox_json(current)
-    op_token = claimed["op_token"]
-    address = claimed["address"]
-    expected_id = claimed.get("stalwart_account_id")
+        state = mailbox.get("state") or ACTIVE
+        if state == ACTIVE:
+            return mailbox_json(mailbox)
 
-    # Reprise d'un provisionnement : **même** identifiant chiffré prévu.
-    # Réactivation d'une suspension : mot de passe **neuf**.
-    if state in RESUMABLE_STATES:
+        claimed = repo.claim_mailbox_operation(
+            mailbox_id, op_token=_new_op_token(), expected_token=mailbox.get("op_token")
+        )
+        if claimed is None:
+            raise MailboxError(409, OPERATION_BUSY)
+        op_token = claimed["op_token"]
+        address = claimed["address"]
+        expected_id = claimed.get("stalwart_account_id")
+
+        # **Même** identifiant chiffré prévu pour l'opération : la reprise comme la
+        # réactivation réutilisent le secret conservé par Pierre (la suspension ne
+        # l'efface plus).
         password, credentials_encrypted = _intended_password(
             cipher, claimed.get("credentials_encrypted")
         )
-    else:
-        password = _new_password()
-        credentials_encrypted = _encrypt(cipher, password)
 
-    try:
-        if state in RESUMABLE_STATES:
-            account_id = await provisioner.ensure_account(
-                address,
-                password,
-                description=(claimed.get("display_name") or None),
-                reset_password=True,
-                expected_id=expected_id,
-            )
-        else:
-            restored = await provisioner.reactivate_account(
-                address, password, expected_id=expected_id
-            )
-            if not restored:
-                # Compte absent (anomalie) : on le recrée plutôt que de laisser
-                # une boîte « active » sans compte.
+        try:
+            if state in RESUMABLE_STATES:
                 account_id = await provisioner.ensure_account(
                     address,
                     password,
@@ -582,37 +641,57 @@ async def reactivate_mailbox(
                     expected_id=expected_id,
                 )
             else:
-                account_id = expected_id
-    except AccountConflict:
-        repo.set_mailbox_state(
-            mailbox_id,
-            FAILED,
-            op_token=op_token,
-            last_error="Compte du serveur non reconnu comme géré par Pierre.",
-        )
-        raise MailboxError(
-            409,
-            "Le compte trouvé sur le serveur de messagerie n'est pas géré par Pierre : "
-            "il n'a pas été modifié.",
-        )
-    except Exception as exc:
-        repo.set_mailbox_state(mailbox_id, state, op_token=op_token, last_error=str(exc)[:300])
-        raise MailboxError(502, "La réactivation a échoué ; réessaie.")
+                restored = await provisioner.reactivate_account(
+                    address, password, expected_id=expected_id
+                )
+                if restored:
+                    account_id = expected_id
+                else:
+                    # Compte absent (anomalie) : on le recrée plutôt que de laisser
+                    # une boîte « active » sans compte.
+                    account_id = await provisioner.ensure_account(
+                        address,
+                        password,
+                        description=(claimed.get("display_name") or None),
+                        reset_password=True,
+                        expected_id=expected_id,
+                    )
+        except AccountConflict:
+            # Preuve enregistrée absente/incohérente : le compte distant est
+            # peut-être celui d'une création dont la réponse s'est perdue — on le
+            # reconnaît par le **secret prévu** (une adresse identique ne suffit pas).
+            recovered = await _recover_account(provisioner, address, password, expected_id)
+            if recovered is None:
+                repo.set_mailbox_state(
+                    mailbox_id,
+                    FAILED,
+                    op_token=op_token,
+                    last_error="Compte du serveur non reconnu comme géré par Pierre.",
+                )
+                raise MailboxError(
+                    409,
+                    "Le compte trouvé sur le serveur de messagerie n'est pas géré par Pierre : "
+                    "il n'a pas été modifié.",
+                )
+            account_id = recovered
+        except Exception as exc:
+            repo.set_mailbox_state(mailbox_id, state, op_token=op_token, last_error=str(exc)[:300])
+            raise MailboxError(502, "La réactivation a échoué ; réessaie.")
 
-    # Confirmation rattachée au jeton : identifiants neufs puis état `active`.
-    written = repo.set_mailbox_credentials(
-        mailbox_id,
-        credentials_encrypted=credentials_encrypted,
-        op_token=op_token,
-        stalwart_account_id=account_id,
-    )
-    if written is None:
-        return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
-    updated = repo.set_mailbox_state(mailbox_id, ACTIVE, op_token=op_token)
-    if updated is None:
-        return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
-    _log(repo, actor, updated.get("org_id"), "mailbox_reactivated", updated["address"])
-    return mailbox_json(updated)
+        # Confirmation rattachée au jeton : identifiants (secret prévu) puis état `active`.
+        written = repo.set_mailbox_credentials(
+            mailbox_id,
+            credentials_encrypted=credentials_encrypted,
+            op_token=op_token,
+            stalwart_account_id=account_id,
+        )
+        if written is None:
+            return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
+        updated = repo.set_mailbox_state(mailbox_id, ACTIVE, op_token=op_token)
+        if updated is None:
+            return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
+        _log(repo, actor, updated.get("org_id"), "mailbox_reactivated", updated["address"])
+        return mailbox_json(updated)
 
 
 async def delete_mailbox(
@@ -636,51 +715,54 @@ async def delete_mailbox(
     """
     if not confirm:
         raise MailboxError(422, "La suppression exige une confirmation explicite.")
-    mailbox = _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
+    _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
 
-    claimed = repo.claim_mailbox_operation(mailbox_id, op_token=_new_op_token())
-    if claimed is None:
-        raise MailboxError(
-            409, "La boîte a changé depuis le début de l'opération ; recharge et réessaie."
-        )
-    op_token = claimed["op_token"]
-    address = claimed["address"]
+    with repo.mailbox_guard(mailbox_id):
+        mailbox = repo.get_mailbox(mailbox_id)
+        if mailbox is None:
+            raise MailboxError(404, "Boîte introuvable.")
 
-    try:
-        await provisioner.remove_account(
-            address, expected_id=claimed.get("stalwart_account_id")
+        claimed = repo.claim_mailbox_operation(
+            mailbox_id, op_token=_new_op_token(), expected_token=mailbox.get("op_token")
         )
-    except AccountConflict:
-        raise MailboxError(
-            409,
-            "Le compte trouvé sur le serveur de messagerie n'est pas géré par Pierre : "
-            "il n'a pas été supprimé.",
-        )
-    except Exception as exc:
-        # Destruction **non confirmée** : on **conserve** la réservation et les
-        # rattachements (place non libérée) ; l'opération reste reprenable.
-        repo.set_mailbox_state(
-            mailbox_id, claimed.get("state") or ACTIVE, op_token=op_token, last_error=str(exc)[:300]
-        )
-        raise MailboxError(
-            502,
-            "La suppression du compte de messagerie n'a pas pu être confirmée ; la boîte "
-            "est conservée et peut être relancée.",
-        )
+        if claimed is None:
+            raise MailboxError(409, OPERATION_BUSY)
+        op_token = claimed["op_token"]
+        address = claimed["address"]
 
-    removed = repo.delete_mailbox(mailbox_id, op_token=op_token, actor_user_id=actor.get("id"))
-    if removed is None:
-        # Retour tardif : une opération plus récente a pris la main — on n'a pas
-        # libéré la place.
-        raise MailboxError(
-            409, "La boîte a changé depuis le début de l'opération ; recharge et réessaie."
-        )
-    return {
-        "id": mailbox_id,
-        "address": address,
-        "state": "deleted",
-        "message_impact": DELETE_IMPACT,
-    }
+        try:
+            await provisioner.remove_account(
+                address, expected_id=claimed.get("stalwart_account_id")
+            )
+        except AccountConflict:
+            raise MailboxError(
+                409,
+                "Le compte trouvé sur le serveur de messagerie n'est pas géré par Pierre : "
+                "il n'a pas été supprimé.",
+            )
+        except Exception as exc:
+            # Destruction **non confirmée** : on **conserve** la réservation et les
+            # rattachements (place non libérée) ; l'opération reste reprenable.
+            repo.set_mailbox_state(
+                mailbox_id, claimed.get("state") or ACTIVE, op_token=op_token, last_error=str(exc)[:300]
+            )
+            raise MailboxError(
+                502,
+                "La suppression du compte de messagerie n'a pas pu être confirmée ; la boîte "
+                "est conservée et peut être relancée.",
+            )
+
+        removed = repo.delete_mailbox(mailbox_id, op_token=op_token, actor_user_id=actor.get("id"))
+        if removed is None:
+            # Retour tardif : une opération plus récente a pris la main — on n'a pas
+            # libéré la place.
+            raise MailboxError(409, OPERATION_BUSY)
+        return {
+            "id": mailbox_id,
+            "address": address,
+            "state": "deleted",
+            "message_impact": DELETE_IMPACT,
+        }
 
 
 def set_quota(repo, actor: dict, org_id: int, quota: int | None) -> dict:
@@ -702,3 +784,73 @@ def set_quota(repo, actor: dict, org_id: int, quota: int | None) -> dict:
     except KeyError:
         raise MailboxError(404, "Organisation introuvable.")
     return {"org_id": org_id, "mailbox_quota": quota}
+
+
+# --- Rapprochement des boîtes déjà en service ------------------------------
+async def reconcile_mailboxes(
+    repo, provisioner, cipher, *, org_id: int | None = None, dry_run: bool = False, log=None
+) -> dict:
+    """Rapproche les boîtes **déjà en service** d'un identifiant Stalwart manquant.
+
+    Les boîtes créées **avant** la colonne `stalwart_account_id` (migration 007)
+    n'en portent pas : sans preuve enregistrée, toute mutation ultérieure les
+    croirait « non maîtrisées » (409). Cette procédure **explicite**,
+    **vérifiable** et **rejouable** rétablit la preuve **sans réinitialiser aucun
+    secret** et **sans toucher** à un message, un brouillon ou un rattachement :
+
+    * pour chaque boîte sans identifiant, on ouvre une session JMAP avec le
+      **secret prévu** déjà chiffré en base et on lit le compte principal
+      (`StalwartAdmin.identify_account`). Une **adresse identique seule ne suffit
+      pas** : c'est le **secret** qui prouve que le compte distant est bien celui
+      de la boîte ;
+    * preuve trouvée ⇒ on **enregistre** l'identifiant (`set_mailbox_account_id`,
+      écriture conditionnée à `IS NULL` : rejouable, sans effet sur une boîte déjà
+      rapprochée) ;
+    * **ambiguïté** (aucun compte prouvé par le secret : secret illisible, compte
+      tiers, compte suspendu ou absent) ⇒ la boîte est **signalée** dans
+      ``ambiguous`` et **laissée en l'état** : elle continue de fonctionner, aucune
+      écriture.
+
+    ``dry_run=True`` n'écrit rien : le rapport dit ce qui **serait** fait. Rejouable
+    à volonté : un second passage ne retrouve plus les boîtes rapprochées.
+
+    Une panne de lecture Stalwart reste **circonscrite** à la boîte concernée : elle
+    est signalée dans ``ambiguous`` (avec son motif) au lieu d'interrompre le
+    rapprochement des autres boîtes.
+
+    Renvoie ``{"checked", "reconciled", "ambiguous", "dry_run"}``.
+    """
+    rows = repo.list_mailboxes_missing_account(org_id)
+    reconciled: list[dict] = []
+    ambiguous: list[dict] = []
+    for mailbox in rows:
+        entry = {"id": mailbox["id"], "address": mailbox["address"], "org_id": mailbox.get("org_id")}
+        password = _decrypt(cipher, mailbox.get("credentials_encrypted"))
+        if password is None:
+            account_id, reason = None, "Secret prévu illisible : aucune preuve possible."
+        else:
+            try:
+                account_id = await provisioner.identify_account(mailbox["address"], password)
+            except Exception as exc:  # panne Stalwart : circonscrite à cette boîte
+                account_id, reason = None, f"Lecture Stalwart en échec : {str(exc)[:200]}"
+            else:
+                reason = "Aucun compte prouvé par le secret prévu."
+        if account_id is None:
+            ambiguous.append({**entry, "reason": reason})
+            if log is not None:
+                log(
+                    f"⚠️  Boîte {mailbox['address']} non rapprochée ({reason}) — "
+                    "conservée en service, à traiter manuellement"
+                )
+            continue
+        if not dry_run:
+            repo.set_mailbox_account_id(mailbox["id"], account_id)
+        reconciled.append({**entry, "stalwart_account_id": account_id})
+        if log is not None:
+            log(f"🔗 Boîte {mailbox['address']} rapprochée (compte {account_id})")
+    return {
+        "checked": len(rows),
+        "reconciled": reconciled,
+        "ambiguous": ambiguous,
+        "dry_run": dry_run,
+    }

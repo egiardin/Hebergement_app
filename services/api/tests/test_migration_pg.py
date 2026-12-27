@@ -760,9 +760,15 @@ class _FakeStalwart:
         self.accounts: list[tuple[str, bool]] = []
         self.listeners: list[int] = []
 
-    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+    async def identify_account(self, address, password):
+        # Lecture seule : aucune preuve par le secret dans cette simulation de pilote.
+        return None
+
+    async def ensure_account(
+        self, address, password, *, description=None, reset_password=True, expected_id=None
+    ):
         self.accounts.append((address, reset_password))
-        return f"id-{address}"
+        return expected_id or f"id-{address}"
 
     async def ensure_submission_listener(self, port=587):
         self.listeners.append(port)
@@ -1383,6 +1389,9 @@ class _StubProvisioner:
         self.removed: list[str] = []
         self.fail_create = False
         self.fail_remove = False
+        # Création **réellement exécutée** dont la réponse se perd : le compte
+        # distant existe, mais l'appelant ne reçoit pas la réponse.
+        self.lose_response = False
 
     def seed(self, address: str, *, account_id: str | None = None) -> None:
         """Prépare un compte **déjà présent** dans Stalwart (compte tiers/préexistant)."""
@@ -1410,7 +1419,21 @@ class _StubProvisioner:
             self.accounts[address] = current
         if reset_password:
             self.passwords[address] = password
+        if self.lose_response:
+            # Le compte est bien créé côté Stalwart ; seule la **réponse** s'est perdue.
+            self.lose_response = False
+            raise RuntimeError("réponse perdue après création")
         return current
+
+    async def identify_account(self, address, password):
+        """Preuve **par le secret prévu** : le compte est le nôtre si ce secret l'ouvre.
+
+        Aucune écriture : un compte absent, tiers (secret différent) ou suspendu
+        (secret effacé) ne rend **rien** — le rapprochement restera ambigu.
+        """
+        if self.accounts.get(address) is None:
+            return None
+        return self.accounts[address] if self.passwords.get(address) == password else None
 
     async def suspend_account(self, address, *, expected_id=None):
         self._owned(address, expected_id)
@@ -1911,3 +1934,149 @@ def test_creator_receives_no_automatic_link_and_operations_are_journalized(pg):
         "mailbox_reactivated",
         "mailbox_deleted",
     ]
+
+
+def test_reconcile_records_the_proof_and_is_replayable(pg):
+    """Boîtes d'**avant** la migration 007 : le rapprochement rétablit la preuve.
+
+    Une boîte dont le **secret prévu** ouvre le compte distant est **rattachée**
+    (identifiant enregistré) **sans** que son secret soit réinitialisé ; une boîte
+    au secret illisible ou dont le compte tiers est ouvert par un **autre** secret
+    est **signalée** et **laissée en service**, sans aucune écriture. Rejouable :
+    un second passage ne retrouve plus la boîte rapprochée.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+    cipher = _cipher()
+    prov = _StubProvisioner()
+    password = "secret-prevu"
+
+    with pg.cursor() as cur:
+        # Boîte 1 : identifiant chiffré **lisible**, compte distant ouvert par ce secret.
+        cur.execute(
+            "UPDATE mailboxes SET credentials_encrypted = %s WHERE id = 1",
+            (cipher.encrypt(password.encode()).decode(),),
+        )
+        # Boîte 3 : identifiant chiffré lisible, mais le compte distant est ouvert
+        # par un **autre** secret (compte tiers) ⇒ preuve absente.
+        cur.execute(
+            "UPDATE mailboxes SET credentials_encrypted = %s WHERE id = 3",
+            (cipher.encrypt(password.encode()).decode(),),
+        )
+    prov.accounts["contact@hotel-a.localhost"] = "id-contact"
+    prov.passwords["contact@hotel-a.localhost"] = password
+    prov.accounts["direction@hotel-a.localhost"] = "compte-tiers"
+    prov.passwords["direction@hotel-a.localhost"] = "un-autre-secret"
+    # Boîte 2 : `_seed` a posé `'x'` (illisible) ⇒ aucune preuve possible.
+
+    report = asyncio.run(mailbox_service.reconcile_mailboxes(repo, prov, cipher, org_id=1))
+
+    assert report["checked"] == 3
+    assert [r["id"] for r in report["reconciled"]] == [1]
+    assert report["reconciled"][0]["stalwart_account_id"] == "id-contact"
+    assert sorted(a["id"] for a in report["ambiguous"]) == [2, 3]
+
+    # Preuve enregistrée ; **secret intact** (aucune réinitialisation).
+    box1 = repo.get_mailbox(1)
+    assert box1["stalwart_account_id"] == "id-contact"
+    assert cipher.decrypt(box1["credentials_encrypted"].encode()).decode() == password
+    # Boîtes ambiguës : rien écrit, elles continuent de fonctionner.
+    assert repo.get_mailbox(2)["stalwart_account_id"] is None
+    assert repo.get_mailbox(3)["stalwart_account_id"] is None
+    assert prov.accounts["direction@hotel-a.localhost"] == "compte-tiers"
+
+    # **Rejouable** : un second passage ne retrouve plus la boîte rapprochée.
+    again = asyncio.run(mailbox_service.reconcile_mailboxes(repo, prov, cipher, org_id=1))
+    assert again["checked"] == 2
+    assert again["reconciled"] == []
+    assert sorted(a["id"] for a in again["ambiguous"]) == [2, 3]
+
+
+def test_reconcile_circumscribes_a_read_failure(pg):
+    """Panne de lecture Stalwart : **circonscrite** à la boîte, les autres sont traitées."""
+    _seed(pg)
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+    cipher = _cipher()
+    password = "secret-prevu"
+    with pg.cursor() as cur:
+        # Toutes les boîtes portent un identifiant chiffré **lisible** : la panne
+        # vient uniquement de la lecture Stalwart, jamais d'un secret illisible.
+        cur.execute(
+            "UPDATE mailboxes SET credentials_encrypted = %s",
+            (cipher.encrypt(password.encode()).decode(),),
+        )
+
+    class FlakyProvisioner(_StubProvisioner):
+        def __init__(self):
+            super().__init__()
+            self.fail_read = True
+
+        async def identify_account(self, address, password):
+            if self.fail_read:
+                raise RuntimeError("Stalwart indisponible")
+            return await super().identify_account(address, password)
+
+    flaky = FlakyProvisioner()
+    flaky.accounts["contact@hotel-a.localhost"] = "id-contact"
+    flaky.passwords["contact@hotel-a.localhost"] = password
+
+    report = asyncio.run(
+        mailbox_service.reconcile_mailboxes(repo, flaky, cipher, org_id=1)
+    )
+    # Toutes les lectures échouent : chaque boîte est signalée, aucune n'est perdue.
+    assert report["reconciled"] == []
+    assert sorted(a["id"] for a in report["ambiguous"]) == [1, 2, 3]
+    assert all("échec" in a["reason"] for a in report["ambiguous"])
+
+    # La panne passée, le rapprochement aboutit normalement pour la boîte prouvée.
+    flaky.fail_read = False
+    recovered = asyncio.run(
+        mailbox_service.reconcile_mailboxes(repo, flaky, cipher, org_id=1)
+    )
+    assert [r["id"] for r in recovered["reconciled"]] == [1]
+
+
+def test_create_with_lost_confirmation_recovers_the_same_secret(pg):
+    """Stalwart crée le compte mais l'API ne reçoit **pas** la réponse.
+
+    À la reprise, Pierre **reconnaît** le compte créé par cette opération grâce au
+    **secret prévu** (preuve vérifiable) : la boîte redevient `active` **sans
+    intervention SQL manuelle** et **sans rester bloquée en 409**, avec **le même**
+    secret — la même réservation et le même identifiant chiffré sont réutilisés.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    _align_mailbox_sequence(pg)
+    repo = PgRepo(pg)
+    cipher = _cipher()
+    prov = _StubProvisioner()
+    prov.lose_response = True
+
+    with pytest.raises(mailbox_service.MailboxError) as exc:
+        asyncio.run(
+            mailbox_service.create_mailbox(
+                repo, prov, cipher, _PIERRE, 1, local_part="nouveau"
+            )
+        )
+    assert exc.value.status == 502
+    row = repo.get_mailbox_by_address("nouveau@hotel-a.localhost")
+    assert row["state"] == "failed"
+    intended = cipher.decrypt(row["credentials_encrypted"].encode()).decode()
+    # Le compte existe bel et bien sur le serveur (création exécutée, réponse perdue).
+    assert prov.accounts["nouveau@hotel-a.localhost"] == "id-nouveau@hotel-a.localhost"
+    assert prov.passwords["nouveau@hotel-a.localhost"] == intended
+
+    resumed = asyncio.run(
+        mailbox_service.create_mailbox(
+            repo, prov, cipher, _PIERRE, 1, local_part="nouveau"
+        )
+    )
+    assert resumed["id"] == row["id"]                      # même réservation
+    assert resumed["state"] == "active"
+    stored = repo.get_mailbox_by_address("nouveau@hotel-a.localhost")
+    assert stored["stalwart_account_id"] == "id-nouveau@hotel-a.localhost"
+    assert cipher.decrypt(stored["credentials_encrypted"].encode()).decode() == intended
+    assert prov.passwords["nouveau@hotel-a.localhost"] == intended  # aucun nouveau secret
+    assert _used(pg, 1) == 4                               # une seule place consommée

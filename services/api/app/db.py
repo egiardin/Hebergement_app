@@ -4,6 +4,7 @@ Le routeur ne parle jamais directement à psycopg2 : il appelle les méthodes de
 `PgRepo`. Les tests injectent un faux dépôt via `app.dependency_overrides`.
 """
 import json
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Mapping, Optional
 
@@ -11,6 +12,12 @@ import psycopg2
 import psycopg2.extras
 
 from .config import DATABASE_URL
+
+# Espace de nommage du **verrou consultatif** par boîte (`pg_advisory_lock`). Un
+# identifiant distinct des autres usages éventuels, avec `mailbox_id` comme clé :
+# deux processus API qui mutent la **même** boîte prennent le même verrou et se
+# sérialisent ; deux boîtes différentes restent indépendantes.
+MAILBOX_LOCK_NAMESPACE = 0x4D424F58  # « MBOX »
 
 
 class InvitationConflict(Exception):
@@ -432,6 +439,38 @@ class PgRepo:
             (address,),
         )
 
+    def list_mailboxes_missing_account(self, org_id: Optional[int] = None) -> list[dict]:
+        """Boîtes **sans preuve de rattachement** (`stalwart_account_id` vide).
+
+        Cible de la **procédure de rapprochement** des boîtes déjà en service avant
+        l'introduction de la colonne (migration 007). Le filtre est **idempotent** :
+        une boîte rapprochée (identifiant enregistré) n'apparaît plus.
+        """
+        if org_id is None:
+            return self._query(
+                f"SELECT {_MAILBOX_VIEW} FROM mailboxes "
+                "WHERE stalwart_account_id IS NULL ORDER BY id"
+            )
+        return self._query(
+            f"SELECT {_MAILBOX_VIEW} FROM mailboxes "
+            "WHERE stalwart_account_id IS NULL AND org_id = %s ORDER BY id",
+            (org_id,),
+        )
+
+    def set_mailbox_account_id(self, mailbox_id: int, stalwart_account_id: str) -> Optional[dict]:
+        """Enregistre la **preuve de rattachement** d'une boîte, **sans** rien d'autre.
+
+        N'écrit que `stalwart_account_id` **et seulement s'il manque**
+        (`WHERE … IS NULL`) : ni le secret, ni l'état, ni les messages, ni les
+        rattachements. **Rejouable** : un rapprochement déjà appliqué renvoie `None`
+        sans effet.
+        """
+        return self._write_mailbox(
+            f"UPDATE mailboxes SET stalwart_account_id = %s "
+            f"WHERE id = %s AND stalwart_account_id IS NULL RETURNING {_MAILBOX_VIEW}",
+            (stalwart_account_id, mailbox_id),
+        )
+
     def reserve_mailbox(
         self,
         org_id: int,
@@ -506,35 +545,75 @@ class PgRepo:
             )
             return mailbox_id
 
+    @contextmanager
+    def mailbox_guard(self, mailbox_id: int):
+        """**Sérialise** les mutations d'une même boîte entre processus API.
+
+        Prend un verrou consultatif PostgreSQL (`pg_advisory_lock`, espace de
+        nommage `MAILBOX_LOCK_NAMESPACE`, clé = `mailbox_id`) pour la **durée de
+        l'opération** — y compris l'appel Stalwart : un second processus qui mute
+        la **même** boîte **attend** la fin de la première avant de relire son état.
+        Le verrou est **de session** : il survit aux `COMMIT` intermédiaires et est
+        de toute façon relâché à la fermeture de la connexion (fin de requête),
+        même en cas d'arrêt brutal du processus.
+
+        Le verrou ne remplace **pas** le compare-and-set du jeton d'opération : il
+        empêche deux mutations **simultanées** d'atteindre Stalwart, le jeton
+        neutralisant en plus un **retour tardif**.
+        """
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_lock(%s, %s)",
+                (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
+            )
+        try:
+            yield
+        finally:
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_unlock(%s, %s)",
+                        (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
+                    )
+            except Exception:
+                # Connexion déjà invalidée : le verrou sera libéré à sa fermeture.
+                pass
+
     def claim_mailbox_operation(
         self,
         mailbox_id: int,
         *,
         op_token: str,
+        expected_token: Optional[str] = None,
         credentials_encrypted: Optional[str] = None,
     ) -> Optional[dict]:
-        """Pose un **jeton d'opération neuf** : toute écriture antérieure devient inopérante.
+        """Pose un **jeton d'opération neuf** : compare-and-set **strict**.
 
         Appelée au début d'une opération sur une boîte **existante** (reprise,
-        suspension, réactivation, suppression). Le jeton précédent est remplacé :
-        un **retour tardif** d'une opération plus ancienne ne peut plus écraser le
-        nouvel état (compare-and-set). Renvoie la ligne à jour, ou `None` si la
-        boîte a disparu entre-temps.
+        suspension, réactivation, suppression). Quand ``expected_token`` est fourni,
+        le jeton courant doit **encore** valoir cette valeur : l'`UPDATE` conditionné
+        garantit qu'**un seul** des deux appels concurrents réussit (le second ne
+        trouve plus le jeton attendu → renvoie `None`), si bien qu'**une seule**
+        opération atteint Stalwart. Le nouveau jeton remplace l'ancien : un **retour
+        tardif** d'une opération plus ancienne ne peut plus écraser le nouvel état.
+
+        Renvoie la ligne à jour, ou `None` si la boîte a disparu **ou** si un autre
+        acteur a pris la main entre la lecture et la pose du jeton.
         """
+        conditions = "id = %s"
+        params: list[Any] = [op_token]
         if credentials_encrypted is None:
-            return self._write_mailbox(
-                f"UPDATE mailboxes SET op_token = %s WHERE id = %s RETURNING {_MAILBOX_VIEW}",
-                (op_token, mailbox_id),
-            )
-        return self._write_mailbox(
-            f"""
-            UPDATE mailboxes
-               SET op_token = %s, credentials_encrypted = %s
-             WHERE id = %s
-            RETURNING {_MAILBOX_VIEW}
-            """,
-            (op_token, credentials_encrypted, mailbox_id),
-        )
+            sql = "UPDATE mailboxes SET op_token = %s"
+        else:
+            sql = "UPDATE mailboxes SET op_token = %s, credentials_encrypted = %s"
+            params.append(credentials_encrypted)
+        sql += f" WHERE {conditions}"
+        params.append(mailbox_id)
+        if expected_token is not None:
+            sql += " AND op_token = %s"
+            params.append(expected_token)
+        sql += f" RETURNING {_MAILBOX_VIEW}"
+        return self._write_mailbox(sql, tuple(params))
 
     def set_mailbox_provisioned(
         self,

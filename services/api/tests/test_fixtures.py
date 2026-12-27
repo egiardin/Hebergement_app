@@ -317,7 +317,13 @@ class FakeAdmin:
         self.listeners: list[int] = []
         self.relays: list[dict] = []
 
-    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+    async def identify_account(self, address, password):
+        # Lecture seule : aucun compte prouvé par le secret dans ce faux.
+        return None
+
+    async def ensure_account(
+        self, address, password, *, description=None, reset_password=True, expected_id=None
+    ):
         self.calls.append((address, password, reset_password))
         return f"id-{address}"
 
@@ -454,9 +460,9 @@ def test_ensure_site_suffixes_collision():
 def test_pilot_provision_preserves_existing_passwords(pilot_env):
     # fetchone successifs : admin, organisation, direction, puis le rattachement du
     # site (aucun site existant, slug libre), puis les deux boîtes (propriétaire
-    # absent + identifiant), puis l'état de la direction (neuve).
+    # absent, identifiant, puis preuve/secret), puis l'état de la direction (neuve).
     cur = RecordingCursor(
-        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None,)]
+        rows=[(1,), (5,), (6,), None, None, None, (10,), None, None, (11,), None, (None,)]
     )
     connection = FakeConnection(cur)
     admin = FakeAdmin()
@@ -502,7 +508,8 @@ def test_pilot_replay_preserves_direction_grants(pilot_env):
     # Direction **déjà** provisionnée (marqueur posé) : le rejeu ne réattribue
     # aucune boîte ni aucun rôle (les droits retirés depuis Pierre restent retirés).
     cur = RecordingCursor(
-        rows=[(1,), (5,), (6,), ("site-deja-la",), None, (10,), None, (11,), ("2026-01-01",)]
+        rows=[(1,), (5,), (6,), ("site-deja-la",), None, (10,), None, None, (11,), None,
+              ("2026-01-01",)]
     )
     connection = FakeConnection(cur)
     admin = FakeAdmin()
@@ -523,7 +530,7 @@ def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
     monkeypatch.setattr(settings, "RELAY_USER", "pierre")
     cur = RecordingCursor(
-        rows=[(1,), (5,), (6,), None, None, None, (10,), None, (11,), (None,)]
+        rows=[(1,), (5,), (6,), None, None, None, (10,), None, None, (11,), None, (None,)]
     )
     admin = FakeAdmin()
     journal: list[str] = []
@@ -557,8 +564,9 @@ def pierre_env(monkeypatch):
 
 def test_attach_super_admin_binds_the_existing_login(pierre_env):
     # fetchone successifs : l'état du login existant (7, sans organisation, admin),
-    # l'organisation Pierre (5), puis la boîte (propriétaire absent + identifiant).
-    cur = RecordingCursor(rows=[(7, None, "admin"), (5,), None, (20,)])
+    # l'organisation Pierre (5), puis la boîte (propriétaire absent, identifiant,
+    # preuve/secret).
+    cur = RecordingCursor(rows=[(7, None, "admin"), (5,), None, (20,), None])
     connection = FakeConnection(cur)
     admin = FakeMailboxAdmin()
     journal: list[str] = []
@@ -790,14 +798,23 @@ def test_parse_mailboxes_requires_at_least_one():
 # --- Boîtes d'un hôtel : création, ajout, rejeu, cross-hôtel ------------------------
 
 class FakeMailboxAdmin:
-    """Retient les comptes créés et distingue création / remise à zéro."""
+    """Retient les comptes créés, distingue création / remise à zéro, porte la preuve."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, bool]] = []
+        self.identifications: list[tuple[str, str]] = []
+        # Comptes prouvés par le secret prévu : `address -> identifiant distant`.
+        self.proofs: dict[str, str] = {}
 
-    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+    async def identify_account(self, address, password):
+        self.identifications.append((address, password))
+        return self.proofs.get(address)
+
+    async def ensure_account(
+        self, address, password, *, description=None, reset_password=True, expected_id=None
+    ):
         self.calls.append((address, reset_password))
-        return f"id-{address}"
+        return expected_id or f"id-{address}"
 
 
 def _mailboxes(name: str, domain: str):
@@ -805,8 +822,8 @@ def _mailboxes(name: str, domain: str):
 
 
 def test_ensure_hotel_mailboxes_creates_without_touching_passwords():
-    # owner absent + identifiant, pour chacune des deux boîtes.
-    cur = RecordingCursor(rows=[None, (10,), None, (11,)])
+    # Par boîte : owner absent, identifiant, puis preuve/secret (aucun ici).
+    cur = RecordingCursor(rows=[None, (10,), None, None, (11,), None])
     admin = FakeMailboxAdmin()
     ids = asyncio.run(
         mailboxes.ensure_hotel_mailboxes(
@@ -852,8 +869,8 @@ def test_ensure_hotel_mailboxes_refuses_foreign_mailbox():
 
 
 def test_mailboxes_provision_adds_without_granting(pilot_env):
-    # resolve_org_id → org 5 ; puis owner absent + identifiant pour `seminaires`.
-    cur = RecordingCursor(rows=[(5,), None, (12,)])
+    # resolve_org_id → org 5 ; puis owner absent, identifiant, preuve/secret (aucun).
+    cur = RecordingCursor(rows=[(5,), None, (12,), None])
     connection = FakeConnection(cur)
     admin = FakeMailboxAdmin()
     ids = asyncio.run(
@@ -872,6 +889,28 @@ def test_mailboxes_provision_adds_without_granting(pilot_env):
     assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
     assert all("UPDATE users" not in sql for sql, _ in cur.queries)
     assert connection.commits == 1
+
+
+def test_reconcile_subcommand_parses_scope_and_dry_run():
+    """La commande `fixtures reconcile` accepte un périmètre et un mode simulation."""
+    from fixtures import __main__ as cli
+
+    args = cli._parser().parse_args(
+        ["reconcile", "--domain", "hotel-a.localhost", "--dry-run"]
+    )
+    assert args.command == "reconcile"
+    assert args.domain == "hotel-a.localhost"
+    assert args.org_id is None
+    assert args.dry_run is True
+
+    scoped = cli._parser().parse_args(["reconcile", "--org-id", "2"])
+    assert scoped.org_id == 2
+    assert scoped.domain is None
+    assert scoped.dry_run is False
+
+    # Sans périmètre : **toutes** les boîtes sans preuve sont examinées.
+    bare = cli._parser().parse_args(["reconcile"])
+    assert bare.domain is None and bare.org_id is None
 
 
 def test_is_provisioned_uses_marker_only():

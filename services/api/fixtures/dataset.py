@@ -245,6 +245,34 @@ def set_credentials(cur, mailbox_id: int, token: str, *, only_if_missing: bool =
     )
 
 
+def mailbox_account(cur, mailbox_id: int):
+    """Preuve et secret d'une boîte déjà en base : `(stalwart_account_id, chiffré)`.
+
+    Sert au **rapprochement** des boîtes provisionnées **avant** la migration 007 :
+    sans identifiant enregistré, on rapproche par le **secret** déjà chiffré (voir
+    `mailboxes.ensure_hotel_mailboxes`). Renvoie `None` si la boîte n'existe pas.
+    """
+    cur.execute(
+        "SELECT stalwart_account_id, credentials_encrypted FROM mailboxes WHERE id = %s",
+        (mailbox_id,),
+    )
+    return cur.fetchone()
+
+
+def set_stalwart_account_id(cur, mailbox_id: int, account_id: str) -> None:
+    """Enregistre la **preuve de rattachement** d'une boîte, **sans rien d'autre**.
+
+    N'écrit que `stalwart_account_id` **et seulement s'il manque** (`IS NULL`) : ni
+    le secret, ni l'état, ni les messages, ni les rattachements. **Rejouable** : un
+    rapprochement déjà appliqué n'a plus d'effet.
+    """
+    cur.execute(
+        "UPDATE mailboxes SET stalwart_account_id = %s"
+        " WHERE id = %s AND stalwart_account_id IS NULL",
+        (account_id, mailbox_id),
+    )
+
+
 def is_provisioned(cur, user_id: int) -> bool:
     """Le compte a-t-il **déjà** été provisionné (marqueur posé) ?
 

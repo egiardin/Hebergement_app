@@ -6,6 +6,8 @@ permissions sans base PostgreSQL ni Docker.
 """
 import os
 import sys
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -126,6 +128,9 @@ class FakeRepo:
             2: [],
         }
         self.grants: dict[int, set[int]] = {}
+        # Verrous par boîte (miroir du verrou consultatif PostgreSQL) : sérialise
+        # les mutations d'une même boîte entre appels concurrents.
+        self._mailbox_locks: dict[int, threading.Lock] = {}
         # Droits explicites par membre (`user_permissions`) : un membre n'a que
         # ceux-ci (l'admin d'hôtel, lui, les dérive de son rôle).
         self.user_permissions: dict[int, set[str]] = {}
@@ -278,14 +283,55 @@ class FakeRepo:
         )
         return mailbox_id
 
-    def claim_mailbox_operation(self, mailbox_id, *, op_token, credentials_encrypted=None):
-        """Pose un jeton neuf (CAS) et renvoie la ligne, ou `None` si absente."""
+    def claim_mailbox_operation(
+        self, mailbox_id, *, op_token, expected_token=None, credentials_encrypted=None
+    ):
+        """Pose un jeton neuf (**compare-and-set strict**) et renvoie la ligne.
+
+        Comme `PgRepo.claim_mailbox_operation` : si `expected_token` est fourni, le
+        jeton courant doit **encore** valoir cette valeur, sinon `None` (un seul
+        appelant concurrent réussit). Renvoie `None` si la boîte est absente.
+        """
         mailbox = self._find_mailbox(mailbox_id)
         if mailbox is None:
+            return None
+        if expected_token is not None and mailbox.get("op_token") != expected_token:
             return None
         mailbox["op_token"] = op_token
         if credentials_encrypted is not None:
             mailbox["credentials_encrypted"] = credentials_encrypted
+        return dict(mailbox)
+
+    @contextmanager
+    def mailbox_guard(self, mailbox_id):
+        """**Sérialise** les mutations d'une même boîte (équivalent du verrou SQL).
+
+        Miroir en mémoire du verrou consultatif `PgRepo.mailbox_guard` : un
+        `threading.Lock` **par boîte** fait **attendre** une seconde mutation de la
+        même boîte au lieu de la laisser croiser la première. Les mutations de
+        boîtes **différentes** restent indépendantes.
+        """
+        lock = self._mailbox_locks.setdefault(int(mailbox_id), threading.Lock())
+        with lock:
+            yield
+
+    def list_mailboxes_missing_account(self, org_id=None):
+        """Boîtes **sans preuve de rattachement** (`stalwart_account_id` vide)."""
+        rows = []
+        for box_org_id, mailboxes in self.org_mailboxes.items():
+            if org_id is not None and box_org_id != org_id:
+                continue
+            for mailbox in mailboxes:
+                if mailbox.get("stalwart_account_id") is None:
+                    rows.append(dict(mailbox))
+        return sorted(rows, key=lambda item: item["id"])
+
+    def set_mailbox_account_id(self, mailbox_id, stalwart_account_id):
+        """Enregistre la preuve de rattachement **si elle manque** (rejouable)."""
+        mailbox = self._find_mailbox(mailbox_id)
+        if mailbox is None or mailbox.get("stalwart_account_id") is not None:
+            return None
+        mailbox["stalwart_account_id"] = stalwart_account_id
         return dict(mailbox)
 
     def set_mailbox_provisioned(

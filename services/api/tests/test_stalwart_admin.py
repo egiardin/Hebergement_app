@@ -16,14 +16,20 @@ Aucun serveur réel : le transport JMAP est simulé (`httpx.MockTransport`).
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 
 import httpx
 import pytest
 
-from app.services.jmap_client import JMAPError
-from app.services.stalwart_admin import STALWART, AccountConflict, StalwartAdmin
+from app.services.jmap_client import MAIL, JMAPError
+from app.services.stalwart_admin import (
+    STALWART,
+    SUSPENDED_PERMISSIONS,
+    AccountConflict,
+    StalwartAdmin,
+)
 
 SESSION_URL = "http://stalwart:8080/jmap/session"
 ADDRESS = "contact@hotel.localhost"
@@ -60,12 +66,22 @@ class FakeStalwart:
         }
         self.calls: list[str] = []
         self.updates: list[tuple[str, dict]] = []
+        # Champs par compte (dont `permissions`) : la suspension les écrit, la
+        # réactivation les relit — on les modélise pour vérifier la **préservation**.
+        self.fields: dict[str, dict] = {}
+        # Secret par **adresse** : c'est lui qui prouve la propriété d'un compte
+        # (`identify_account` ouvre une session avec le secret prévu).
+        self.passwords: dict[str, str] = {}
+        self.admin_principal = "admin"
         self.fail_with: Exception | None = None
         self.refuse_create = False
         self.refuse_update = False
         self.refuse_destroy = False
         self.destroy_is_ineffective = False
         self.expire_after_destroy = False
+        # Réponse **ambiguë** : le serveur applique la modification mais omet la
+        # confirmation (`updated`). L'appelant doit rester en état reprenable.
+        self.silent_update = False
         # Course d'unicité : l'adresse apparaît côté serveur **entre** la lecture et
         # la création ; Stalwart refuse alors la création (`primaryKeyViolation`).
         self.race_create = False
@@ -74,7 +90,7 @@ class FakeStalwart:
     # --- Serveur ----------------------------------------------------------
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
-            return httpx.Response(200, json=dict(SESSION))
+            return self._session(request)
         if self.fail_with is not None:
             raise self.fail_with
         body = json.loads(request.content or b"{}")
@@ -82,6 +98,47 @@ class FakeStalwart:
         self.calls.append(method)
         result = self._dispatch(method, arguments)
         return httpx.Response(200, json={"methodResponses": [[method, result, call_id]]})
+
+    def _session(self, request: httpx.Request) -> httpx.Response:
+        """Session JMAP **selon les identifiants** : admin, ou compte prouvé par son secret.
+
+        Reproduit la **preuve par le secret** : une adresse **seule** n'ouvre pas de
+        session ; il faut le mot de passe **prévu** pour ce compte.
+        """
+        principal, password = self._credentials(request)
+        if principal == self.admin_principal:
+            return httpx.Response(200, json=dict(SESSION))
+        account_id = self._account_id_for(principal)
+        if account_id is not None and self.passwords.get(principal) == password:
+            return httpx.Response(
+                200,
+                json={
+                    "capabilities": dict(SESSION["capabilities"]),
+                    "primaryAccounts": {MAIL: account_id, STALWART: account_id},
+                    "apiUrl": SESSION["apiUrl"],
+                    "uploadUrl": SESSION["uploadUrl"],
+                    "downloadUrl": SESSION["downloadUrl"],
+                },
+            )
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    @staticmethod
+    def _credentials(request: httpx.Request) -> tuple[str, str]:
+        header = request.headers.get("Authorization", "")
+        if not header.lower().startswith("basic "):
+            return "", ""
+        try:
+            raw = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8")
+        except Exception:
+            return "", ""
+        principal, _, password = raw.partition(":")
+        return principal, password
+
+    def _account_id_for(self, address: str) -> str | None:
+        for obj_id, value in self.accounts.items():
+            if value == address:
+                return obj_id
+        return None
 
     def _dispatch(self, method: str, arguments: dict) -> dict:
         namespace, _, verb = method.partition("/")
@@ -101,8 +158,39 @@ class FakeStalwart:
 
     def _items(self, type_name: str) -> list[dict]:
         if type_name == "Account":
-            return [{"id": i, "emailAddress": a} for i, a in self.accounts.items()]
+            return [
+                {"id": i, "emailAddress": a, **self.fields.get(i, {})}
+                for i, a in self.accounts.items()
+            ]
         return list(self.domains.values())
+
+    def _apply_patch(self, obj_id: str, patch: dict) -> None:
+        """Applique un patch JMAP `update` : clés pointées (`a/b/c`) ou blocs entiers.
+
+        Une valeur `None` **supprime** la clé visée (levée d'une permission par
+        chemin). Modélise la sémantique de Stalwart pour vérifier la préservation
+        des permissions d'un compte.
+        """
+        fields = self.fields.setdefault(obj_id, {})
+        for path, value in patch.items():
+            cursor = fields
+            parts = path.split("/")
+            for part in parts[:-1]:
+                nxt = cursor.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cursor[part] = nxt
+                cursor = nxt
+            last = parts[-1]
+            if value is None:
+                cursor.pop(last, None)
+            else:
+                cursor[last] = value
+        # Le secret posé par `set_password` devient le secret **attendu** du compte.
+        address = self.accounts.get(obj_id)
+        secret = (fields.get("credentials") or {}).get("0", {}).get("secret")
+        if address is not None and secret is not None:
+            self.passwords[address] = secret
 
     def _apply_set(self, type_name: str, arguments: dict) -> dict:
         result: dict = {"accountId": "a"}
@@ -127,7 +215,11 @@ class FakeStalwart:
                 new_id = f"n{self._seq}"
                 if type_name == "Account":
                     domain = self.domain_names.get(fields.get("domainId"), "localhost")
-                    self.accounts[new_id] = f"{fields.get('name')}@{domain}"
+                    address = f"{fields.get('name')}@{domain}"
+                    self.accounts[new_id] = address
+                    secret = (fields.get("credentials") or {}).get("0", {}).get("secret")
+                    if secret is not None:
+                        self.passwords[address] = secret
                 else:
                     name = fields.get("name")
                     self.domains[name] = {"id": new_id, "name": name}
@@ -145,8 +237,12 @@ class FakeStalwart:
                     refused[obj_id] = {"type": "invalidProperties"}
                     continue
                 self.updates.append((obj_id, dict(patch)))
+                self._apply_patch(obj_id, patch)
                 updated[obj_id] = None
-            if updated:
+            # Réponse **ambiguë** : la modification a été appliquée mais la
+            # confirmation (`updated`) est omise — l'appelant ne peut pas la tenir
+            # pour acquise.
+            if updated and not self.silent_update:
                 result["updated"] = updated
             if refused:
                 result["notUpdated"] = refused
@@ -263,15 +359,83 @@ def test_set_password_reports_not_updated():
     asyncio.run(scenario())
 
 
-def test_suspend_account_revokes_the_secret():
-    """Suspension = révocation du secret (Stalwart 1.2.4 n'a pas de compte « désactivé »)."""
+def test_set_password_confirmed_by_a_null_entry_is_accepted():
+    """`updated: {id: null}` **confirme** la modification (RFC 8620 : le `null` vaut succès)."""
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        async with admin_for(fake) as admin:
+            assert await admin.set_password("a1", "nouveau") is None
+        assert fake.passwords[ADDRESS] == "nouveau"
+
+    asyncio.run(scenario())
+
+
+def test_set_password_ambiguous_response_is_uncertain():
+    """Réponse **vide/ambiguë** (`updated` omis pour l'ID visé) ⇒ `uncertain`.
+
+    Le serveur a répondu un HTTP 200 mais n'a **pas** confirmé l'identifiant visé :
+    la modification ne doit **pas** être tenue pour acquise (pas de réussite supposée).
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.silent_update = True
+        async with admin_for(fake) as admin:
+            with pytest.raises(JMAPError) as exc:
+                await admin.set_password("a1", "nouveau")
+        assert exc.value.kind == "updateUnconfirmed"
+        assert exc.value.uncertain is True
+
+    asyncio.run(scenario())
+
+
+# --- Suspension : coupure des **accès** via `permissions` ------------------
+
+def test_suspend_account_disables_access_permissions():
+    """Suspension = coupure des **permissions**, jamais du mot de passe.
+
+    Stalwart 1.2.4 n'a pas de « compte désactivé » : on désactive `authenticate`,
+    `emailReceive` et `emailSend` via le champ `permissions`. Le secret n'est
+    **pas** touché — le changer seul ne couperait ni une session déjà ouverte ni la
+    réception SMTP.
+    """
     async def scenario():
         fake = FakeStalwart({"a1": ADDRESS})
         async with admin_for(fake) as admin:
             assert await admin.suspend_account(ADDRESS, expected_id="a1") is True
         (obj_id, patch), = fake.updates
         assert obj_id == "a1"
-        assert "credentials/0/secret" in patch
+        disabled = patch["permissions"]["disabledPermissions"]
+        assert set(disabled) == set(SUSPENDED_PERMISSIONS)
+        assert all(disabled.values())
+        assert "credentials/0/secret" not in patch  # mot de passe jamais modifié
+        assert fake.fields["a1"]["permissions"]["@type"] == "Merge"
+
+    asyncio.run(scenario())
+
+
+def test_suspend_account_ambiguous_response_is_uncertain():
+    """Suspension **non confirmée** (`updated` omis) ⇒ `uncertain` : reste reprenable."""
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.silent_update = True
+        async with admin_for(fake) as admin:
+            with pytest.raises(JMAPError) as exc:
+                await admin.suspend_account(ADDRESS, expected_id="a1")
+        assert exc.value.uncertain is True
+
+    asyncio.run(scenario())
+
+
+def test_suspend_account_refusal_is_certain_and_changes_nothing():
+    """Refus (`notUpdated`, HTTP 200) : coupure **certaine** d'avoir échoué, rien écrit."""
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.refuse_update = True
+        async with admin_for(fake) as admin:
+            with pytest.raises(JMAPError) as exc:
+                await admin.suspend_account(ADDRESS, expected_id="a1")
+        assert exc.value.uncertain is False
+        assert fake.fields.get("a1", {}).get("permissions") is None
 
     asyncio.run(scenario())
 
@@ -282,6 +446,66 @@ def test_suspend_account_absent_returns_false():
         async with admin_for(fake) as admin:
             assert await admin.suspend_account(ADDRESS, expected_id="a1") is False
         assert fake.updates == []
+
+    asyncio.run(scenario())
+
+
+# --- Réactivation : lever **nos** coupures sans écraser les autres ----------
+
+def test_reactivate_account_restores_inherit_when_only_our_cuts_were_set():
+    """Coupure **sans autres permissions** : la réactivation revient à `Inherit`."""
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        async with admin_for(fake) as admin:
+            await admin.suspend_account(ADDRESS, expected_id="a1")
+            assert await admin.reactivate_account(ADDRESS, "secret", expected_id="a1") is True
+        assert fake.fields["a1"]["permissions"] == {"@type": "Inherit"}
+        assert fake.passwords[ADDRESS] == "secret"
+
+    asyncio.run(scenario())
+
+
+def test_reactivate_account_preserves_other_permissions():
+    """Compte portant d'**autres** permissions : on lève **nos** coupures par chemin,
+    sans écraser les permissions étrangères.
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.fields["a1"] = {
+            "permissions": {
+                "@type": "Merge",
+                "disabledPermissions": {
+                    "otherFeature": True,
+                    **{name: True for name in SUSPENDED_PERMISSIONS},
+                },
+            }
+        }
+        async with admin_for(fake) as admin:
+            assert await admin.reactivate_account(ADDRESS, "secret", expected_id="a1") is True
+        disabled = fake.fields["a1"]["permissions"]["disabledPermissions"]
+        assert "otherFeature" in disabled            # permission étrangère préservée
+        for name in SUSPENDED_PERMISSIONS:
+            assert name not in disabled              # nos coupures levées
+        assert fake.passwords[ADDRESS] == "secret"
+
+    asyncio.run(scenario())
+
+
+# --- Preuve de propriété par le **secret** ---------------------------------
+
+def test_identify_account_proves_ownership_by_the_secret():
+    """`identify_account` rend l'identifiant **seulement** si le secret prévu ouvre le compte.
+
+    Une **adresse identique ne suffit pas** : un secret différent (ou une adresse
+    inconnue) n'ouvre aucune session ⇒ `None`.
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.passwords[ADDRESS] = "prevu"
+        async with admin_for(fake) as admin:
+            assert await admin.identify_account(ADDRESS, "prevu") == "a1"
+            assert await admin.identify_account(ADDRESS, "autre") is None
+            assert await admin.identify_account("inconnu@hotel.localhost", "prevu") is None
 
     asyncio.run(scenario())
 

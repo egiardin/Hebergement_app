@@ -415,6 +415,80 @@ docker exec -i hebergeur_postgres sh -c \
 revenir toute la migration si une instruction échoue. Sur un **clone propre**, les
 deux migrations ont été **appliquées puis rejouées** sans erreur (§1).
 
+### Ordre des migrations (005 → 007)
+
+Les migrations livrées **après** 002/003 s'appliquent **dans l'ordre croissant**
+des préfixes, chacune **additive**, **idempotente** et **rejouable**
+(`db/init.sql` **non** modifié) :
+
+| Ordre | Fichier | Contenu |
+| --- | --- | --- |
+| 3 | `005_platform_organizations.sql` | `organizations.status`/`archived_at`, `invitations.org_role`. |
+| 4 | `006_organization_mailboxes.sql` | `organizations.mailbox_quota` + `mailboxes.state` (`provisioning\|active\|suspended\|failed`) et dates. |
+| 5 | `007_mailbox_operations.sql` | `mailboxes.stalwart_account_id` (**preuve de propriété**), `op_token` (**jeton d'opération**), CHECK d'état **élargi** à `suspending`. |
+
+Application (mêmes garanties que §4 : `ON_ERROR_STOP`, `--single-transaction`,
+lecture du SQL par l'entrée standard) :
+
+```bash
+for m in 005_platform_organizations 006_organization_mailboxes 007_mailbox_operations; do
+  docker exec -i hebergeur_postgres sh -c \
+    'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+    < "services/api/migrations/$m.sql"
+done
+```
+
+> **Rejeu** : chaque migration est **idempotente** (`IF NOT EXISTS`, backfills
+> marqués) — la rejouer ne réécrit ni les états, ni les rattachements, ni les
+> mots de passe. Sur un clone propre, appliquer **puis** rejouer sort en `exit 0`
+> les deux fois.
+
+### Rapprochement des boîtes déjà en service (après 007)
+
+La 007 laisse `stalwart_account_id` **vide** sur les boîtes **antérieures**
+(fixtures, opérateur, `state = 'active'`). La commande **rejouable** ci-dessous
+rétablit la **preuve de propriété** — **sans réinitialiser aucun secret** et
+**sans toucher** messages, brouillons ni rattachements :
+
+```bash
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  run --rm -T --env-from-file .env api python -m fixtures reconcile \
+    --domain hotel-pilote.pierre-ai.fr
+# → 🔗 Rapprochement des boîtes déjà en service (hotel-pilote.pierre-ai.fr) …
+# → Bilan : N boîte(s) examinée(s), R rapprochée(s), A à traiter manuellement.
+```
+
+- **Preuve par le secret prévu**, jamais la seule adresse : le secret **déjà
+  enregistré** doit **ouvrir** le compte distant pour que la preuve soit écrite.
+- `--dry-run` examine **sans écrire**. `--org-id <id>` remplace `--domain` ;
+  sans option, **toutes** les boîtes sans preuve sont examinées.
+- Une boîte **ambiguë** (compte **tiers**, secret **illisible**, lecture en
+  **échec**) est **signalée** « à traiter manuellement » et **continue de
+  fonctionner**. Détails des garde-fous : §4 de `docs/API_CONTRACT.md`.
+
+### Reprise des opérations (états explicites, identifiant prévu)
+
+Une opération qui **parle à Stalwart** peut ne pas recevoir sa réponse (timeout,
+arrêt, réponse perdue) : la base conserve un état **explicite** et **reprenable**.
+**Aucune intervention SQL manuelle** n'est nécessaire.
+
+- **Relance de la même opération** : recréer / re-suspendre / re-supprimer la
+  **même** boîte **reprend** l'opération — **même réservation**, **même
+  identifiant chiffré prévu** (le mot de passe de Pierre et celui de Stalwart
+  restent **cohérents**), **sans** doublon ni libération indue de la place.
+- **Création dont la confirmation s'est perdue** : le compte est **réellement
+  créé** mais la réponse n'est pas reçue (état `failed`, réponse **502**) : la
+  relance **reconnaît** le compte par **preuve vérifiable** (le secret prévu
+  l'ouvre) et remet la boîte en `active` — **sans rester bloquée en 409**.
+- **Suspension en cours** : un état **`suspending`** (coupure Stalwart **non
+  confirmée**) se **reprend** en relançant la **même** route `suspend` ; la
+  relance ne **remet pas** la boîte en service.
+- **Suppression incertaine** : la **place** et les **rattachements** ne sont
+  libérés **qu'après** destruction **confirmée** (ou **absence fiable**) du
+  compte distant ; sinon l'état est conservé (réponse **502**) et reste
+  **reprenable**. Un **compte tiers préexistant n'est jamais détruit**.
+
 ### Tests (PostgreSQL 16 réel)
 
 Les deux migrations sont testées sur une **base neuve** et une **copie peuplée**,
