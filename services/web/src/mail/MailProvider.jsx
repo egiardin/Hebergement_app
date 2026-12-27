@@ -73,6 +73,20 @@ const UNCERTAIN_MESSAGE =
   "L’envoi n’a pas pu être confirmé : il a peut-être été accepté. " +
   "Vérifie les messages envoyés avant de réessayer.";
 
+/** Message d'état : la photo de signature **préparée** a expiré côté serveur. */
+const EXPIRED_PHOTO_MESSAGE =
+  "La photo de signature préparée a expiré. Réessaie de la préparer, ou envoie sans photo.";
+
+/**
+ * Un refus **certain** (422) signalant qu'une pièce référencée a expiré : le
+ * blob temporaire déposé lors de la préparation de la photo a été purgé entre la
+ * reprise du brouillon et l'envoi. La référence `cid`/`blob_id` n'est donc plus
+ * valable — inutile de la renvoyer telle quelle.
+ */
+function isExpiredReference(failure) {
+  return Number(failure?.status) === 422 && /expir/i.test(String(failure?.detail || ""));
+}
+
 /**
  * Une panne **réseau** (ou un serveur momentanément indisponible) justifie de
  * mettre l'action en attente ; un refus métier (4xx) est définitif et ne doit
@@ -1794,6 +1808,24 @@ export function MailProvider({ children }) {
           }
           return true;
         } catch (failure) {
+          // La photo **préparée** d'un brouillon repris peut avoir **expiré**
+          // côté serveur (blob temporaire purgé) : le refus (422) est certain.
+          // On ramène la photo à son état d'échec pour proposer « Réessayer »
+          // (nouveau dépôt, **même** clé d'idempotence) ou « Envoyer sans
+          // photo » (texte, signature écrite et autres pièces conservés) — sans
+          // jamais rejouer l'envoi automatiquement.
+          if (compose.signaturePhoto?.status === "ready" && isExpiredReference(failure)) {
+            updateCompose(id, {
+              signaturePhoto: {
+                ...compose.signaturePhoto,
+                status: "error",
+                error: EXPIRED_PHOTO_MESSAGE,
+              },
+              status: "error",
+              error: EXPIRED_PHOTO_MESSAGE,
+            });
+            return false;
+          }
           updateCompose(id, {
             status: "error",
             error: failure?.detail || "L'envoi a échoué. Ton message est conservé.",

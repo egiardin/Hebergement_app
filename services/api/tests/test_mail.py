@@ -3899,6 +3899,35 @@ def test_signature_photo_upload_rejects_an_oversized_original(photo_app, monkeyp
     assert photo_app.repository.updated is None
 
 
+def test_signature_photo_upload_bounds_the_size_before_reading_the_file(photo_app, monkeypatch):
+    """La borne est appliquée **avant** toute lecture du fichier.
+
+    Des octets qui **ne sont pas** une image sont rejetés par la **taille** (413)
+    et non par le format (422) : la vérification de taille précède l'inspection du
+    contenu, sans jamais matérialiser le fichier en mémoire ni toucher Drive.
+    """
+    monkeypatch.setattr(mail_router, "SIGNATURE_PHOTO_MAX_BYTES", 4)
+    client, drive = photo_client(photo_app)
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("gros.bin", b"%PDF-1.7 ce n'est pas une image", "image/png")},
+    )
+    assert response.status_code == 413
+    assert photo_app.repository.updated is None
+    assert drive.requests == []
+
+
+def test_signature_photo_preview_reuses_the_request_client(photo_app):
+    """L'aperçu suit le cycle de vie de `get_mail` : aucun client HTTP n'est créé
+    en propre (donc rien à fermer à la main après une lecture réussie)."""
+    with_photo(photo_app)
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
+    assert len(photo_app._clients) == 1
+    assert client.get("/api/mail/accounts/1/signature-photo").status_code == 200
+    # Un seul client : celui de la requête, fermé par la dépendance.
+    assert len(photo_app._clients) == 1
+
+
 def test_signature_photo_replacement_trashes_the_previous_original(photo_app):
     """Un remplacement réussi met l'ancien original à la **corbeille** du Drive."""
     with_photo(photo_app)

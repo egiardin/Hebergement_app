@@ -3134,6 +3134,13 @@ async def set_signature_photo(
         file = form.get("file")
         if not isinstance(file, UploadFile) or len(form.getlist("file")) != 1:
             raise fail(422, "Ajoute un seul fichier au champ file.")
+        # Borne **avant** lecture : Starlette annonce la taille reçue sur
+        # `UploadFile.size`. On refuse un fichier trop gros sans le matérialiser
+        # entièrement en mémoire (`await file.read()`). La taille réelle est
+        # revérifiée après lecture (filet si la taille annoncée était absente).
+        declared = getattr(file, "size", None)
+        if declared is not None and declared > SIGNATURE_PHOTO_MAX_BYTES:
+            raise fail(413, "Cette photo dépasse la taille autorisée.")
         data = await file.read()
         name = filename(file.filename)
     if not data:
@@ -3195,41 +3202,35 @@ async def remove_signature_photo(
 
 @router.get("/accounts/{mailbox_id}/signature-photo")
 async def read_signature_photo(
-    mailbox_id: str, repository: MailRepository = Depends(get_repository)
+    mailbox_id: str, mail: MailContext = Depends(get_mail)
 ):
     """Aperçu de la photo de signature (octets lus par l'identité autorisée).
 
     Sert l'**aperçu local** du navigateur (réglages et rédaction), sans exposer
     le dossier Drive. Boîte et organisation sont revérifiées : une boîte non
     visible, une fonctionnalité non configurée ou une boîte sans photo répond
-    **404**.
+    **404**. Le client HTTP suit le cycle de vie de `get_mail` : il est fermé par
+    la dépendance, **après une lecture réussie comme après un échec**.
     """
     account_id = positive_integer(mailbox_id, "mailbox_id", MAX_MAILBOX_ID)
-    http = http_client()
-    mail = MailContext(repository, http)
+    row = await mail.scoped_row(account_id)
+    file_id = row.get("signature_photo_file_id")
+    if not mail.photo_eligible() or not file_id:
+        raise fail(404, "Aucune photo de signature pour cette adresse.")
+    store = mail.photo_store()
     try:
-        row = await mail.scoped_row(account_id)
-        file_id = row.get("signature_photo_file_id")
-        if not mail.photo_eligible() or not file_id:
-            raise fail(404, "Aucune photo de signature pour cette adresse.")
-        store = mail.photo_store()
-        try:
-            photo = await store.fetch(file_id)
-        except SignaturePhotoError as exc:
-            raise photo_failure(exc) from exc
-        return Response(
-            photo.data,
-            media_type=photo.mime_type,
-            headers={
-                "Content-Disposition": "inline",
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "private, no-store",
-            },
-        )
-    except BaseException:
-        with CancelScope(shield=True):
-            await http.aclose()
-        raise
+        photo = await store.fetch(file_id)
+    except SignaturePhotoError as exc:
+        raise photo_failure(exc) from exc
+    return Response(
+        photo.data,
+        media_type=photo.mime_type,
+        headers={
+            "Content-Disposition": "inline",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.post("/accounts/{mailbox_id}/signature-photo/prepare")

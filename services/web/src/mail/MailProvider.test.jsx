@@ -1352,6 +1352,73 @@ describe("MailProvider — photo de signature par boîte", () => {
     await waitFor(() => expect(prepares).toBe(1));
   });
 
+  it("reprend un brouillon dont la photo préparée a expiré : Réessayer ou Envoyer sans photo", async () => {
+    apiState.accounts = [PHOTO_BOXES[0]];
+    // Copie locale portant déjà une référence préparée (`cid`/`blob_id`).
+    seedDrafts([
+      {
+        ...draft(
+          "compose-1",
+          1,
+          "Brouillon photo expirée",
+          '<p>Bonjour</p><div class="pw-signature"><img data-signature-photo="1"' +
+            ' src="/api/mail/accounts/1/signature-photo" alt="Photo de signature">' +
+            "<strong>Dany</strong></div>"
+        ),
+        clientKey: "cle-expiree",
+        signaturePhoto: {
+          status: "ready",
+          cid: "cid-vieux",
+          blob_id: "b-vieux",
+          name: "signature.png",
+          size: 1024,
+          type: "image/png",
+        },
+      },
+    ]);
+    const sent = [];
+    api.post.mockImplementation((path, body) => {
+      if (path === "/mail/send") {
+        sent.push(body);
+        // Le blob préparé a été purgé : Stalwart refuse (422 « expiré »).
+        return Promise.reject(
+          new ApiError(422, "Une pièce jointe a expiré ou est introuvable.")
+        );
+      }
+      return Promise.resolve({ states: {}, changed: {} });
+    });
+
+    render(composeHarnessTree("/messagerie/1/inbox"));
+    await waitFor(() => expect(screen.getByTestId("resumables").textContent).toBe("1"));
+    fireEvent.click(screen.getByTestId("resume-compose-1"));
+    await waitFor(() => expect(screen.getByTestId("composes").textContent).toBe("1"));
+
+    // La référence préparée est **réutilisée** : aucune nouvelle préparation.
+    expect(screen.getByTestId("photoStatuses").textContent).toBe("ready:cid-vieux");
+
+    // Envoi : le refus certain (422 « expiré ») propose les deux issues.
+    fireEvent.click(screen.getByTestId(/^send-/));
+    await screen.findByText("Réessayer");
+    expect(screen.getByText("Envoyer sans photo")).toBeTruthy();
+    // Aucun renvoi automatique : un seul appel d'envoi.
+    expect(sent).toHaveLength(1);
+    // Le texte, la signature écrite et la rédaction elle-même sont conservés.
+    const body = screen.getByTestId("bodies").textContent;
+    expect(body).toContain("Bonjour");
+    expect(body).toContain("Dany");
+    expect(screen.getByTestId("composes").textContent).toBe("1");
+
+    // « Envoyer sans photo » repart avec la **même** clé d'idempotence ; l'image
+    // est retirée mais le texte de signature reste.
+    fireEvent.click(screen.getByText("Envoyer sans photo"));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1].client_key).toBe(sent[0].client_key);
+    expect(sent[1].html_body).not.toContain("data-signature-photo");
+    expect(sent[1].html_body).toContain("Dany");
+    expect(sent[1].attachment_ids).toEqual([]);
+    expect(sent[1].inline_ids).toEqual([]);
+  });
+
   it("conserve la photo préparée lors d'un changement rapide de boîte", async () => {
     apiState.accounts = [PHOTO_BOXES[0], PHOTO_BOXES[1]];
     const prepareCalls = [];
