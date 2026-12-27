@@ -343,7 +343,11 @@ Réponse 200 :
                               "measure": "envoi confirmé par le serveur du formulaire", "sessions": 1 } ],
                  "overlap_note": "Une même visite peut cumuler plusieurs actions…" },
     "sources": { "status": "ok", "total_sessions": 3,
-                 "channels": [ { "channel": "search_engines", "label": "Moteurs de recherche",
+                 "channels": [ { "channel": "ai", "label": "Visites issues d'une IA",
+                                 "sessions": 1, "share": 0.3333,
+                                 "action_sessions": 1, "paid_sessions": 0,
+                                 "actions_by_type": { "book": 1, "call": 0 } },
+                               { "channel": "search_engines", "label": "Moteurs de recherche",
                                  "sessions": 2, "share": 0.6667,
                                  "action_sessions": 1, "paid_sessions": 0 } ] },
     "ai":      { "status": "ok",
@@ -391,6 +395,22 @@ Réponse 200 :
   puis « Accès direct ou origine inconnue ». Le total des canaux est **toujours
   égal** au total des visites. `paid_sessions` conserve le détail payant de
   Google Hotels / campagnes lorsqu'un marquage le fournit.
+  - **Visites issues d'une IA** (`channel: "ai"`) : provenance reconnue sur une
+    **liste explicite** d'assistants (ChatGPT, Claude, Perplexity) — valeurs
+    `utm_source` (`chatgpt.com`, `claude.ai`, `perplexity.ai`…) **ou** hôtes
+    référents. La comparaison porte sur le **véritable nom d'hôte** (jamais une
+    sous-chaîne de l'URL) : `chatgpt.com.exemple.fr` n'est **pas** reconnu comme
+    IA. Évaluée **après** les campagnes déjà reconnues, elle **ne change pas**
+    leur priorité. La ligne provient **uniquement** des **événements d'audience**
+    (`site_events`) : elle **ne lit pas** `bot_hits` et **ne déduit rien** du
+    User-Agent ; la carte « Services IA » (D) garde son circuit.
+  - La ligne `ai` porte en plus un champ **rétro-compatible**
+    `actions_by_type` (`{ "book", "call" }`) : le nombre de **sessions** de ce
+    canal ayant cliqué vers le **moteur de réservation** (`book`) ou le
+    **téléphone** (`call`). Chaque session compte **une fois par type** (deux
+    clics « Réserver » = une visite) et **une fois** dans `action_sessions` si
+    elle a réservé **et/ou** appelé. Le référent est lu sous le nom **`referer`**
+    (colonne renvoyée par PostgreSQL), harmonisé avec le classificateur.
 - **Services IA (D)** : `services` = services observés (nom, catégorie, requêtes) ;
   `top_content` = top 3 des contenus servis avec **réponse réussie** (HTTP < 400),
   ressources techniques écartées. `category` distingue `search` (recherche),

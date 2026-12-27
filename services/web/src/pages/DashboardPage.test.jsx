@@ -274,6 +274,81 @@ describe("DashboardPage — rendu du résumé", () => {
     ).toBeNull();
   });
 
+  it("affiche la provenance IA : visites, part et actions Réserver/Appeler", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: {
+        ...SUMMARY.cards,
+        sources: {
+          status: "ok",
+          total_sessions: 9,
+          channels: [
+            {
+              channel: "ai",
+              label: "Visites issues d'une IA",
+              sessions: 3,
+              share: 0.3333,
+              action_sessions: 2,
+              paid_sessions: 0,
+              actions_by_type: { book: 2, call: 1 },
+            },
+            {
+              channel: "direct",
+              label: "Accès direct ou origine inconnue",
+              sessions: 6,
+              share: 0.6667,
+              action_sessions: 0,
+              paid_sessions: 0,
+            },
+          ],
+        },
+      },
+    });
+    render(<DashboardPage />);
+
+    // Phrase du lot : « N visites issues d'une IA · M avec action ».
+    expect(await screen.findByText(/3 visites issues d'une IA · 2 avec action/)).toBeTruthy();
+    // Part du total, puis le détail des clics « Réserver » / « Appeler ».
+    expect(screen.getByText("33 %")).toBeTruthy();
+    expect(screen.getByText(/Réserver 2 · Appeler 1/)).toBeTruthy();
+  });
+
+  it("affiche « 1 visite issue d'une IA » au singulier", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: {
+        ...SUMMARY.cards,
+        sources: {
+          status: "ok",
+          total_sessions: 4,
+          channels: [
+            {
+              channel: "ai",
+              label: "Visites issues d'une IA",
+              sessions: 1,
+              share: 0.25,
+              action_sessions: 1,
+              paid_sessions: 0,
+              actions_by_type: { book: 1, call: 1 },
+            },
+            {
+              channel: "direct",
+              label: "Accès direct ou origine inconnue",
+              sessions: 3,
+              share: 0.75,
+              action_sessions: 0,
+              paid_sessions: 0,
+            },
+          ],
+        },
+      },
+    });
+    render(<DashboardPage />);
+
+    expect(await screen.findByText(/1 visite issue d'une IA · 1 avec action/)).toBeTruthy();
+    expect(screen.getByText(/Réserver 1 · Appeler 1/)).toBeTruthy();
+  });
+
   it("relance une requête après le remontage StrictMode (nettoyage libère la requête)", async () => {
     get.mockResolvedValue(SUMMARY);
     render(
