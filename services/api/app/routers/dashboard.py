@@ -125,7 +125,10 @@ def summary(
     if period not in dashboard.PERIODS:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Période invalide : valeurs acceptées « 7d », « 1m » ou « 3m ».",
+            detail=(
+                "Période invalide : valeurs acceptées « 7d », « 1m », « 3m » "
+                "ou « today »."
+            ),
         )
 
     target = resolve_domain(user, domain)
@@ -157,8 +160,14 @@ def summary(
         coverage = "partial"
     else:
         coverage = "full"
-    # Comparaison possible seulement si la fenêtre précédente est entièrement couverte.
-    compare = first_ts is not None and first_ts <= window["previous"]["start"]
+    # Comparaison possible seulement si la fenêtre précédente est entièrement
+    # couverte. La journée en cours (« today ») est **partielle** : on ne la
+    # compare pas à la veille complète (`live` écarte la comparaison).
+    compare = (
+        not window["live"]
+        and first_ts is not None
+        and first_ts <= window["previous"]["start"]
+    )
     previous = _source(
         lambda: _read(
             repo,
@@ -174,12 +183,17 @@ def summary(
     # Chaque carte est calculée en isolation : si une source tombe (ex. table des
     # bots indisponible), les cartes des autres sources restent lisibles.
     def _audience_card():
-        # La série journalière (courbe) réutilise les événements de la source
-        # « audience » déjà chargée : aucune lecture de base supplémentaire. Elle
-        # porte sa propre couverture (jours avant la première mesure « non
-        # couverts »), déduplique par jour et conserve les totaux de la période.
+        # La série (courbe) réutilise les événements de la source « audience »
+        # déjà chargée : aucune lecture de base supplémentaire. Elle porte sa
+        # propre couverture (points avant la première mesure « non couverts »),
+        # déduplique par point et conserve les totaux de la période. La
+        # granularité suit la fenêtre : un point par **jour** sur les périodes
+        # complètes, un point par **heure** sur la journée en cours (mode direct).
         data = dashboard.count_visits(audience(), previous())
-        data["series"] = dashboard.count_series(audience(), window, first_ts)
+        if window["granularity"] == "hour":
+            data["series"] = dashboard.count_series_hours(audience(), window, first_ts)
+        else:
+            data["series"] = dashboard.count_series(audience(), window, first_ts)
         return data
 
     cards = {
@@ -216,6 +230,8 @@ def summary(
             "previous_end": dashboard.iso(window["previous"]["end"]),
             "days": window["days"],
             "timezone": window["timezone"],
+            "granularity": window["granularity"],
+            "live": window["live"],
             "coverage": coverage,
             "compare": compare,
         },

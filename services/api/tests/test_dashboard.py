@@ -218,6 +218,67 @@ def test_count_series_marks_every_day_uncovered_without_measure():
 
 
 # ===========================================================================
+# Moteur — période « today » et série horaire (mode direct)
+# ===========================================================================
+def test_resolve_period_today_is_live_and_hourly():
+    # « Aujourd'hui · en direct » : seule fenêtre **non terminée**, de 0 h à
+    # maintenant, granularité horaire, comparaison écartée.
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    window = dashboard.resolve_period("today", now, "Europe/Paris")
+    assert window["granularity"] == "hour"
+    assert window["live"] is True
+    assert window["days"] == 1
+    assert window["start"].isoformat().startswith("2026-12-10T00:00")
+    assert window["end"] == now.astimezone(PARIS)
+    # Fenêtre précédente = la veille complète (0 h → 0 h), jamais comparée.
+    assert window["previous"]["end"] == window["start"]
+    assert window["previous"]["start"].isoformat().startswith("2026-12-09T00:00")
+
+
+def test_count_series_hours_one_point_per_hour_from_midnight():
+    window = dashboard.resolve_period("today", datetime(2026, 12, 10, 12, 0, tzinfo=UTC), "Europe/Paris")
+    events = [
+        {"id": 1, "session_id": "S1", "event_type": "pageview", "path": "/", "ts": _paris(10, 9)},
+        {"id": 2, "session_id": "S1", "event_type": "action", "action": "call", "path": "/", "ts": _paris(10, 9)},
+        {"id": 3, "session_id": "S2", "event_type": "pageview", "path": "/", "ts": _paris(10, 12)},
+    ]
+    # La mesure a démarré à 8 h : les heures d'avant ne sont pas couvertes.
+    series = dashboard.count_series_hours(events, window, first_ts=_paris(10, 8))
+
+    assert series["granularity"] == "hour"
+    assert series["unit"] == "visites"
+    # De 0 h à 13 h (heure courante incluse) : la courbe s'allonge au fil du jour.
+    assert len(series["points"]) == 14
+    by_hour = {point["hour"]: point for point in series["points"]}
+
+    # Heure antérieure à la première mesure : non couverte, jamais zéro.
+    assert by_hour["07:00"]["covered"] is False
+    assert by_hour["07:00"]["visits"] is None
+    assert by_hour["07:00"]["action_visits"] is None
+    # Heure couverte sans activité : un vrai zéro.
+    assert by_hour["08:00"]["covered"] is True
+    assert by_hour["08:00"]["visits"] == 0
+    assert by_hour["08:00"]["action_visits"] == 0
+    # Une session qui agit deux fois dans la même heure : une visite, une action.
+    assert by_hour["09:00"]["visits"] == 1
+    assert by_hour["09:00"]["action_visits"] == 1
+    assert by_hour["12:00"]["visits"] == 1
+    assert by_hour["12:00"]["action_visits"] == 0
+
+    # Totaux de la période dédupliqués, fournis à part.
+    assert series["totals"] == {"visits": 2, "action_visits": 1}
+
+
+def test_count_series_hours_marks_every_hour_uncovered_without_measure():
+    window = dashboard.resolve_period("today", datetime(2026, 12, 10, 3, 0, tzinfo=UTC), "Europe/Paris")
+    series = dashboard.count_series_hours([], window, first_ts=None)
+    # 0 h → 4 h (heure courante incluse) : 5 points, tous non couverts.
+    assert len(series["points"]) == 5
+    assert all(point["covered"] is False and point["visits"] is None for point in series["points"])
+    assert series["totals"] == {"visits": 0, "action_visits": 0}
+
+
+# ===========================================================================
 # Moteur — services IA
 # ===========================================================================
 def test_count_ai_ranks_by_success_and_drops_technical():
@@ -308,6 +369,36 @@ def test_summary_exposes_the_daily_series(client, client_user):
     covered = [point for point in series["points"] if point["covered"]]
     assert sum(point["visits"] for point in covered) == 1
     assert sum(point["action_visits"] for point in covered) == 1
+
+
+def test_summary_switches_to_the_hourly_live_series(client, client_user):
+    # Mode « Aujourd'hui · en direct » : fenêtre de 0 h à maintenant, un point
+    # par heure, comparaison avec la veille écartée (journée partielle).
+    now = datetime.now(UTC)
+    client.post(
+        "/api/dashboard/collect",
+        json={
+            "events": [
+                _event("A", "pageview", key="today-a", occurred_at=now.isoformat()),
+                _event("A", "action", action="book", key="today-book", occurred_at=now.isoformat()),
+            ]
+        },
+    )
+    body = client.get("/api/dashboard/summary?period=today", headers=_header(client_user)).json()
+    assert body["period"]["key"] == "today"
+    assert body["period"]["granularity"] == "hour"
+    assert body["period"]["live"] is True
+    assert body["period"]["compare"] is False
+
+    series = body["cards"]["visits"]["series"]
+    assert series["granularity"] == "hour"
+    assert all("hour" in point and "slot" in point for point in series["points"])
+    assert series["totals"] == {"visits": 1, "action_visits": 1}
+    covered = [point for point in series["points"] if point["covered"]]
+    assert sum(point["visits"] for point in covered) == 1
+    assert sum(point["action_visits"] for point in covered) == 1
+    # La journée en cours ne se compare pas à la veille complète.
+    assert "previous_sessions" not in body["cards"]["visits"]
 
 
 def test_collect_validates_site_action_and_batch(client):

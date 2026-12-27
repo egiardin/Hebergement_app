@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 const { auth, get } = vi.hoisted(() => ({
   auth: { user: { org_name: "Hôtel A", role: "client" }, isAdmin: false },
@@ -10,6 +10,7 @@ vi.mock("../auth/AuthProvider.jsx", () => ({ useAuth: () => auth }));
 vi.mock("../lib/api.js", () => ({ api: { get } }));
 
 import DashboardPage, {
+  axisTicks,
   formatSeriesDay,
   previousDayLabel,
   selectLabelIndices,
@@ -91,6 +92,26 @@ describe("seriesPointLabel — valeur exacte accessible de chaque point", () => 
     expect(
       seriesPointLabel({ day: "2026-12-03", covered: false, visits: null, action_visits: null })
     ).toBe("03 décembre 2026 : non couvert (mesure non démarrée)");
+  });
+});
+
+/**
+ * Axe vertical de la courbe : gradué en **nombres entiers à partir de zéro**,
+ * avec une grille horizontale — jamais de décimale, jamais un axe tronqué.
+ */
+describe("axisTicks — axe en nombres entiers depuis zéro", () => {
+  it("commence toujours à 0 et n'utilise que des entiers", () => {
+    expect(axisTicks(5)).toEqual([0, 2, 4, 6]);
+    expect(axisTicks(3)).toEqual([0, 1, 2, 3]);
+    expect(axisTicks(1)).toEqual([0, 1]);
+    const ticks = axisTicks(42);
+    expect(ticks[0]).toBe(0);
+    ticks.forEach((tick) => expect(Number.isInteger(tick)).toBe(true));
+  });
+
+  it("couvre toujours le maximum observé", () => {
+    expect(axisTicks(42).at(-1)).toBeGreaterThanOrEqual(42);
+    expect(axisTicks(9).at(-1)).toBeGreaterThanOrEqual(9);
   });
 });
 
@@ -195,30 +216,39 @@ describe("DashboardPage — rendu du résumé", () => {
     get.mockResolvedValue(SUMMARY);
     render(<DashboardPage />);
 
-    // Totaux visibles en haut, dont le 22 % de l'exemple de recette.
-    expect(await screen.findByText(/22 %/)).toBeTruthy();
+    // Total de visites et comparaison visibles au-dessus de la courbe.
+    expect(await screen.findByText(/22 % des visites/)).toBeTruthy();
     expect(screen.getByText("visites mesurées")).toBeTruthy();
 
-    // Courbe journalière : deux séries, valeur exacte de chaque point accessible.
+    // Courbe : deux séries, axe « Visites », valeur exacte de chaque point.
     const chart = screen.getByRole("img", {
       name: /Courbe journalière des visites et des visites avec action/,
     });
     expect(chart).toBeTruthy();
+    // Unité de l'axe vertical « Visites » + série légendée « Visites ».
+    expect(screen.getAllByText("Visites").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("04 décembre 2026 : 5 visites, 1 avec action")).toBeTruthy();
     expect(screen.getByText("03 décembre 2026 : non couvert (mesure non démarrée)")).toBeTruthy();
-    expect(screen.getByText(/Totaux de la période : 9 visites, 2 avec action/)).toBeTruthy();
+    // Totaux de la période **au-dessus** de la courbe, jamais répétés en dessous.
+    expect(screen.getAllByText(/Totaux de la période : 9 visites, 2 avec action/)).toHaveLength(1);
 
-    // Trois barres d'action, dont « Réserver » décrit comme un clic de réservation.
-    expect(screen.getByText("Appeler")).toBeTruthy();
-    expect(screen.getByText("Réserver")).toBeTruthy();
-    expect(screen.getByText("Formulaire envoyé")).toBeTruthy();
+    // Trois barres d'action, échelle 0-100 %, « Réserver » = clic de réservation.
+    expect(screen.getByText("Appeler · 2 sur 9 (22 %)")).toBeTruthy();
+    expect(screen.getByText("Réserver · 2 sur 9 (22 %)")).toBeTruthy();
+    expect(screen.getByText("Formulaire envoyé · 0 sur 9 (0 %)")).toBeTruthy();
     expect(screen.getByText("clic vers le moteur de réservation")).toBeTruthy();
+    // Total dédupliqué des visites avec action (une visite peut cumuler).
+    const actionsCard = screen
+      .getByRole("heading", { name: "Visites avec action" })
+      .closest("section");
+    expect(within(actionsCard).getByText("2")).toBeTruthy();
 
     // Provenance unique : une seule ligne lisible.
     expect(screen.getByText(/9 visites · 100 %/)).toBeTruthy();
     expect(screen.getByText(/Accès direct ou origine inconnue/)).toBeTruthy();
 
-    // Services IA : unité « requêtes » et catégorie renvoyée par l'API.
+    // Services IA : échelle en requêtes et catégorie renvoyée par l'API.
+    expect(screen.getByText("Échelle : 0 à 40 requêtes sur la période.")).toBeTruthy();
     expect(screen.getAllByText("requêtes")).toHaveLength(2);
     expect(screen.getByText("entraînement")).toBeTruthy();
     expect(screen.getByText("recherche")).toBeTruthy();
@@ -241,5 +271,174 @@ describe("DashboardPage — rendu du résumé", () => {
     expect(
       screen.queryByRole("img", { name: /Courbe journalière/ })
     ).toBeNull();
+  });
+});
+
+/** Infobulle unique : la date et **les deux** valeurs exactes, au survol comme au clavier. */
+describe("Courbe — infobulle et zone non mesurée", () => {
+  it("affiche la date et les deux valeurs dans la même infobulle (survol, clavier)", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    const hit = screen.getByRole("button", {
+      name: "04 décembre 2026 : 5 visites, 1 avec action",
+    });
+    fireEvent.mouseEnter(hit);
+    let tip = screen.getByRole("tooltip");
+    expect(within(tip).getByText("04 décembre 2026")).toBeTruthy();
+    expect(within(tip).getByText("Visites :")).toBeTruthy();
+    expect(within(tip).getByText("Visites avec action :")).toBeTruthy();
+    expect(within(tip).getByText("5")).toBeTruthy();
+    expect(within(tip).getByText("1")).toBeTruthy();
+
+    fireEvent.mouseLeave(hit);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    // Le focus clavier ouvre la même infobulle.
+    const other = screen.getByRole("button", {
+      name: "05 décembre 2026 : 4 visites, 2 avec action",
+    });
+    fireEvent.focus(other);
+    tip = screen.getByRole("tooltip");
+    expect(within(tip).getByText("05 décembre 2026")).toBeTruthy();
+    expect(within(tip).getByText("4")).toBeTruthy();
+    fireEvent.blur(other);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("identifie la zone « avant le début de la mesure » et laisse un jour non mesuré vide", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    expect(screen.getByText("Avant le début de la mesure")).toBeTruthy();
+
+    // Un jour sans mesure n'a aucune valeur : l'infobulle le dit explicitement.
+    const hit = screen.getByRole("button", {
+      name: "03 décembre 2026 : non couvert (mesure non démarrée)",
+    });
+    fireEvent.click(hit);
+    const tip = screen.getByRole("tooltip");
+    expect(within(tip).getByText("Non mesuré (avant le début de la mesure)")).toBeTruthy();
+  });
+
+  it("garde les deux marqueurs lisibles quand visites = avec action", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: {
+        ...SUMMARY.cards,
+        visits: {
+          ...SUMMARY.cards.visits,
+          series: {
+            unit: "visites",
+            totals: { visits: 3, action_visits: 3 },
+            points: [{ day: "2026-12-04", covered: true, visits: 3, action_visits: 3 }],
+          },
+        },
+      },
+    });
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    const hit = screen.getByRole("button", {
+      name: "04 décembre 2026 : 3 visites, 3 avec action",
+    });
+    fireEvent.mouseEnter(hit);
+    const tip = screen.getByRole("tooltip");
+    // Les deux séries portent la même valeur : les deux restent affichées.
+    expect(within(tip).getAllByText("3")).toHaveLength(2);
+  });
+});
+
+/**
+ * Mode « Aujourd'hui · en direct » : la courbe passe à l'heure et la page se
+ * rafraîchit toutes les 10 s **tant que l'onglet est visible**, sans vider la
+ * page (aucun état « chargement » pendant le rafraîchissement silencieux).
+ */
+const LIVE_SUMMARY = {
+  ...SUMMARY,
+  period: {
+    ...SUMMARY.period,
+    key: "today",
+    label: "Aujourd'hui",
+    start: "2026-12-10T00:00:00Z",
+    end: "2026-12-10T08:00:00Z",
+    granularity: "hour",
+    live: true,
+    coverage: "full",
+    compare: false,
+  },
+  cards: {
+    ...SUMMARY.cards,
+    visits: {
+      status: "ok",
+      sessions: 9,
+      top_pages: [{ path: "/chambres", sessions: 3 }],
+      series: {
+        unit: "visites",
+        granularity: "hour",
+        totals: { visits: 9, action_visits: 2 },
+        points: [
+          { hour: "00:00", slot: "2026-12-10T00:00:00+01:00", covered: true, visits: 1, action_visits: 0 },
+          { hour: "08:00", slot: "2026-12-10T08:00:00+01:00", covered: true, visits: 3, action_visits: 2 },
+        ],
+      },
+    },
+  },
+};
+
+describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("rafraîchit toutes les 10 s, onglet visible, sans vider la page", async () => {
+    vi.useFakeTimers();
+    let resolveRefresh = null;
+    let todayCalls = 0;
+    get.mockImplementation((url) => {
+      if (String(url).includes("today")) {
+        todayCalls += 1;
+        if (todayCalls === 1) return Promise.resolve(LIVE_SUMMARY);
+        return new Promise((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return Promise.resolve(SUMMARY);
+    });
+
+    render(<DashboardPage />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("GPTBot")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Aujourd'hui · en direct" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("En direct · actualisation 10 s")).toBeTruthy();
+    expect(screen.getByText(/des 9 visites mesurées/)).toBeTruthy();
+
+    const before = get.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10000);
+    });
+    // Un rafraîchissement a bien été déclenché au bout de 10 s.
+    expect(get.mock.calls.length).toBeGreaterThan(before);
+    // La requête est encore en vol : la page **conserve** ses données (pas de clignotement).
+    expect(screen.queryByText("visites mesurées")).toBeTruthy();
+
+    // À réception, la nouvelle donnée remplace l'ancienne sans rechargement.
+    await act(async () => {
+      resolveRefresh({
+        ...LIVE_SUMMARY,
+        cards: {
+          ...LIVE_SUMMARY.cards,
+          visits: { ...LIVE_SUMMARY.cards.visits, sessions: 12 },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("12")).toBeTruthy();
   });
 });
