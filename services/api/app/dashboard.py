@@ -434,6 +434,14 @@ def _series_totals(events: list[dict]) -> dict:
     }
 
 
+def _utc_offset_label(delta: timedelta) -> str:
+    """Décalage horaire lisible d'un créneau : « UTC+2 », « UTC+5:30 », « UTC-4 »."""
+    total_minutes = int(delta.total_seconds()) // 60
+    sign = "+" if total_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"UTC{sign}{hours}" + (f":{minutes:02d}" if minutes else "")
+
+
 def count_series_hours(events: list[dict], window: dict, first_ts: Optional[datetime] = None) -> dict:
     """Carte A (courbe) en mode **« Aujourd'hui · en direct »** — un point par
     **heure**, de 0 h à l'heure courante (`window["end"]`).
@@ -444,17 +452,25 @@ def count_series_hours(events: list[dict], window: dict, first_ts: Optional[date
     `covered: False` avec des valeurs `null` (non mesurée) ; une heure **couverte
     sans activité** porte `0`. La courbe s'**allonge** au fil de la journée : le
     nombre de points suit l'heure courante.
+
+    Les créneaux suivent le temps **réellement écoulé** (arithmétique en UTC), et
+    non l'heure murale : au **passage à l'heure d'été**, l'heure sautée (02 h → 03 h
+    au printemps) n'a donc **aucun créneau** ; au **passage à l'heure d'hiver**,
+    les **deux** créneaux de 02 h existent et sont distingués par leur décalage
+    horaire (« 02:00 (UTC+2) » puis « 02:00 (UTC+1) »). La déduplication reste
+    faite par créneau, et le **total de la journée** dédupliqué à part.
     """
     zone = window["start"].tzinfo or timezone.utc
-    start = window["start"]
-    end = window["end"]
-    # Nombre d'heures écoulées depuis 0 h, heure courante **incluse** (borne
-    # absolue : sûr au changement d'heure, où une journée fait 23 ou 25 heures).
-    elapsed = int((end - start).total_seconds() // 3600)
-    hours = [start + timedelta(hours=offset) for offset in range(elapsed + 1)]
-    index_by_hour = {slot.astimezone(zone).strftime("%Y-%m-%dT%H"): i for i, slot in enumerate(hours)}
-    visits: list[set[str]] = [set() for _ in hours]
-    action_visits: list[set[str]] = [set() for _ in hours]
+    start_utc = window["start"].astimezone(timezone.utc)
+    end_utc = window["end"].astimezone(timezone.utc)
+    # Nombre d'heures écoulées depuis 0 h, heure courante **incluse** (en absolu :
+    # une journée de changement d'heure fait 23 ou 25 heures réelles).
+    elapsed = int((end_utc - start_utc).total_seconds() // 3600)
+    slots = [start_utc + timedelta(hours=offset) for offset in range(elapsed + 1)]
+
+    hour_delta = timedelta(hours=1)
+    visits: list[set[str]] = [set() for _ in slots]
+    action_visits: list[set[str]] = [set() for _ in slots]
 
     for event in events:
         session_id = event.get("session_id")
@@ -463,8 +479,10 @@ def count_series_hours(events: list[dict], window: dict, first_ts: Optional[date
             continue
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
-        index = index_by_hour.get(ts.astimezone(zone).strftime("%Y-%m-%dT%H"))
-        if index is None:
+        # Index par **instant absolu** : les deux créneaux de 02 h du passage à
+        # l'heure d'hiver (décalages différents) restent bien distincts.
+        index = (ts.astimezone(timezone.utc) - start_utc) // hour_delta
+        if not 0 <= index <= elapsed:
             continue
         visits[index].add(session_id)
         if event.get("event_type") == "action":
@@ -478,13 +496,21 @@ def count_series_hours(events: list[dict], window: dict, first_ts: Optional[date
             first_ts = first_ts.replace(tzinfo=timezone.utc)
         coverage_from = first_ts.astimezone(zone).replace(minute=0, second=0, microsecond=0)
 
+    local_times = [slot.astimezone(zone) for slot in slots]
+    labels = [local.strftime("%H:00") for local in local_times]
+    duplicated = {label for label in labels if labels.count(label) > 1}
+
     points = []
-    for i, slot in enumerate(hours):
-        local = slot.astimezone(zone)
+    for i, local in enumerate(local_times):
+        hour = labels[i]
+        if hour in duplicated:
+            # Deux créneaux à la même heure murale (passage à l'heure d'hiver) :
+            # on les distingue par leur décalage horaire.
+            hour = f"{hour} ({_utc_offset_label(local.utcoffset())})"
         covered = coverage_from is not None and local >= coverage_from
         points.append(
             {
-                "hour": local.strftime("%H:00"),
+                "hour": hour,
                 "slot": local.isoformat(),
                 "covered": covered,
                 "visits": len(visits[i]) if covered else None,

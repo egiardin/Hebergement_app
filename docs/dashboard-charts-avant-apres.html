@@ -7,7 +7,7 @@
 <style>
   :root {
     --ink: #10221a; --muted: #656e65; --line: #e3e3dc; --soft: #eef3ec;
-    --forest: #568B47; --forest-dark: #103d2c; --cream: #f6faf7;
+    --forest: #568B47; --forest-dark: #103d2c;
     --warn: #9a6b14; --warn-bg: #fdf3dd;
   }
   * { box-sizing: border-box; }
@@ -34,7 +34,6 @@
   .totals { font-size: 11px; font-weight: 700; color: var(--muted); margin: 10px 0 0; }
   .barrow { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
   .barrow .lbl { font-size: 12.5px; font-weight: 700; }
-  .barrow .measure { font-size: 11px; color: var(--muted); }
   .track { height: 10px; width: 100%; background: var(--soft); border-radius: 999px; overflow: hidden; }
   .fill { height: 100%; border-radius: 999px; background: var(--forest); }
   .service { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
@@ -44,25 +43,25 @@
     color: var(--muted); margin-bottom: 8px; }
   .legend span { display: inline-flex; align-items: center; gap: 6px; }
   .swatch { width: 20px; height: 8px; display: inline-block; }
-  .zone-key { width: 12px; height: 10px; background: var(--cream); border: 1px solid var(--line);
-    border-radius: 2px; display: inline-block; }
   .chartwrap { position: relative; }
   .tooltip { position: absolute; transform: translateX(-50%); background: #fff; border: 1px solid var(--line);
     border-radius: 8px; padding: 6px 10px; font-size: 11px; box-shadow: 0 2px 8px rgba(16,34,26,.12);
-    pointer-events: none; }
+    pointer-events: none; z-index: 2; }
+  .tooltip[hidden] { display: none; }
   .tooltip b { display: block; }
   .tooltip .v { color: var(--muted); }
   .tooltip .v b { display: inline; }
-  .zone-note { position: absolute; transform: translateY(-50%); font-size: 10px; font-weight: 700;
-    color: var(--muted); overflow: hidden; white-space: nowrap; }
-  ul.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  /* Zones de survol (boutons transparents) au-dessus de chaque point */
+  .hit { position: absolute; top: 0; height: 100%; border: 0; padding: 0; margin: 0;
+    background: transparent; cursor: pointer; }
+  .hit:focus-visible { outline: 2px solid var(--forest); outline-offset: 2px; border-radius: 6px; }
   svg { width: 100%; height: auto; display: block; }
   .kpi-list { margin: 4px 0 0; }
   .kpi-list li { display: flex; justify-content: space-between; gap: 10px; font-size: 12px;
     border-bottom: 1px solid var(--line); padding: 6px 0; }
   .kpi-list li:last-child { border-bottom: 0; }
   .kpi-list .val { font-weight: 700; }
-  .kpi-list .hint { color: var(--muted); font-weight: 400; margin-left: 6px; }
+  .kpi-list .hint-inline { color: var(--muted); font-weight: 400; margin-left: 6px; }
   footer { margin-top: 30px; color: var(--muted); font-size: 12px; }
 </style>
 </head>
@@ -104,8 +103,8 @@
           <p class="totals">Totaux de la période : 9 visites, 2 avec action.</p>
           <p class="sub" style="margin-top:8px">Pages après l'accueil</p>
           <ul class="kpi-list">
-            <li><span>/chambres</span><span class="val">3<span class="hint">visites</span></span></li>
-            <li><span>/spa</span><span class="val">2<span class="hint">visites</span></span></li>
+            <li><span>/chambres</span><span class="val">3<span class="hint-inline">visites</span></span></li>
+            <li><span>/spa</span><span class="val">2<span class="hint-inline">visites</span></span></li>
           </ul>
         </div>
 
@@ -151,25 +150,21 @@
       <h2>Après — <b>lisible</b></h2>
       <div class="cards">
 
-        <!-- Courbe après : axe entier depuis zéro, grille, unité, infobulle, zone non mesurée -->
+        <!-- Courbe après : axe entier depuis zéro, grille, unité, infobulle interactive -->
         <div class="card">
           <h3>Visites du site</h3>
           <p class="big">9</p>
           <p class="sub">visites mesurées</p>
-          <p class="sub">Comparaison indisponible : période précédente non couverte.</p>
           <p class="totals">Totaux de la période : 9 visites, 2 avec action.</p>
 
           <figure style="margin:12px 0 0">
             <div class="legend">
               <span><svg class="swatch" viewBox="0 0 20 8"><line x1="0" y1="4" x2="20" y2="4" stroke="#568B47" stroke-width="2"/></svg>Visites</span>
               <span><svg class="swatch" viewBox="0 0 20 8"><line x1="0" y1="4" x2="20" y2="4" stroke="#103d2c" stroke-width="2" stroke-dasharray="5 4"/></svg>Visites avec action</span>
-              <span><span class="zone-key"></span>Avant la mesure</span>
             </div>
-            <div class="chartwrap">
+            <div class="chartwrap" id="chart">
               <svg viewBox="0 0 480 180" role="img"
                    aria-label="Courbe journalière des visites et des visites avec action">
-                <!-- zone avant le début de la mesure -->
-                <rect x="0" y="22" width="144.5" height="132" fill="#f6faf7"/>
                 <text x="0" y="12" font-size="10" font-weight="bold" fill="#656e65">Visites</text>
                 <!-- grille + graduations entières depuis zéro -->
                 <g font-size="10" fill="#656e65">
@@ -179,25 +174,21 @@
                   <line x1="38" y1="55"  x2="464" y2="55"  stroke="#eaeae5"/><text x="32" y="58.5" text-anchor="end">3</text>
                   <line x1="38" y1="22"  x2="464" y2="22"  stroke="#eaeae5"/><text x="32" y="25.5" text-anchor="end">4</text>
                 </g>
-                <!-- frontière de mesure -->
-                <line x1="144.5" y1="22" x2="144.5" y2="154" stroke="#dcdcd4" stroke-dasharray="4 3"/>
-                <!-- repère du point actif (05/12) -->
-                <line x1="180" y1="22" x2="180" y2="154" stroke="#c9d3c6"/>
                 <!-- série Visites (plein) -->
                 <polyline fill="none" stroke="#568B47" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"
                   points="180,88 251,22 322,154 393,121 464,88"/>
                 <!-- série Visites avec action (tireté) -->
                 <polyline fill="none" stroke="#103d2c" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round" stroke-linecap="round"
                   points="180,88 251,154 322,154 393,154 464,88"/>
-                <!-- marqueurs visites : disque plein -->
+                <!-- marqueurs « Visites » : petits points pleins -->
                 <g fill="#568B47">
                   <circle cx="180" cy="88" r="3"/><circle cx="251" cy="22" r="3"/>
                   <circle cx="322" cy="154" r="3"/><circle cx="393" cy="121" r="3"/><circle cx="464" cy="88" r="3"/>
                 </g>
-                <!-- marqueurs action : anneau ; 05/12 se superpose au disque sans le décaler -->
-                <g fill="none" stroke="#103d2c" stroke-width="2">
-                  <circle cx="180" cy="88" r="5"/><circle cx="251" cy="154" r="5"/>
-                  <circle cx="322" cy="154" r="5"/><circle cx="393" cy="154" r="5"/><circle cx="464" cy="88" r="5"/>
+                <!-- marqueurs « Visites avec action » : petits points à liseré clair (lisibles superposés) -->
+                <g fill="#103d2c" stroke="#ffffff" stroke-width="1.8">
+                  <circle cx="180" cy="88" r="3"/><circle cx="251" cy="154" r="3"/>
+                  <circle cx="322" cy="154" r="3"/><circle cx="393" cy="154" r="3"/><circle cx="464" cy="88" r="3"/>
                 </g>
                 <!-- dates -->
                 <g font-size="11" fill="#656e65">
@@ -212,27 +203,35 @@
               </svg>
 
               <!-- infobulle unique : la date + les deux valeurs exactes -->
-              <div class="tooltip" style="top:12.2%; left:37.5%">
-                <b>05 décembre 2026</b>
-                <span class="v">Visites : <b>2</b></span><br/>
-                <span class="v">Visites avec action : <b>2</b></span>
-              </div>
-              <span class="zone-note" style="top:48.9%; left:0; max-width:30.1%">Avant le début de la mesure</span>
+              <div class="tooltip" id="tip" role="tooltip" hidden></div>
+
+              <!-- une zone de survol par point : souris, clic, toucher ou clavier -->
+              <button class="hit" type="button" style="left:31.25%;width:12.5%"
+                data-x="37.5" data-day="05 décembre 2026" data-visits="2" data-action="2"
+                aria-label="05 décembre 2026 : 2 visites, 2 avec action"></button>
+              <button class="hit" type="button" style="left:46.04%;width:12.5%"
+                data-x="52.29" data-day="06 décembre 2026" data-visits="4" data-action="0"
+                aria-label="06 décembre 2026 : 4 visites, 0 avec action"></button>
+              <button class="hit" type="button" style="left:60.83%;width:12.5%"
+                data-x="67.08" data-day="07 décembre 2026" data-visits="0" data-action="0"
+                aria-label="07 décembre 2026 : 0 visite, 0 avec action"></button>
+              <button class="hit" type="button" style="left:75.62%;width:12.5%"
+                data-x="81.88" data-day="08 décembre 2026" data-visits="1" data-action="0"
+                aria-label="08 décembre 2026 : 1 visite, 0 avec action"></button>
+              <button class="hit" type="button" style="left:87.5%;width:12.5%"
+                data-x="91.67" data-day="09 décembre 2026" data-visits="2" data-action="0"
+                aria-label="09 décembre 2026 : 2 visites, 0 avec action"></button>
             </div>
-            <figcaption style="font-size:11px;color:var(--muted);margin-top:8px">
-              Un jour <b>non mesuré reste vide</b> (03 et 04/12, zone claire) ; un jour mesuré sans visite affiche <b>0</b>
-              (07/12). Quand deux valeurs coïncident (05/12), le disque reste dans l'anneau : les deux restent lisibles.
-            </figcaption>
           </figure>
 
           <p class="sub" style="margin-top:10px">Pages après l'accueil</p>
           <ul class="kpi-list">
-            <li><span>/chambres</span><span class="val">3<span class="hint">visites</span></span></li>
-            <li><span>/spa</span><span class="val">2<span class="hint">visites</span></span></li>
+            <li><span>/chambres</span><span class="val">3<span class="hint-inline">visites</span></span></li>
+            <li><span>/spa</span><span class="val">2<span class="hint-inline">visites</span></span></li>
           </ul>
         </div>
 
-        <!-- Actions après : échelle commune 0–100 % + libellés « N sur T (%) » -->
+        <!-- Actions après : échelle commune 0-100 % + libellés « N sur T (%) » -->
         <div class="card">
           <h3>Visites avec action</h3>
           <p class="big">2</p>
@@ -241,22 +240,15 @@
           <div class="barrow">
             <span class="lbl">Appeler · 2 sur 9 (22 %)</span>
             <div class="track"><div class="fill" style="width:22%"></div></div>
-            <span class="measure">clic sur le lien téléphonique</span>
           </div>
           <div class="barrow">
             <span class="lbl">Réserver · 2 sur 9 (22 %)</span>
             <div class="track"><div class="fill" style="width:22%"></div></div>
-            <span class="measure">clic vers le moteur de réservation</span>
           </div>
           <div class="barrow">
             <span class="lbl">Formulaire envoyé · 0 sur 9 (0 %)</span>
             <div class="track"><div class="fill" style="width:0%"></div></div>
-            <span class="measure">envoi confirmé par le serveur du formulaire</span>
           </div>
-          <p class="sub" style="margin-top:10px">
-            Une même visite peut cumuler plusieurs actions : elle compte une fois dans le total et une fois
-            dans chaque ligne concernée. Le total est donc inférieur ou égal à la somme des lignes.
-          </p>
         </div>
 
         <!-- Services IA après : échelle en nombre de requêtes + catégories -->
@@ -276,8 +268,8 @@
           </div>
           <p class="sub" style="margin-top:12px"><b>Contenus demandés (réponse réussie)</b></p>
           <ul class="kpi-list">
-            <li><span>/tarifs</span><span class="val">8<span class="hint">/ 10 req.</span></span></li>
-            <li><span>/spa</span><span class="val">3<span class="hint">/ 3 req.</span></span></li>
+            <li><span>/tarifs</span><span class="val">8<span class="hint-inline">/ 10 req.</span></span></li>
+            <li><span>/spa</span><span class="val">3<span class="hint-inline">/ 3 req.</span></span></li>
           </ul>
         </div>
 
@@ -291,5 +283,37 @@
     Rendu vérifié pour 7 j / 1 mois / 3 mois et pour le mode « Aujourd'hui · en direct ».
   </footer>
 </div>
+
+<script>
+  // Infobulle au survol / clic / toucher / focus clavier d'un point.
+  (function () {
+    var chart = document.getElementById("chart");
+    if (!chart) return;
+    var tip = document.getElementById("tip");
+    var pinned = null;
+
+    function render(btn) {
+      tip.innerHTML =
+        "<b>" + btn.dataset.day + "</b>" +
+        '<span class="v">Visites : <b>' + btn.dataset.visits + "</b></span><br/>" +
+        '<span class="v">Visites avec action : <b>' + btn.dataset.action + "</b></span>";
+      tip.style.left = btn.dataset.x + "%";
+      tip.hidden = false;
+    }
+    function hide() { tip.hidden = true; }
+
+    Array.prototype.forEach.call(chart.querySelectorAll(".hit"), function (btn) {
+      btn.addEventListener("mouseenter", function () { render(btn); });
+      btn.addEventListener("mouseleave", function () { if (pinned !== btn) hide(); });
+      btn.addEventListener("focus", function () { render(btn); });
+      btn.addEventListener("blur", function () { if (pinned !== btn) hide(); });
+      btn.addEventListener("touchstart", function () { render(btn); }, { passive: true });
+      btn.addEventListener("click", function () {
+        pinned = pinned === btn ? null : btn;
+        if (pinned) { render(btn); } else { hide(); }
+      });
+    });
+  })();
+</script>
 </body>
 </html>

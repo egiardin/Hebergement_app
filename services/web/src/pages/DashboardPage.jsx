@@ -91,8 +91,8 @@ function percent(share) {
 // ---------------------------------------------------------------------------
 /**
  * Les deux séries tracées. Elles se distinguent par le **tracé** (plein vs
- * tireté) et le **marqueur** (disque vs anneau), pas par la seule couleur : la
- * lecture tient sans percevoir les couleurs.
+ * tireté) et le **marqueur** (vert vs foncé à liseré blanc), pas par la seule
+ * couleur : la lecture tient sans percevoir les couleurs.
  */
 const SERIES = [
   { key: "visits", label: "Visites", stroke: "#568B47", dash: undefined },
@@ -475,9 +475,10 @@ function SeriesChart({ series }) {
             </g>
           ))}
 
-          {/* Marqueurs : disque plein (visites) et anneau (avec action). Le
-              disque reste **dans** l'anneau quand deux valeurs coïncident : les
-              deux restent lisibles sans décaler la valeur. */}
+          {/* Marqueurs : de **simples points** de rayon 3 pour les deux séries.
+              « Visites » en vert, « Visites avec action » en foncé avec un fin
+              liseré blanc : quand deux valeurs coïncident, le point foncé reste
+              lisible par-dessus le vert sans décaler la valeur. */}
           {points.map((point, index) =>
             point.covered
               ? SERIES.map((item) => {
@@ -488,10 +489,10 @@ function SeriesChart({ series }) {
                       key={`${item.key}-${index}`}
                       cx={xAt(index)}
                       cy={yAt(value)}
-                      r={isAction ? 5 : 3}
-                      fill={isAction ? "none" : item.stroke}
-                      stroke={item.stroke}
-                      strokeWidth={isAction ? 2 : 1.5}
+                      r={3}
+                      fill={item.stroke}
+                      stroke={isAction ? "#ffffff" : "none"}
+                      strokeWidth={isAction ? 1.8 : undefined}
                     >
                       <title>
                         {`${seriesPointName(point)} — ${item.label} : ${numberFmt.format(
@@ -849,8 +850,14 @@ export default function DashboardPage() {
   const [domain, setDomain] = useState(needsHotelPicker ? "" : null);
   const [state, setState] = useState({ status: "loading" });
 
-  // Identifiant de requête : seule la **dernière** sélection peut écrire l'état.
+  // Identifiant de sélection : incrémenté **à chaque nouvelle sélection**
+  // (hôtel ou période). Seule la dernière sélection peut écrire l'état ; une
+  // réponse plus ancienne est toujours écartée.
   const requestId = useRef(0);
+  // Requête en vol : `{ key, controller }`. Deux requêtes ne peuvent pas viser la
+  // **même** sélection en même temps, et une requête lente n'est jamais invalidée
+  // par le simple passage du temps.
+  const inFlight = useRef(null);
 
   // Liste des hôtels (admin uniquement) — même source que l'administration.
   useEffect(() => {
@@ -877,8 +884,23 @@ export default function DashboardPage() {
   const load = useCallback((options = {}) => {
     const silent = Boolean(options.silent);
     if (needsHotelPicker && !domain) return undefined;
-    const id = (requestId.current += 1);
+    const key = `${period}|${domain ?? ""}`;
+
+    // Même sélection déjà en vol : on n'empile **pas** de requête simultanée. La
+    // requête en cours fera foi, même si elle dépasse l'intervalle de
+    // rafraîchissement : sa réponse n'est donc jamais invalidée par le tic suivant.
+    if (inFlight.current && inFlight.current.key === key) return undefined;
+
+    // Changement de sélection (hôtel ou période) : la requête précédente devient
+    // caduque, et sa réponse tardive sera écartée.
+    if (inFlight.current) inFlight.current.controller.abort();
     const controller = new AbortController();
+    const id = (requestId.current += 1);
+    inFlight.current = { key, controller };
+
+    const settle = () => {
+      if (inFlight.current?.controller === controller) inFlight.current = null;
+    };
     if (!silent) setState({ status: "loading" });
 
     const query = new URLSearchParams({ period });
@@ -897,7 +919,8 @@ export default function DashboardPage() {
         // on conserve la dernière donnée valide plutôt que d'effacer la page.
         if (silent) return;
         setState({ status: "error", error });
-      });
+      })
+      .finally(settle);
 
     return () => controller.abort();
   }, [period, domain, needsHotelPicker]);

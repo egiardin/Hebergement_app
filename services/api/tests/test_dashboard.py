@@ -278,6 +278,56 @@ def test_count_series_hours_marks_every_hour_uncovered_without_measure():
     assert series["totals"] == {"visits": 0, "action_visits": 0}
 
 
+def test_count_series_hours_skips_the_hour_skipped_in_spring():
+    """Régression — passage à l'heure d'été (Europe/Paris).
+
+    Le 29 mars 2026, 02 h n'existe pas (02 h → 03 h) : la journée réelle ne dure
+    que **23 h**. Aucun créneau ne doit être créé pour l'heure sautée, et comme
+    aucune heure murale n'est dupliquée, aucun libellé n'est suffixé.
+    """
+    window = dashboard.resolve_period("today", datetime(2026, 3, 29, 21, 0, tzinfo=UTC), "Europe/Paris")
+    series = dashboard.count_series_hours([], window, first_ts=None)
+    hours = [point["hour"] for point in series["points"]]
+
+    assert len(hours) == 23               # 23 heures réelles, pas 24
+    assert "02:00" not in hours           # l'heure sautée n'a aucun créneau
+    assert hours[0] == "00:00" and hours[-1] == "23:00"
+    # Jour de printemps : aucune heure murale n'est dupliquée, donc pas de suffixe.
+    assert all("(" not in hour for hour in hours)
+
+
+def test_count_series_hours_distinguishes_the_two_hours_repeated_in_autumn():
+    """Régression — passage à l'heure d'hiver (Europe/Paris).
+
+    Le 25 octobre 2026, 02 h a lieu **deux fois** (02 h UTC+2 puis 02 h UTC+1) :
+    la journée réelle dure **25 h**. Les deux créneaux de 02 h existent et sont
+    distingués par leur décalage horaire ; la déduplication du **total** de la
+    journée reste faite sur les sessions distinctes.
+    """
+    window = dashboard.resolve_period("today", datetime(2026, 10, 25, 22, 0, tzinfo=UTC), "Europe/Paris")
+    events = [
+        # 02:30 UTC+2 (premier créneau de 02 h) et 02:30 UTC+1 (second).
+        {"id": 1, "session_id": "S1", "event_type": "pageview", "path": "/",
+         "ts": datetime(2026, 10, 25, 0, 30, tzinfo=UTC)},
+        {"id": 2, "session_id": "S1", "event_type": "pageview", "path": "/",
+         "ts": datetime(2026, 10, 25, 1, 30, tzinfo=UTC)},
+    ]
+    series = dashboard.count_series_hours(
+        events, window, first_ts=datetime(2026, 10, 25, 0, 0, tzinfo=UTC)
+    )
+    hours = [point["hour"] for point in series["points"]]
+
+    assert len(hours) == 25                        # 25 heures réelles, pas 24
+    assert hours.count("02:00 (UTC+2)") == 1       # premier 02 h
+    assert hours.count("02:00 (UTC+1)") == 1       # second 02 h
+    by_hour = {point["hour"]: point for point in series["points"]}
+    # Les deux créneaux sont bien distincts : une visite dans chacun.
+    assert by_hour["02:00 (UTC+2)"]["visits"] == 1
+    assert by_hour["02:00 (UTC+1)"]["visits"] == 1
+    # La même session comptée dans les deux créneaux reste **une** visite au total.
+    assert series["totals"] == {"visits": 1, "action_visits": 0}
+
+
 # ===========================================================================
 # Moteur — services IA
 # ===========================================================================

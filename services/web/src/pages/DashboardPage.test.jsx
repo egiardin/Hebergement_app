@@ -441,4 +441,84 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
     });
     expect(screen.getByText("12")).toBeTruthy();
   });
+
+  it("n'invalide pas une requête lente et n'empile pas deux requêtes identiques", async () => {
+    vi.useFakeTimers();
+    let resolveSlow = null;
+    let todayCalls = 0;
+    get.mockImplementation((url) => {
+      if (String(url).includes("today")) {
+        todayCalls += 1;
+        return new Promise((resolve) => {
+          resolveSlow = resolve;
+        });
+      }
+      return Promise.resolve(SUMMARY);
+    });
+
+    render(<DashboardPage />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Aujourd'hui · en direct" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // La requête « today » est en vol et n'a pas encore répondu.
+    expect(todayCalls).toBe(1);
+
+    // 10 s plus tard, l'intervalle tique : aucune requête simultanée n'est
+    // lancée pour la **même** sélection — la requête en vol garde la main.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10000);
+    });
+    expect(todayCalls).toBe(1);
+
+    // La réponse lente (arrivée bien après 10 s) n'est pas écartée par le tic.
+    await act(async () => {
+      resolveSlow({
+        ...LIVE_SUMMARY,
+        cards: {
+          ...LIVE_SUMMARY.cards,
+          visits: { ...LIVE_SUMMARY.cards.visits, sessions: 33 },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("33")).toBeTruthy();
+  });
+
+  it("écarte la réponse tardive d'une période abandonnée", async () => {
+    let resolveWeek = null;
+    get.mockImplementation((url) => {
+      if (String(url).includes("period=7d")) {
+        return new Promise((resolve) => {
+          resolveWeek = resolve;
+        });
+      }
+      return Promise.resolve(LIVE_SUMMARY);
+    });
+
+    render(<DashboardPage />);
+    // Le résumé « 7 j » est en vol ; on bascule vers « Aujourd'hui ».
+    fireEvent.click(screen.getByRole("button", { name: "Aujourd'hui · en direct" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/des 9 visites mesurées/)).toBeTruthy();
+
+    // La réponse « 7 j » arrive après coup : elle ne doit pas écraser l'écran.
+    await act(async () => {
+      resolveWeek({
+        ...SUMMARY,
+        cards: {
+          ...SUMMARY.cards,
+          visits: { ...SUMMARY.cards.visits, sessions: 77 },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("77")).toBeNull();
+  });
 });
