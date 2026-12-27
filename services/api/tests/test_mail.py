@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 from collections import defaultdict
@@ -116,6 +117,15 @@ class FakeMailRepository:
 
     def update_settings(self, mailbox_id, values):
         self.updated = (mailbox_id, dict(values))
+
+    def set_signature_photo(self, mailbox_id, file_id):
+        """Pose/retire la photo d'une boîte (comme `MailRepository`)."""
+        if mailbox_id in self.invisible:
+            raise mail_router.fail(404, "Cette boîte de messagerie est introuvable.")
+        self.updated = (mailbox_id, {"signature_photo_file_id": file_id})
+        for row in self._mailboxes:
+            if row["id"] == mailbox_id:
+                row["signature_photo_file_id"] = file_id
 
     @asynccontextmanager
     async def serialize_draft(self, mailbox_id, draft_id):
@@ -3628,11 +3638,12 @@ def test_sync_events_closes_when_the_mailbox_is_removed(mail_app):
     assert '"Email"' not in body  # … puis se ferme : plus aucun changement relayé
 
 
-# --- Photo de signature (Google Drive, organisation interne) ------------------
+# --- Photo de signature (Drive partagé, toutes les organisations) -------------
 
-DRIVE_FOLDER = "drive-folder-0123456789"
+DRIVE_ROOT = "drive-root-0123456789"
 DRIVE_PHOTO_ID = "drive-photo-abcdef0123456789"
 PHOTO_BYTES = b"\x89PNG\r\n\x1a\n" + b"photo-de-signature" * 4
+JPEG_BYTES = b"\xff\xd8\xff" + b"photo-de-signature" * 4
 
 
 @pytest.fixture(scope="module")
@@ -3649,7 +3660,7 @@ def service_account_json():
     ).decode("ascii")
     return json.dumps(
         {
-            "client_email": "signature-reader@projet.iam.gserviceaccount.com",
+            "client_email": "signature@projet.iam.gserviceaccount.com",
             "private_key": pem,
         }
     )
@@ -3657,10 +3668,9 @@ def service_account_json():
 
 @pytest.fixture()
 def photo_app(monkeypatch, service_account_json):
-    """Harness dont l'organisation (1) est **éligible** à la photo de signature."""
+    """Harness dont l'identité de service Drive est **configurée** (toutes les orgs)."""
     monkeypatch.setenv("MAIL_CREDENTIALS_KEY", FERNET_KEY.decode("ascii"))
-    monkeypatch.setattr(mail_router, "SIGNATURE_PHOTO_ORG_ID", 1)
-    monkeypatch.setattr(mail_router, "SIGNATURE_PHOTO_DRIVE_FOLDER_ID", DRIVE_FOLDER)
+    monkeypatch.setattr(mail_router, "SIGNATURE_PHOTO_DRIVE_FOLDER_ID", DRIVE_ROOT)
     monkeypatch.setattr(
         mail_router, "SIGNATURE_PHOTO_DRIVE_CREDENTIALS", service_account_json
     )
@@ -3682,34 +3692,89 @@ def with_photo(harness, mailbox_id: int = 1, file_id: str = DRIVE_PHOTO_ID) -> N
             row["signature_photo_file_id"] = file_id
 
 
-def drive_files(**overrides) -> dict:
-    """Un fichier du dossier privé : PNG dans le dossier autorisé, par défaut."""
-    entry = {
-        "mimeType": "image/png",
-        "name": "signature.png",
-        "data": PHOTO_BYTES,
-        "parents": [DRIVE_FOLDER],
-        "trashed": False,
-    }
-    entry.update(overrides)
-    return {DRIVE_PHOTO_ID: entry}
+def _part_body(raw: bytes) -> bytes:
+    """Corps d'une partie multipart (après l'en-tête, sans le CRLF de fin)."""
+    _, _, body = raw.partition(b"\r\n\r\n")
+    return body[:-2] if body.endswith(b"\r\n") else body
 
 
-def drive_transport(store, files, *, token_status=200, records=None):
-    """Transport JMAP + API Drive simulée (jeton, métadonnées et média)."""
-    inner = attachment_transport(store, records=records)
+class FakeDrive:
+    """Drive partagé simulé : dossier racine, **dossier par organisation**, fichiers.
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if host == "oauth2.googleapis.com":
-            if token_status != 200:
-                return httpx.Response(token_status, json={"error": "invalid_grant"})
-            return httpx.Response(200, json={"access_token": "jeton", "expires_in": 3600})
-        if host == "www.googleapis.com":
-            file_id = request.url.path.rsplit("/files/", 1)[-1]
-            entry = files.get(file_id)
+    Couvre les cinq appels réellement utilisés par l'API : jeton OAuth, recherche
+    de dossier (`GET …/files?q=`), création de dossier (`POST …/files`), dépôt d'un
+    original (`uploadType=multipart`) et mise à la corbeille (`PATCH trashed`).
+    """
+
+    def __init__(self, inner, *, root: str = DRIVE_ROOT):
+        self.inner = inner
+        self.root = root
+        self.folders: dict[str, str] = {}
+        self.files: dict[str, dict] = {}
+        self.parents: dict[str, list[str]] = {}
+        self.requests: list[httpx.Request] = []
+        self._seq = 0
+
+    def add_file(
+        self,
+        file_id: str,
+        *,
+        data: bytes = PHOTO_BYTES,
+        mime: str = "image/png",
+        name: str = "signature.png",
+        trashed: bool = False,
+        parents: list[str] | None = None,
+    ) -> None:
+        self.files[file_id] = {
+            "data": data,
+            "mimeType": mime,
+            "name": name,
+            "trashed": trashed,
+        }
+        self.parents[file_id] = parents if parents is not None else [self.root]
+
+    def _new_id(self, prefix: str) -> str:
+        self._seq += 1
+        return f"{prefix}-{self._seq:016d}"
+
+    def _drive(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/drive/v3/files" and request.method == "GET":
+            query = request.url.params.get("q", "")
+            name = query.split("name = '", 1)[1].split("'", 1)[0] if "name = '" in query else ""
+            folder = self.folders.get(name)
+            return httpx.Response(
+                200, json={"files": [{"id": folder, "name": name}] if folder else []}
+            )
+        if path == "/drive/v3/files" and request.method == "POST":
+            body = json.loads(request.content)
+            folder = self._new_id("folder")
+            self.folders[body["name"]] = folder
+            return httpx.Response(200, json={"id": folder})
+        if path == "/upload/drive/v3/files":
+            boundary = request.headers["content-type"].split("boundary=", 1)[1].encode()
+            parts = request.content.split(b"--" + boundary)
+            metadata = json.loads(_part_body(parts[1]).decode("utf-8"))
+            data = _part_body(parts[2])
+            mime = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+            file_id = self._new_id("file")
+            self.files[file_id] = {
+                "data": data,
+                "mimeType": mime,
+                "name": metadata.get("name", "signature.png"),
+                "trashed": False,
+            }
+            self.parents[file_id] = metadata.get("parents", [])
+            return httpx.Response(200, json={"id": file_id})
+        if path.startswith("/drive/v3/files/"):
+            file_id = path.rsplit("/", 1)[-1]
+            entry = self.files.get(file_id)
             if entry is None:
                 return httpx.Response(404, json={"error": {"code": 404}})
+            if request.method == "PATCH":
+                if json.loads(request.content).get("trashed"):
+                    entry["trashed"] = True
+                return httpx.Response(200, json={"id": file_id})
             if request.url.params.get("alt") == "media":
                 return httpx.Response(
                     200, content=entry["data"], headers={"Content-Type": entry["mimeType"]}
@@ -3718,20 +3783,47 @@ def drive_transport(store, files, *, token_status=200, records=None):
                 200,
                 json={
                     "id": file_id,
-                    "name": entry.get("name", "signature.png"),
+                    "name": entry["name"],
                     "mimeType": entry["mimeType"],
                     "size": str(len(entry["data"])),
-                    "trashed": entry.get("trashed", False),
-                    "parents": entry.get("parents", [DRIVE_FOLDER]),
+                    "trashed": entry["trashed"],
+                    "parents": self.parents.get(file_id, []),
                 },
             )
-        return await inner.handler(request)
+        return httpx.Response(404, json={"error": {"code": 404}})
 
-    return httpx.MockTransport(handler)
+    def transport(self, *, token_status: int = 200) -> httpx.MockTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            host = request.url.host
+            if host == "oauth2.googleapis.com":
+                if token_status != 200:
+                    return httpx.Response(token_status, json={"error": "invalid_grant"})
+                return httpx.Response(
+                    200, json={"access_token": "jeton", "expires_in": 3600}
+                )
+            if host == "www.googleapis.com":
+                return self._drive(request)
+            reply = self.inner.handler(request)
+            return await reply if inspect.isawaitable(reply) else reply
+
+        return httpx.MockTransport(handler)
+
+    def trashed(self, file_id: str) -> bool:
+        return bool(self.files.get(file_id, {}).get("trashed"))
 
 
-def test_accounts_hides_the_photo_setting_for_client_hotels(mail_app):
-    """Organisation non éligible : le réglage photo est **absent** pour chaque boîte."""
+def photo_client(harness, *, seeded=None, inner=None, token_status: int = 200):
+    """Client de test avec un Drive simulé (fichiers pré-déposés, si fournis)."""
+    drive = FakeDrive(inner if inner is not None else jmap_transport())
+    for file_id, entry in (seeded or {}).items():
+        drive.add_file(file_id, **entry)
+    client = harness.install(drive.transport(token_status=token_status))
+    return client, drive
+
+
+def test_accounts_hides_the_photo_setting_without_a_drive_identity(mail_app):
+    """Sans identité de service Drive, le réglage photo est **absent** partout."""
     client = mail_app.install(jmap_transport())
     boxes = client.get("/api/mail/accounts").json()
     assert all(
@@ -3739,10 +3831,10 @@ def test_accounts_hides_the_photo_setting_for_client_hotels(mail_app):
     )
 
 
-def test_accounts_exposes_the_photo_setting_for_the_internal_org(photo_app):
-    """Organisation interne : les boîtes portent l'éligibilité et la référence."""
+def test_accounts_exposes_the_photo_setting_for_every_organisation(photo_app):
+    """Identité configurée : **toutes** les boîtes portent l'éligibilité."""
     with_photo(photo_app)
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
     boxes = client.get("/api/mail/accounts").json()
     assert boxes[0]["signature_photo"]["eligible"] is True
     assert boxes[0]["signature_photo"]["file_id"] == DRIVE_PHOTO_ID
@@ -3753,83 +3845,133 @@ def test_accounts_exposes_the_photo_setting_for_the_internal_org(photo_app):
     assert boxes[1]["signature_photo"] == {"eligible": True, "file_id": None}
 
 
-def test_patch_settings_stores_a_validated_photo_reference(photo_app):
-    """Une référence valide (dans le dossier, PNG) est acceptée sous `mail.manage`."""
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
-    ok = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": DRIVE_PHOTO_ID}
+def test_signature_photo_upload_stores_the_original_in_the_org_folder(photo_app):
+    """Un PNG valide est déposé dans le dossier `org-1` et devient la photo active."""
+    client, drive = photo_client(photo_app)
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("signature.png", PHOTO_BYTES, "image/png")},
     )
-    assert ok.status_code == 204
-    assert photo_app.repository.updated == (1, {"signature_photo_file_id": DRIVE_PHOTO_ID})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["type"] == "image/png"
+    assert body["size"] == len(PHOTO_BYTES)
+    assert body["preview_url"].endswith("/accounts/1/signature-photo")
+    # Le dossier de l'organisation a été créé sous la racine, et l'original y est.
+    assert "org-1" in drive.folders
+    assert drive.parents[body["file_id"]] == [drive.folders["org-1"]]
+    assert drive.files[body["file_id"]]["data"] == PHOTO_BYTES
+    assert photo_app.repository.updated == (1, {"signature_photo_file_id": body["file_id"]})
 
 
-def test_patch_settings_clears_the_photo_with_an_empty_reference(photo_app):
-    """Une référence vide retire la photo (la colonne repasse à `NULL`)."""
-    with_photo(photo_app)
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
-    ok = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": "   "}
+def test_signature_photo_upload_accepts_a_jpeg(photo_app):
+    """Le format est déduit des **octets** : un JPEG est accepté (`image/jpeg`)."""
+    client, drive = photo_client(photo_app)
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("photo.bin", JPEG_BYTES, "application/octet-stream")},
     )
-    assert ok.status_code == 204
-    assert photo_app.repository.updated == (1, {"signature_photo_file_id": None})
+    assert response.status_code == 200
+    assert response.json()["type"] == "image/jpeg"
+    assert drive.files[response.json()["file_id"]]["mimeType"] == "image/jpeg"
 
 
-def test_patch_settings_rejects_a_photo_outside_the_private_folder(photo_app):
-    """Un fichier hors du dossier autorisé est refusé (403)."""
-    client = photo_app.install(
-        drive_transport({CONTACT: []}, drive_files(parents=["autre-dossier"]))
-    )
-    response = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": DRIVE_PHOTO_ID}
-    )
-    assert response.status_code == 403
-
-
-def test_patch_settings_rejects_a_trashed_photo(photo_app):
-    """Un fichier mis à la corbeille côté Drive est introuvable (404)."""
-    client = photo_app.install(
-        drive_transport({CONTACT: []}, drive_files(trashed=True))
-    )
-    response = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": DRIVE_PHOTO_ID}
-    )
-    assert response.status_code == 404
-
-
-def test_patch_settings_rejects_a_non_image_photo(photo_app):
-    """Seuls PNG/JPEG sont acceptés : un PDF est refusé (422)."""
-    client = photo_app.install(
-        drive_transport({CONTACT: []}, drive_files(mimeType="application/pdf"))
-    )
-    response = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": DRIVE_PHOTO_ID}
+def test_signature_photo_upload_rejects_a_non_image(photo_app):
+    """Type réel vérifié : des octets non PNG/JPEG sont refusés (422), rien n'est stocké."""
+    client, _ = photo_client(photo_app)
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("photo.png", b"%PDF-1.7 pas une image", "image/png")},
     )
     assert response.status_code == 422
+    assert photo_app.repository.updated is None
 
 
-def test_patch_settings_rejects_an_oversized_photo(photo_app, monkeypatch):
-    """Au-delà de la borne, la photo est refusée (413) avant tout enregistrement."""
+def test_signature_photo_upload_rejects_an_oversized_original(photo_app, monkeypatch):
+    """Au-delà de la borne, la photo est refusée (413) sans contact avec Drive."""
     monkeypatch.setattr(mail_router, "SIGNATURE_PHOTO_MAX_BYTES", 4)
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
-    response = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": DRIVE_PHOTO_ID}
+    client, _ = photo_client(photo_app)
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("signature.png", PHOTO_BYTES, "image/png")},
     )
     assert response.status_code == 413
+    assert photo_app.repository.updated is None
 
 
-def test_patch_settings_refuses_a_photo_for_a_client_hotel(mail_app):
-    """Hors organisation interne : la photo est refusée (403), sans contacter Drive."""
-    client = mail_app.install(jmap_transport())
-    response = client.patch(
-        "/api/mail/accounts/1/settings", json={"signature_photo_file_id": DRIVE_PHOTO_ID}
+def test_signature_photo_replacement_trashes_the_previous_original(photo_app):
+    """Un remplacement réussi met l'ancien original à la **corbeille** du Drive."""
+    with_photo(photo_app)
+    client, drive = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("nouvelle.jpg", JPEG_BYTES, "image/jpeg")},
     )
-    assert response.status_code == 403
+    assert response.status_code == 200
+    new_id = response.json()["file_id"]
+    assert new_id != DRIVE_PHOTO_ID
+    assert drive.trashed(DRIVE_PHOTO_ID) is True
+    assert photo_app.repository.updated == (1, {"signature_photo_file_id": new_id})
 
 
-def test_signature_photo_preview_streams_the_oriented_bytes(photo_app):
+def test_signature_photo_replacement_keeps_the_previous_on_failure(photo_app):
+    """Drive indisponible : le remplacement échoue (503), l'ancienne photo reste active."""
+    with_photo(photo_app)
+    client, drive = photo_client(
+        photo_app, seeded={DRIVE_PHOTO_ID: {}}, token_status=500
+    )
+    response = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("nouvelle.png", PHOTO_BYTES, "image/png")},
+    )
+    assert response.status_code == 503
+    assert drive.trashed(DRIVE_PHOTO_ID) is False
+    assert photo_app.repository.updated is None
+    assert photo_app.repository.list()[0]["signature_photo_file_id"] == DRIVE_PHOTO_ID
+
+
+def test_signature_photo_removal_trashes_the_original(photo_app):
+    """Retirer la photo détache la référence et met l'original à la corbeille."""
+    with_photo(photo_app)
+    client, drive = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
+    response = client.delete("/api/mail/accounts/1/signature-photo")
+    assert response.status_code == 204
+    assert photo_app.repository.updated == (1, {"signature_photo_file_id": None})
+    assert drive.trashed(DRIVE_PHOTO_ID) is True
+
+
+def test_signature_photo_management_requires_mail_manage(photo_app):
+    """Ajouter ou retirer une photo exige `mail.manage` (403 sinon)."""
+    photo_app.repository.permissions = ["mail.read"]
+    client, _ = photo_client(photo_app)
+    uploaded = client.post(
+        "/api/mail/accounts/1/signature-photo",
+        files={"file": ("signature.png", PHOTO_BYTES, "image/png")},
+    )
+    assert uploaded.status_code == 403
+    assert client.delete("/api/mail/accounts/1/signature-photo").status_code == 403
+
+
+def test_signature_photo_of_an_out_of_scope_mailbox_is_not_found(photo_app):
+    """Une boîte hors du périmètre du login reste inaccessible : **404** partout."""
+    with_photo(photo_app, mailbox_id=2)
+    photo_app.repository.invisible = {2}
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
+    assert client.get("/api/mail/accounts/2/signature-photo").status_code == 404
+    assert (
+        client.post(
+            "/api/mail/accounts/2/signature-photo",
+            files={"file": ("signature.png", PHOTO_BYTES, "image/png")},
+        ).status_code
+        == 404
+    )
+    assert client.delete("/api/mail/accounts/2/signature-photo").status_code == 404
+
+
+def test_signature_photo_preview_streams_the_original_bytes(photo_app):
     """L'aperçu sert les octets lus par l'identité autorisée, en `inline`."""
     with_photo(photo_app)
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
     response = client.get("/api/mail/accounts/1/signature-photo")
     assert response.status_code == 200
     assert response.content == PHOTO_BYTES
@@ -3839,40 +3981,24 @@ def test_signature_photo_preview_streams_the_oriented_bytes(photo_app):
 
 def test_signature_photo_preview_is_absent_without_a_photo(photo_app):
     """Une boîte sans photo n'a pas d'aperçu (404)."""
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
     assert client.get("/api/mail/accounts/1/signature-photo").status_code == 404
-
-
-def test_signature_photo_of_an_out_of_scope_mailbox_is_not_found(photo_app):
-    """Un collaborateur ne peut ni **ouvrir** ni **régler** la photo d'une boîte hors de son périmètre."""
-    with_photo(photo_app, mailbox_id=2)
-    photo_app.repository.invisible = {2}
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
-    assert client.get("/api/mail/accounts/2/signature-photo").status_code == 404
-    assert (
-        client.patch(
-            "/api/mail/accounts/2/settings",
-            json={"signature_photo_file_id": DRIVE_PHOTO_ID},
-        ).status_code
-        == 404
-    )
 
 
 def test_signature_photo_preview_degrades_when_drive_is_down(photo_app):
     """Drive indisponible : l'aperçu répond **503** (l'appelant peut réessayer)."""
     with_photo(photo_app)
-    client = photo_app.install(
-        drive_transport({CONTACT: []}, drive_files(), token_status=500)
-    )
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}}, token_status=500)
     assert client.get("/api/mail/accounts/1/signature-photo").status_code == 503
 
 
 def test_prepare_signature_photo_returns_an_inline_cid(photo_app):
     """`prepare` dépose la photo une fois : le message porte `disposition: inline` + `cid`."""
     with_photo(photo_app)
-    store = {CONTACT: []}
     records: list = []
-    client = photo_app.install(drive_transport(store, drive_files(), records=records))
+    drive = FakeDrive(attachment_transport({CONTACT: []}, records=records))
+    drive.add_file(DRIVE_PHOTO_ID)
+    client = photo_app.install(drive.transport())
     prepared = client.post("/api/mail/accounts/1/signature-photo/prepare")
     assert prepared.status_code == 200
     body = prepared.json()
@@ -3897,6 +4023,30 @@ def test_prepare_signature_photo_returns_an_inline_cid(photo_app):
 
 def test_prepare_signature_photo_is_unavailable_without_a_photo(photo_app):
     """Sans photo pour la boîte, la préparation est introuvable (404)."""
-    client = photo_app.install(drive_transport({CONTACT: []}, drive_files()))
+    client, _ = photo_client(photo_app, seeded={DRIVE_PHOTO_ID: {}})
     assert client.post("/api/mail/accounts/1/signature-photo/prepare").status_code == 404
+
+
+def test_drive_credentials_prefers_the_mounted_secret_file(monkeypatch, tmp_path):
+    """Le secret **monté** (fichier) l'emporte sur la valeur inline."""
+    from app import config
+
+    secret = tmp_path / "drive-signature.json"
+    secret.write_text('{"client_email": "svc@pierre.iam"}', encoding="utf-8")
+    monkeypatch.setenv("SIGNATURE_PHOTO_DRIVE_CREDENTIALS_FILE", str(secret))
+    monkeypatch.setenv("SIGNATURE_PHOTO_DRIVE_CREDENTIALS", "inline-ignoré")
+    assert config._drive_credentials() == '{"client_email": "svc@pierre.iam"}'
+
+
+def test_drive_credentials_fall_back_to_inline_then_to_nothing(monkeypatch):
+    """Sans fichier : valeur inline ; un chemin illisible laisse la fonctionnalité inactive."""
+    from app import config
+
+    monkeypatch.delenv("SIGNATURE_PHOTO_DRIVE_CREDENTIALS_FILE", raising=False)
+    monkeypatch.setenv("SIGNATURE_PHOTO_DRIVE_CREDENTIALS", "inline-json")
+    assert config._drive_credentials() == "inline-json"
+
+    monkeypatch.setenv("SIGNATURE_PHOTO_DRIVE_CREDENTIALS_FILE", "/chemin/inexistant.json")
+    assert config._drive_credentials() == ""
+
 

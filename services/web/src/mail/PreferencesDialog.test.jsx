@@ -3,12 +3,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 /**
- * Tests — réglage de la **photo de signature** dans les réglages d'adresse.
+ * Tests — **photo de signature** dans les réglages d'adresse.
  *
- * Le champ de référence Drive n'est proposé que pour une boîte **éligible**
- * (organisation interne) : un hôtel client ne le voit pas et ne peut donc pas le
- * modifier. Pour une boîte éligible, enregistrer transmet la référence au
- * serveur (`PATCH …/settings`, sous `mail.manage`).
+ * La photo s'**ajoute**, se **remplace** ou se **retire** depuis l'ordinateur :
+ * le navigateur n'envoie que le fichier (`POST` / `DELETE …/signature-photo`) et
+ * l'API choisit seule le dossier Drive — aucun identifiant Drive n'est transmis.
+ * Le réglage n'apparaît que pour une boîte **éligible** (`mail.manage` + accès à
+ * la boîte) : un hôtel client ne le voit pas. L'aperçu est chargé par la
+ * **session** (`api.downloadBlob`, jamais un `src` nu qui renverrait un 401).
  *
  * On monte le vrai `MailProvider` sur un faux dépôt HTTP et le vrai
  * `PreferencesDialog`.
@@ -76,6 +78,17 @@ function fakeStorage() {
   };
 }
 
+/** Boîte **éligible** (équipe Pierre) portant éventuellement une photo active. */
+function eligibleAccount(id, address, fileId) {
+  return {
+    id,
+    address,
+    display_name: address.split("@")[0],
+    signature_html: "<p>Cordialement</p>",
+    signature_photo: { eligible: true, file_id: fileId || null },
+  };
+}
+
 beforeEach(() => {
   vi.stubGlobal("localStorage", fakeStorage());
   apiState.accounts = [];
@@ -94,31 +107,32 @@ beforeEach(() => {
   });
   api.patch.mockResolvedValue({});
   api.post.mockResolvedValue({ states: {}, changed: {} });
+  api.delete.mockResolvedValue(null);
+  api.uploadFile.mockResolvedValue({ file_id: "drive-nouvelle", preview_url: null });
+  // L'aperçu est récupéré par la session : on renvoie un blob puis on l'expose
+  // en URL d'objet (jsdom ne fournit ni `createObjectURL` ni `revokeObjectURL`).
+  api.downloadBlob.mockResolvedValue({ blob: new Blob(["png"], { type: "image/png" }) });
+  globalThis.URL.createObjectURL = vi.fn(() => "blob:apercu");
+  globalThis.URL.revokeObjectURL = vi.fn();
   // Le flux SSE passe par `fetch` : on répond « ouvert mais vide » (aucun push).
   global.fetch = vi.fn(() => Promise.resolve({ ok: true, body: null }));
 });
 
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
 
-describe("PreferencesDialog — photo de signature (référence Drive)", () => {
-  it("propose le champ uniquement pour une boîte éligible, jamais pour un hôtel client", async () => {
+describe("PreferencesDialog — photo de signature (ordinateur → Drive)", () => {
+  it("n'affiche le réglage que pour une boîte éligible et charge l'aperçu par la session", async () => {
     apiState.accounts = [
-      {
-        id: 1,
-        address: "dany@hotel-a.localhost",
-        display_name: "Dany",
-        is_default: true,
-        signature_html: "<strong>Dany</strong>",
-        signature_photo: { eligible: true, file_id: "drive-dany" },
-      },
+      eligibleAccount(1, "dany@hotel-a.localhost", "drive-dany"),
       {
         id: 2,
         address: "contact@hotel-client.localhost",
         display_name: "Réception",
-        signature_html: "<strong>Réception</strong>",
+        signature_html: "<p>Réception</p>",
         // Hôtel client : l'organisation n'ouvre pas la photo de signature.
         signature_photo: { eligible: false },
       },
@@ -126,68 +140,73 @@ describe("PreferencesDialog — photo de signature (référence Drive)", () => {
 
     render(prefsTree());
 
-    // Boîte interne : le champ de référence Drive est présent, prérempli.
-    const field = await screen.findByLabelText("Photo de signature de dany@hotel-a.localhost");
-    expect(field.value).toBe("drive-dany");
+    const input = await screen.findByLabelText("Photo de signature de dany@hotel-a.localhost");
+    expect(input.type).toBe("file");
 
-    // Hôtel client : aucun champ photo — le réglage est absent.
+    // L'aperçu part d'une requête **authentifiée** : le blob est posé en URL
+    // d'objet, jamais un `src` direct vers l'API (qui donnerait un 401).
+    await waitFor(() =>
+      expect(api.downloadBlob).toHaveBeenCalledWith("/mail/accounts/1/signature-photo")
+    );
+    const preview = await screen.findByAltText("Aperçu de la photo de signature");
+    expect(preview.getAttribute("src")).toBe("blob:apercu");
+
+    // Hôtel client : aucun réglage photo — il est absent du formulaire.
     expect(
       screen.queryByLabelText("Photo de signature de contact@hotel-client.localhost")
     ).toBeNull();
   });
 
-  it("enregistre la référence Drive via PATCH …/settings pour une boîte éligible", async () => {
-    apiState.accounts = [
-      {
-        id: 1,
-        address: "dany@hotel-a.localhost",
-        display_name: "Dany",
-        is_default: true,
-        signature_html: "<strong>Dany</strong>",
-        signature_photo: { eligible: true, file_id: "drive-dany" },
-      },
-    ];
+  it("ajoute ou remplace la photo depuis l'ordinateur (dépôt multipart, sans identifiant Drive)", async () => {
+    apiState.accounts = [eligibleAccount(1, "dany@hotel-a.localhost", "drive-ancienne")];
 
     render(prefsTree());
-    const field = await screen.findByLabelText("Photo de signature de dany@hotel-a.localhost");
+    const input = await screen.findByLabelText("Photo de signature de dany@hotel-a.localhost");
 
-    // Saisie d'une nouvelle référence, puis enregistrement du formulaire.
-    fireEvent.change(field, { target: { value: "drive-nouvelle" } });
-    const form = field.closest("form");
-    fireEvent.submit(form);
+    const file = new File(["png"], "photo.png", { type: "image/png" });
+    fireEvent.change(input, { target: { files: [file] } });
 
     await waitFor(() =>
-      expect(api.patch).toHaveBeenCalledWith(
-        "/mail/accounts/1/settings",
-        expect.objectContaining({ signature_photo_file_id: "drive-nouvelle" })
+      expect(api.uploadFile).toHaveBeenCalledWith(
+        "/mail/accounts/1/signature-photo",
+        expect.any(FormData)
       )
+    );
+    // Seul le fichier est transmis : l'API choisit le dossier Drive elle-même.
+    const sent = api.uploadFile.mock.calls[0][1].get("file");
+    expect(sent.name).toBe("photo.png");
+    expect(sent.type).toBe("image/png");
+    // Une photo reste active : le bouton « Retirer » est proposé.
+    expect(await screen.findByRole("button", { name: "Retirer" })).toBeTruthy();
+  });
+
+  it("retire la photo active (l'original part à la corbeille)", async () => {
+    apiState.accounts = [eligibleAccount(1, "dany@hotel-a.localhost", "drive-dany")];
+
+    render(prefsTree());
+    const remove = await screen.findByRole("button", { name: "Retirer" });
+    fireEvent.click(remove);
+
+    await waitFor(() =>
+      expect(api.delete).toHaveBeenCalledWith("/mail/accounts/1/signature-photo")
     );
   });
 
-  it("un champ vidé envoie une référence vide (retrait de la photo)", async () => {
-    apiState.accounts = [
-      {
-        id: 1,
-        address: "dany@hotel-a.localhost",
-        display_name: "Dany",
-        is_default: true,
-        signature_html: "<strong>Dany</strong>",
-        signature_photo: { eligible: true, file_id: "drive-dany" },
-      },
-    ];
+  it("conserve l'ancienne photo et signale l'échec si le remplacement échoue", async () => {
+    apiState.accounts = [eligibleAccount(1, "dany@hotel-a.localhost", "drive-ancienne")];
+    api.uploadFile.mockRejectedValueOnce(
+      Object.assign(new Error("refus"), { detail: "Photo refusée par le serveur." })
+    );
 
     render(prefsTree());
-    const field = await screen.findByLabelText("Photo de signature de dany@hotel-a.localhost");
+    const input = await screen.findByLabelText("Photo de signature de dany@hotel-a.localhost");
 
-    fireEvent.change(field, { target: { value: "" } });
-    const form = field.closest("form");
-    fireEvent.submit(form);
+    const file = new File(["png"], "photo.png", { type: "image/png" });
+    fireEvent.change(input, { target: { files: [file] } });
 
-    await waitFor(() =>
-      expect(api.patch).toHaveBeenCalledWith(
-        "/mail/accounts/1/settings",
-        expect.objectContaining({ signature_photo_file_id: "" })
-      )
-    );
+    // L'échec est signalé et l'ancienne photo reste active (bouton « Retirer »).
+    expect(await screen.findByText("Photo refusée par le serveur.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retirer" })).toBeTruthy();
+    expect(api.delete).not.toHaveBeenCalled();
   });
 });

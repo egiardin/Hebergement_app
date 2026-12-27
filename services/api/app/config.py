@@ -9,6 +9,26 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _drive_credentials() -> str:
+    """JSON du compte de service Drive : secret **monté** ou valeur inline.
+
+    Le secret d'exécution peut être fourni soit en clair
+    (`SIGNATURE_PHOTO_DRIVE_CREDENTIALS`), soit — préféré en conteneur — monté
+    comme **fichier** (`SIGNATURE_PHOTO_DRIVE_CREDENTIALS_FILE`, ex. secret
+    Docker monté en lecture seule) : la clé privée n'apparaît alors jamais dans
+    l'environnement du processus. Le fichier l'emporte s'il est lisible ; en son
+    absence, la fonctionnalité reste **inactive** (aucun réglage exposé).
+    """
+    path = (os.environ.get("SIGNATURE_PHOTO_DRIVE_CREDENTIALS_FILE") or "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read()
+        except OSError:
+            return ""
+    return os.environ.get("SIGNATURE_PHOTO_DRIVE_CREDENTIALS", "")
+
+
 # Connexion PostgreSQL (même variable que le collecteur).
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
@@ -47,15 +67,15 @@ DEFAULT_TIMEZONE = os.environ.get("DEFAULT_TIMEZONE", "Europe/Paris")
 DASHBOARD_MAX_BATCH = _int_env("DASHBOARD_MAX_BATCH", 50)
 DASHBOARD_RATE_PER_MINUTE = _int_env("DASHBOARD_RATE_PER_MINUTE", 600)
 
-# Photo de signature (Google Drive) — **organisation interne de Pierre**
-# uniquement. L'organisation **éligible** est désignée explicitement par son
-# identifiant (`0` = fonctionnalité absente : aucun réglage n'est exposé). La
-# photo est un fichier d'un **dossier Drive privé dédié**, lu par une **identité
-# de lecture autorisée** sur ce dossier ; l'API résout le fichier par son
-# **identifiant Drive**. Aucune valeur en dur : tout vient de l'environnement
-# (l'identité de lecture — un compte de service — reste un secret d'exécution).
-SIGNATURE_PHOTO_ORG_ID = _int_env("SIGNATURE_PHOTO_ORG_ID", 0)
+# Photo de signature (Google Drive partagé privé de Pierre) — **ouverte à toutes
+# les organisations** (équipe Pierre **et** hôtels). Les originaux sont rangés
+# dans un **dossier par organisation**, créé sous un **dossier racine privé** du
+# Drive partagé. Le navigateur **envoie le fichier** ; l'API seule résout le
+# dossier depuis la session et la boîte autorisée (aucun identifiant Drive côté
+# client). L'identité de service (compte de service) est un **secret d'exécution**
+# ; sans elle, la fonctionnalité est **absente** (réglage non exposé). Aucune
+# valeur en dur : tout vient de l'environnement.
 SIGNATURE_PHOTO_DRIVE_FOLDER_ID = os.environ.get("SIGNATURE_PHOTO_DRIVE_FOLDER_ID", "")
-SIGNATURE_PHOTO_DRIVE_CREDENTIALS = os.environ.get("SIGNATURE_PHOTO_DRIVE_CREDENTIALS", "")
-# Borne de taille de la photo (l'original déposé dans le dossier privé).
+SIGNATURE_PHOTO_DRIVE_CREDENTIALS = _drive_credentials()
+# Borne de taille de l'original accepté (vérifiée sur les **octets réels**).
 SIGNATURE_PHOTO_MAX_BYTES = _int_env("SIGNATURE_PHOTO_MAX_BYTES", 2_000_000)

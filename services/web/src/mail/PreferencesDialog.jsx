@@ -7,21 +7,26 @@ import { useFocusScope } from "../lib/focus.js";
 import { formatSize, isoFromLocalInput, localDateTimeValue } from "../lib/format.js";
 import { DENSITY_OPTIONS, SORT_OPTIONS } from "../lib/prefs.js";
 import { newTemplate } from "../lib/templates.js";
-import { useMail } from "./MailProvider.jsx";
+import { useMail, signaturePhotoPath } from "./MailProvider.jsx";
 
 /**
- * Réglages d'une **adresse** : nom affiché, couleur d'étiquette et signature.
- * Chaque adresse est indépendante — enregistrer ici ne touche aucune autre
- * (`PATCH /mail/accounts/{id}/settings`, persisté côté serveur).
+ * Réglages d'une **adresse** : nom affiché, couleur d'étiquette, signature et
+ * photo de signature. Chaque adresse est indépendante — enregistrer ici ne
+ * touche aucune autre (`PATCH /mail/accounts/{id}/settings`, persisté côté
+ * serveur). La photo, elle, part **depuis l'ordinateur** (le navigateur
+ * n'envoie aucun identifiant Drive) et s'applique immédiatement.
  */
-function AddressForm({ account, onSave }) {
+function AddressForm({ account, onSave, onUploadPhoto, onRemovePhoto }) {
   const [name, setName] = useState(account.display_name || "");
   const [color, setColor] = useState(account.color_tag || "#18181b");
   const [signature, setSignature] = useState(account.signature_html || "");
   // Photo de signature : réglage **absent** pour un hôtel client (`eligible`
-  // faux) — le champ n'est alors pas rendu du tout.
+  // faux) — le réglage n'est alors pas rendu du tout.
   const photoEligible = Boolean(account.signature_photo?.eligible);
-  const [photoId, setPhotoId] = useState(account.signature_photo?.file_id || "");
+  const currentPhotoId = account.signature_photo?.file_id || "";
+  const [photoSrc, setPhotoSrc] = useState(null);
+  const [photoStatus, setPhotoStatus] = useState("idle");
+  const [photoError, setPhotoError] = useState("");
   const [status, setStatus] = useState("idle");
   const [message, setMessage] = useState("");
 
@@ -30,27 +35,72 @@ function AddressForm({ account, onSave }) {
     setName(account.display_name || "");
     setColor(account.color_tag || "#18181b");
     setSignature(account.signature_html || "");
-    setPhotoId(account.signature_photo?.file_id || "");
     setStatus("idle");
     setMessage("");
-  }, [
-    account.id,
-    account.display_name,
-    account.color_tag,
-    account.signature_html,
-    account.signature_photo?.file_id,
-  ]);
+  }, [account.id, account.display_name, account.color_tag, account.signature_html]);
+
+  // Vignette de la photo active : chargée par la **session** (`api.downloadBlob`)
+  // puis posée en URL d'objet — un `src` nu vers l'API renverrait un 401. L'URL
+  // est **libérée** au changement de photo, de boîte ou à la fermeture.
+  useEffect(() => {
+    if (!photoEligible || !currentPhotoId) {
+      setPhotoSrc(null);
+      return undefined;
+    }
+    let active = true;
+    let objectUrl = null;
+    api
+      .downloadBlob(signaturePhotoPath(account.id))
+      .then(({ blob }) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setPhotoSrc(objectUrl);
+      })
+      .catch(() => {
+        if (active) setPhotoSrc(null);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [photoEligible, account.id, currentPhotoId]);
+
+  const pickPhoto = async (event) => {
+    const file = event.target.files?.[0];
+    // On vide l'input pour qu'un nouveau choix du **même** fichier déclenche
+    // bien l'événement (remplacement après une tentative échouée).
+    event.target.value = "";
+    if (!file) return;
+    setPhotoStatus("uploading");
+    setPhotoError("");
+    try {
+      await onUploadPhoto(account.id, file);
+      setPhotoStatus("idle");
+    } catch (failure) {
+      setPhotoStatus("error");
+      setPhotoError(failure?.detail || "La photo n’a pas pu être envoyée.");
+    }
+  };
+
+  const removePhoto = async () => {
+    setPhotoStatus("uploading");
+    setPhotoError("");
+    try {
+      await onRemovePhoto(account.id);
+      setPhotoStatus("idle");
+    } catch (failure) {
+      setPhotoStatus("error");
+      setPhotoError(failure?.detail || "La photo n’a pas pu être retirée.");
+    }
+  };
 
   const currentName = account.display_name || "";
   const currentColor = (account.color_tag || "").toLowerCase();
   const currentSignature = account.signature_html || "";
-  const currentPhotoId = account.signature_photo?.file_id || "";
-  const photoDirty = photoEligible && photoId.trim() !== currentPhotoId;
   const dirty =
     name !== currentName ||
     color.toLowerCase() !== currentColor ||
-    signature !== currentSignature ||
-    photoDirty;
+    signature !== currentSignature;
 
   const save = async (event) => {
     event.preventDefault();
@@ -62,15 +112,11 @@ function AddressForm({ account, onSave }) {
     setStatus("saving");
     setMessage("");
     try {
-      const values = {
+      await onSave(account.id, {
         display_name: name.trim(),
         color_tag: color,
         signature_html: signature,
-      };
-      // La référence photo n'est envoyée que si elle a changé — une valeur vide
-      // **retire** la photo. On évite ainsi de solliciter Drive inutilement.
-      if (photoDirty) values.signature_photo_file_id = photoId.trim();
-      await onSave(account.id, values);
+      });
       setStatus("saved");
     } catch (failure) {
       setStatus("error");
@@ -128,42 +174,48 @@ function AddressForm({ account, onSave }) {
       {photoEligible ? (
         <div className="mt-3">
           <span className="block text-[11px] font-bold uppercase tracking-wide text-muted">
-            Photo de signature (référence Drive)
+            Photo de signature
           </span>
           <div className="mt-1 flex items-center gap-3">
-            {currentPhotoId ? (
+            {currentPhotoId && photoSrc ? (
               <img
-                src={
-                  account.signature_photo?.preview_url ||
-                  `/api/mail/accounts/${account.id}/signature-photo`
-                }
+                src={photoSrc}
                 alt="Aperçu de la photo de signature"
                 className="h-12 w-12 flex-none rounded-input border border-line bg-surface-warm object-cover"
               />
             ) : null}
             <input
-              value={photoId}
-              onChange={(event) => setPhotoId(event.target.value)}
-              placeholder="Identifiant du fichier Drive"
+              type="file"
+              accept="image/png,image/jpeg"
+              onChange={pickPhoto}
               aria-label={`Photo de signature de ${account.address}`}
-              className="min-w-0 flex-1 rounded-input border border-border-input bg-surface-warm px-3 py-2 font-mono text-xs font-normal normal-case tracking-normal text-ink outline-none focus:border-forest"
+              className="min-w-0 flex-1 text-xs text-ink file:mr-2 file:rounded-full file:border file:border-border-nav file:bg-white file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-ink hover:file:border-forest hover:file:text-forest"
             />
-            {photoId ? (
+            {currentPhotoId ? (
               <button
                 type="button"
-                onClick={() => setPhotoId("")}
-                className="flex-none rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest"
+                onClick={removePhoto}
+                disabled={photoStatus === "uploading"}
+                className="flex-none rounded-full border border-border-nav px-3 py-1.5 text-xs font-bold text-ink transition hover:border-forest hover:text-forest disabled:opacity-40"
               >
                 Retirer
               </button>
             ) : null}
           </div>
           <p className="mt-1 text-[11px] text-muted">
-            Fichier PNG ou JPEG du dossier Drive privé de l’organisation. La photo part
+            PNG ou JPEG depuis ton ordinateur (2 Mo max), une photo active par adresse. Choisir un
+            fichier <span className="font-bold text-ink">ajoute</span> ou{" "}
+            <span className="font-bold text-ink">remplace</span> la photo&nbsp;; « Retirer » la
+            supprime. La photo part
             <span className="font-bold text-ink"> inline </span>
-            dans les messages&nbsp;: le destinataire la voit sans accès au dossier. Laisser vide
-            retire la photo.
+            dans les messages&nbsp;: le destinataire la voit sans accès au dossier Drive.
           </p>
+          {photoStatus === "uploading" ? (
+            <p className="mt-1 text-[11px] text-muted">Envoi de la photo…</p>
+          ) : null}
+          {photoStatus === "error" ? (
+            <p className="mt-1 text-[11px] font-bold text-status-err">{photoError}</p>
+          ) : null}
         </div>
       ) : null}
 
@@ -671,7 +723,8 @@ function NotificationsSection() {
  * par adresse (T17, singleton `VacationResponse`).
  */
 export default function PreferencesDialog({ onClose }) {
-  const { accounts, prefs, setPref, updateAccount } = useMail();
+  const { accounts, prefs, setPref, updateAccount, uploadSignaturePhoto, removeSignaturePhoto } =
+    useMail();
   const ref = useRef(null);
   useFocusScope(true, ref, onClose, { trap: true, initial: '[data-prefs-close]' });
 
@@ -736,7 +789,13 @@ export default function PreferencesDialog({ onClose }) {
             <div className="mt-3 flex flex-col gap-3">
               {accounts.length ? (
                 accounts.map((account) => (
-                  <AddressForm key={account.id} account={account} onSave={updateAccount} />
+                  <AddressForm
+                    key={account.id}
+                    account={account}
+                    onSave={updateAccount}
+                    onUploadPhoto={uploadSignaturePhoto}
+                    onRemovePhoto={removeSignaturePhoto}
+                  />
                 ))
               ) : (
                 <p className="text-xs text-muted">Aucune adresse rattachée à cette organisation.</p>

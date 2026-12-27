@@ -164,6 +164,16 @@ export function signaturePhotoPreviewUrl(mailboxId) {
   return `/api/mail/accounts/${mailboxId}/signature-photo`;
 }
 
+/**
+ * Chemin **relatif** de la photo, pour les appels `api.*` (`request`,
+ * `uploadFile`, `downloadBlob`) qui préfixent eux-mêmes `/api`. Le passer par
+ * `signaturePhotoPreviewUrl` produirait un double préfixe `/api/api/…` et un
+ * 404 côté serveur.
+ */
+export function signaturePhotoPath(mailboxId) {
+  return `/mail/accounts/${mailboxId}/signature-photo`;
+}
+
 function signatureBlock(account) {
   const html = sanitizeHtml((account?.signature_html || "").trim()).trim();
   const photo = account?.signature_photo;
@@ -181,21 +191,39 @@ function signatureBlock(account) {
 
 /**
  * Réglage photo initial d'une composition : présent seulement pour une boîte
- * **éligible** (organisation interne) portant une référence Drive. L'aperçu
- * local est posé tout de suite ; la préparation serveur (`cid:` durable) suit,
- * **une seule fois** par rédaction.
+ * **éligible** portant une référence Drive. L'aperçu local n'est pas posé ici :
+ * la fenêtre de rédaction le charge par la **session** (`api.downloadBlob`), un
+ * `src` nu vers l'API déclenchant un GET sans `Authorization` (401). La
+ * préparation serveur (`cid:` durable) suit, **une seule fois** par rédaction.
  */
 function initialSignaturePhoto(account) {
   const photo = account?.signature_photo;
   if (!photo?.eligible || !photo.file_id) return null;
   return {
     status: "preparing",
-    previewUrl: photo.preview_url || signaturePhotoPreviewUrl(account.id),
     cid: null,
     blob_id: null,
     name: "",
     size: 0,
     type: "",
+    error: "",
+  };
+}
+
+/**
+ * Référence photo **réutilisable** d'une copie locale : un `cid`/`blob_id` déjà
+ * préparés restent valides d'une session à l'autre (le blob Stalwart survit au
+ * rechargement). Une reprise les réemploie au lieu de redéposer la photo.
+ */
+function reusableSignaturePhoto(stored) {
+  if (!stored || stored.status !== "ready" || !stored.blob_id || !stored.cid) return null;
+  return {
+    status: "ready",
+    cid: stored.cid,
+    blob_id: stored.blob_id,
+    name: stored.name || "",
+    size: stored.size || 0,
+    type: stored.type || "",
     error: "",
   };
 }
@@ -288,6 +316,9 @@ function composeFromLocal(entry) {
     minimized: false,
     maximized: false,
     textMode: Boolean(entry.textMode),
+    // Référence photo **déjà préparée**, conservée avec la copie : la reprise
+    // réemploie le `cid`/`blob_id` valides au lieu de redéposer inutilement.
+    signaturePhoto: entry.signaturePhoto || null,
   };
 }
 
@@ -360,7 +391,9 @@ export function MailProvider({ children }) {
   const recoveriesRef = useRef(new Map());
   // Préparations de photo de signature en vol, par composition : garantit un
   // **seul** dépôt Stalwart par rédaction (montage de la fenêtre et « Réessayer »).
-  const photoPrepRef = useRef(new Set());
+  // Chaque entrée porte un **jeton** et la **boîte** visée : une réponse tardive
+  // d'une rédaction ou d'une boîte qui n'est plus la sienne est ignorée.
+  const photoPrepRef = useRef(new Map());
   const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState([]);
   const [undo, setUndo] = useState(null);
@@ -1426,45 +1459,57 @@ export function MailProvider({ children }) {
   );
 
   /**
-   * Prépare la photo de signature d'une composition **une seule fois** : le
-   * serveur lit le fichier Drive avec l'identité autorisée, le dépose chez
-   * Stalwart et renvoie `{ blob_id, cid }`. Un garde par composition absorbe les
-   * appels concurrents (montage de la fenêtre **et** « Réessayer »).
+   * Prépare la photo de signature d'une composition **une seule fois par
+   * rédaction et par boîte** : le serveur lit le fichier Drive avec l'identité
+   * autorisée, le dépose chez Stalwart et renvoie `{ blob_id, cid }`. Un garde
+   * par composition absorbe les appels concurrents (montage de la fenêtre
+   * **et** « Réessayer »). Une réponse **tardive** n'est appliquée que si la
+   * rédaction existe encore, vise la **même boîte** et n'a pas été devancée par
+   * une préparation plus récente : elle ne peut donc pas se perdre sur une autre
+   * rédaction ni une autre boîte.
    */
   const prepareSignaturePhoto = useCallback(
     async (id) => {
-      if (photoPrepRef.current.has(id)) return;
       const compose = composesRef.current.find((item) => item.id === id);
       const photo = compose?.signaturePhoto;
-      if (!photo) return;
-      photoPrepRef.current.add(id);
+      if (!compose || !photo) return;
+      const mailboxId = compose.mailboxId;
+      const inFlight = photoPrepRef.current.get(id);
+      if (inFlight && Number(inFlight.mailboxId) === Number(mailboxId)) return;
+      const token = (inFlight?.token || 0) + 1;
+      photoPrepRef.current.set(id, { token, mailboxId });
+
+      /** Applique une réponse **encore pertinente** pour cette rédaction. */
+      const apply = (patch) => {
+        const guard = photoPrepRef.current.get(id);
+        const current = composesRef.current.find((item) => item.id === id);
+        if (!guard || guard.token !== token) return; // devancée
+        if (!current || Number(current.mailboxId) !== Number(mailboxId)) return; // autre boîte
+        updateCompose(id, {
+          signaturePhoto: { ...(current.signaturePhoto || {}), ...patch },
+        });
+      };
+
       updateCompose(id, { signaturePhoto: { ...photo, status: "preparing", error: "" } });
       try {
-        const result = await api.post(
-          `/mail/accounts/${compose.mailboxId}/signature-photo/prepare`
-        );
-        updateCompose(id, {
-          signaturePhoto: {
-            ...photo,
-            status: "ready",
-            cid: result?.cid || null,
-            blob_id: result?.blob_id || null,
-            name: result?.name || "",
-            size: result?.size || 0,
-            type: result?.type || "",
-            error: "",
-          },
+        const result = await api.post(`/mail/accounts/${mailboxId}/signature-photo/prepare`);
+        apply({
+          status: "ready",
+          cid: result?.cid || null,
+          blob_id: result?.blob_id || null,
+          name: result?.name || "",
+          size: result?.size || 0,
+          type: result?.type || "",
+          error: "",
         });
       } catch (failure) {
-        updateCompose(id, {
-          signaturePhoto: {
-            ...photo,
-            status: "error",
-            error: failure?.detail || "La photo de signature n’a pas pu être préparée.",
-          },
+        apply({
+          status: "error",
+          error: failure?.detail || "La photo de signature n’a pas pu être préparée.",
         });
       } finally {
-        photoPrepRef.current.delete(id);
+        const guard = photoPrepRef.current.get(id);
+        if (guard?.token === token) photoPrepRef.current.delete(id);
       }
     },
     [updateCompose]
@@ -1501,14 +1546,16 @@ export function MailProvider({ children }) {
       attachment_ids: ready.map((item) => item.blob_id ?? item.blobId),
       inline_ids: ready.filter((item) => item.cid && item.blob_id).map((item) => item.blob_id),
     };
-    if (forSend && photo) {
+    if (forSend) {
       if (inlinePhoto) {
         payload.html_body = mapSignaturePhoto(compose.htmlBody, `cid:${photo.cid}`);
         payload.attachment_ids = [...payload.attachment_ids, photo.blob_id];
         payload.inline_ids = [...payload.inline_ids, photo.blob_id];
       } else {
-        // « Envoyer sans photo » (ou photo indisponible) : on retire uniquement
-        // l'image ; le texte de signature et le reste du message sont préservés.
+        // « Envoyer sans photo », photo indisponible, ou simple marqueur sans
+        // état (boîte devenue non éligible) : on retire uniquement l'image ; le
+        // texte de signature et le reste du message sont préservés, et aucune
+        // URL d'aperçu locale ne part vers le destinataire.
         payload.html_body = mapSignaturePhoto(compose.htmlBody, null);
       }
     }
@@ -1642,15 +1689,18 @@ export function MailProvider({ children }) {
       if (existing) return existing.id;
       const entry = resumableDrafts.find((compose) => compose.id === id);
       if (!entry) return null;
-      // Photo de signature : le corps repris porte encore son marqueur ; on
-      // reconstitue l'état de préparation (le dépôt précédent peut être périmé)
-      // pour **redéposer une seule fois**, sans doubler la signature.
+      // Photo de signature : le corps repris porte encore son marqueur. On
+      // **réutilise la référence déjà préparée** (`cid`/`blob_id` valides) quand
+      // la copie en porte une ; sinon on reconstitue l'état de préparation pour
+      // **redéposer une seule fois**, sans doubler la signature.
       const account = accounts.find((box) => box.id === entry.mailboxId);
       const hasPhotoMarker = /data-signature-photo/.test(entry.htmlBody || "");
       const compose = {
         ...entry,
         attachments: (entry.attachments || []).map((item) => ({ ...item })),
-        signaturePhoto: hasPhotoMarker ? initialSignaturePhoto(account) : null,
+        signaturePhoto: hasPhotoMarker
+          ? reusableSignaturePhoto(entry.signaturePhoto) || initialSignaturePhoto(account)
+          : null,
         status: "idle",
         error: "",
         minimized: false,
@@ -2117,22 +2167,48 @@ export function MailProvider({ children }) {
   const updateAccount = useCallback(async (mailboxId, values) => {
     await api.patch(`/mail/accounts/${mailboxId}/settings`, values);
     setAccounts((current) =>
-      current.map((box) => {
-        if (box.id !== mailboxId) return box;
-        const { signature_photo_file_id, ...rest } = values;
-        const next = { ...box, ...rest };
-        // La référence photo est imbriquée : on la range sous `signature_photo`
-        // (avec son URL d'aperçu) au lieu de la laisser en champ de premier niveau.
-        if ("signature_photo_file_id" in values) {
-          const fileId = signature_photo_file_id ? signature_photo_file_id : null;
-          next.signature_photo = { ...(box.signature_photo || { eligible: true }), file_id: fileId };
-          if (fileId) next.signature_photo.preview_url = signaturePhotoPreviewUrl(mailboxId);
-          else delete next.signature_photo.preview_url;
-        }
-        return next;
-      })
+      current.map((box) => (box.id === mailboxId ? { ...box, ...values } : box))
     );
   }, []);
+
+  /** Range la photo d'une boîte dans l'état des adresses (nouvelle référence). */
+  const setSignaturePhotoAccount = useCallback((mailboxId, photo) => {
+    setAccounts((current) =>
+      current.map((box) =>
+        box.id === mailboxId ? { ...box, signature_photo: photo } : box
+      )
+    );
+  }, []);
+
+  /**
+   * Ajoute ou **remplace** la photo de signature d'une boîte depuis l'ordinateur.
+   * Le navigateur n'envoie que le fichier : l'API choisit le dossier Drive de
+   * l'organisation à partir de la session et de la boîte autorisée, vérifie le
+   * format réel et la taille, et conserve l'ancienne photo si l'opération échoue.
+   */
+  const uploadSignaturePhoto = useCallback(
+    async (mailboxId, file) => {
+      const form = new FormData();
+      form.append("file", file, file.name || "signature.png");
+      const result = await uploadFile(signaturePhotoPath(mailboxId), form);
+      setSignaturePhotoAccount(mailboxId, {
+        eligible: true,
+        file_id: result?.file_id || null,
+        preview_url: result?.preview_url || null,
+      });
+      return result;
+    },
+    [setSignaturePhotoAccount]
+  );
+
+  /** Retire la photo active d'une boîte (l'original part à la corbeille Drive). */
+  const removeSignaturePhoto = useCallback(
+    async (mailboxId) => {
+      await api.delete(signaturePhotoPath(mailboxId));
+      setSignaturePhotoAccount(mailboxId, { eligible: true, file_id: null });
+    },
+    [setSignaturePhotoAccount]
+  );
 
   const activeMailbox = useMemo(
     () => (activeMailboxId === "all" ? null : accounts.find((box) => box.id === activeMailboxId)),
@@ -2208,6 +2284,8 @@ export function MailProvider({ children }) {
       setPref,
       setTemplates,
       updateAccount,
+      uploadSignaturePhoto,
+      removeSignaturePhoto,
     }),
     [
       accounts,
@@ -2275,6 +2353,8 @@ export function MailProvider({ children }) {
       dismissUndoToast,
       setPref,
       updateAccount,
+      uploadSignaturePhoto,
+      removeSignaturePhoto,
     ]
   );
 

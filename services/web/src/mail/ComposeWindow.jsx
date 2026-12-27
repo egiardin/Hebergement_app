@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
+import { api } from "../lib/api.js";
 import { previewKind } from "../lib/attachments.js";
 import { useFocusScope } from "../lib/focus.js";
 import { formatSize, fullDate } from "../lib/format.js";
@@ -10,7 +11,24 @@ import { parseRecipients, textToHtml } from "../lib/compose.js";
 import { enteredRecipients, recipientSuggestions } from "../lib/recipients.js";
 import { templateBodyHtml } from "../lib/templates.js";
 import AttachmentPreview from "./AttachmentPreview.jsx";
-import { useMail } from "./MailProvider.jsx";
+import { signaturePhotoPath, signaturePhotoPreviewUrl, useMail } from "./MailProvider.jsx";
+
+/**
+ * Retire du corps **canonique** l'URL d'objet de l'aperçu de la photo de
+ * signature — jamais persistée, elle mourrait à la fermeture. L'image retrouve
+ * le chemin API stable (remplacé par la référence `cid:` à l'envoi). Sans
+ * marqueur, le corps est renvoyé tel quel.
+ */
+function stripSignaturePreview(html, mailboxId) {
+  if (!html || !html.includes("data-signature-photo")) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("img[data-signature-photo]").forEach((image) => {
+    if ((image.getAttribute("src") || "").startsWith("blob:")) {
+      image.setAttribute("src", signaturePhotoPreviewUrl(mailboxId));
+    }
+  });
+  return doc.body.innerHTML;
+}
 
 const AUTOSAVE_MS = 10000;
 
@@ -313,11 +331,47 @@ export default function ComposeWindow({ compose }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compose.id, compose.textMode]);
 
+  // Aperçu **authentifié** de la photo de signature : l'image du corps est
+  // chargée par la **session** (`api.downloadBlob`) puis posée en URL d'objet sur
+  // l'image de l'éditeur. Un `src` nu vers l'API déclencherait un GET sans
+  // `Authorization` (401, constaté dans Chromium). L'URL d'objet est **libérée**
+  // au démontage — donc à la fermeture **ou** au changement de boîte — et une
+  // réponse tardive n'est jamais appliquée après coup.
+  useEffect(() => {
+    if (!/data-signature-photo/.test(compose.htmlBody || "")) return undefined;
+    const editor = editorRef.current;
+    let active = true;
+    let objectUrl = null;
+    const apply = (url) => {
+      if (!editor) return;
+      editor.querySelectorAll("img[data-signature-photo]").forEach((image) => {
+        if (url) image.setAttribute("src", url);
+        else image.removeAttribute("src");
+      });
+    };
+    apply(null);
+    api
+      .downloadBlob(signaturePhotoPath(compose.mailboxId))
+      .then(({ blob }) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        apply(objectUrl);
+      })
+      .catch(() => {
+        if (active) apply(null);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compose.id, compose.mailboxId, compose.textMode]);
+
   /** Corps courant, dans son format canonique HTML ; mémorisé pour le démontage. */
   const readBody = () => {
     const html = compose.textMode
       ? textToHtml(textRef.current?.value ?? "")
-      : editorRef.current?.innerHTML ?? "";
+      : stripSignaturePreview(editorRef.current?.innerHTML ?? "", compose.mailboxId);
     bodyRef.current = html;
     return html;
   };

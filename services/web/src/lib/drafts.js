@@ -122,6 +122,20 @@ export function saveLocalDraft(userId, compose) {
         };
       }),
     textMode: compose.textMode,
+    // Photo de signature : la **référence préparée** (`cid`/`blob_id`, état) est
+    // conservée pour qu'une reprise après fermeture ou actualisation réutilise le
+    // dépôt valide au lieu de redéposer la photo. L'URL d'aperçu locale (objet
+    // navigateur) n'est **jamais** persistée : elle meurt à la fermeture.
+    signaturePhoto: compose.signaturePhoto
+      ? {
+          status: compose.signaturePhoto.status,
+          cid: compose.signaturePhoto.cid || null,
+          blob_id: compose.signaturePhoto.blob_id || null,
+          name: compose.signaturePhoto.name || "",
+          size: compose.signaturePhoto.size || 0,
+          type: compose.signaturePhoto.type || "",
+        }
+      : null,
     savedAt: Date.now(),
   };
   store[key] = map;
