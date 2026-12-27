@@ -72,16 +72,16 @@ def test_resolve_period_rejects_unknown():
 def test_channel_priority_campaign_beats_referer():
     # Publicité Instagram : le marquage payant prime sur le référent social.
     channel, _, paid = dashboard.classify_session_channel(
-        {"utm_medium": "cpc", "utm_source": "instagram", "ref": "https://instagram.com/x"}
+        {"utm_medium": "cpc", "utm_source": "instagram", "referer": "https://instagram.com/x"}
     )
     assert (channel, paid) == ("ads", True)
 
 
 def test_google_profile_requires_specific_signal():
     # Carte/fiche Google : signal spécifique (maps).
-    assert dashboard.classify_session_channel({"ref": "https://www.google.com/maps/place/x"})[0] == "google_profile"
+    assert dashboard.classify_session_channel({"referer": "https://www.google.com/maps/place/x"})[0] == "google_profile"
     # Google générique sans signal : recherche organique, pas la fiche.
-    assert dashboard.classify_session_channel({"ref": "https://www.google.com/search?q=hotel"})[0] == "search_engines"
+    assert dashboard.classify_session_channel({"referer": "https://www.google.com/search?q=hotel"})[0] == "search_engines"
 
 
 def test_qr_and_direct_and_internal_navigation():
@@ -89,9 +89,43 @@ def test_qr_and_direct_and_internal_navigation():
     assert dashboard.classify_session_channel({})[0] == "direct"
     # Navigation interne : référent égal au site lui-même -> pas une provenance externe.
     assert (
-        dashboard.classify_session_channel({"ref": "https://hotel-a.localhost/tarifs"}, "hotel-a.localhost")[0]
+        dashboard.classify_session_channel({"referer": "https://hotel-a.localhost/tarifs"}, "hotel-a.localhost")[0]
         == "direct"
     )
+
+
+def test_ai_provenance_recognises_explicit_hosts_and_sources():
+    # Recette : ?utm_source=chatgpt.com&utm_medium=referral -> provenance IA.
+    assert dashboard.classify_session_channel(
+        {"utm_source": "chatgpt.com", "utm_medium": "referral"}
+    )[0] == "ai"
+    # Véritable nom d'hôte référent (y compris un sous-domaine `www.`).
+    assert dashboard.classify_session_channel({"referer": "https://chatgpt.com/c/123"})[0] == "ai"
+    assert dashboard.classify_session_channel({"referer": "https://claude.ai/chat/xyz"})[0] == "ai"
+    assert dashboard.classify_session_channel({"referer": "https://www.perplexity.ai/search"})[0] == "ai"
+
+
+def test_ai_provenance_excludes_lookalike_hosts():
+    # `chatgpt.com` en sous-chaîne de l'URL, mais l'hôte réel n'est pas l'IA :
+    # comparer la sous-chaîne incluerait ce domaine à tort.
+    assert dashboard.classify_session_channel({"referer": "https://chatgpt.com.exemple.fr/x"})[0] != "ai"
+    assert dashboard.classify_session_channel({"referer": "https://notchatgpt.com/x"})[0] != "ai"
+    # `utm_source` inconnu : retombe sur « Accès direct ou origine inconnue ».
+    assert dashboard.classify_session_channel({"utm_source": "exemple.fr"})[0] == "direct"
+
+
+def test_ai_provenance_does_not_change_campaign_priority():
+    # Une campagne déjà reconnue reste prioritaire sur la provenance IA.
+    assert dashboard.classify_session_channel(
+        {"utm_medium": "cpc", "utm_source": "chatgpt.com"}
+    )[0] == "ads"
+    assert dashboard.classify_session_channel(
+        {"utm_medium": "email", "utm_source": "claude.ai"}
+    )[0] == "email"
+    # Un signal de campagne reconnu (fiche Google) prime sur la provenance IA.
+    assert dashboard.classify_session_channel(
+        {"utm_medium": "gmb", "utm_source": "chatgpt.com"}
+    )[0] == "google_profile"
 
 
 # ===========================================================================
@@ -135,7 +169,7 @@ def test_count_visits_top_pages_excludes_home():
 
 def test_count_sources_total_equals_visits():
     events = [
-        {"id": 0, "session_id": "A", "event_type": "pageview", "ref": "https://www.google.com/search", "ts": 0},
+        {"id": 0, "session_id": "A", "event_type": "pageview", "referer": "https://www.google.com/search", "ts": 0},
         {"id": 1, "session_id": "B", "event_type": "pageview", "utm_medium": "qr", "ts": 1},
         {"id": 2, "session_id": "B", "event_type": "action", "action": "call", "ts": 2},
         {"id": 3, "session_id": "C", "event_type": "pageview", "ts": 3},
@@ -147,6 +181,34 @@ def test_count_sources_total_equals_visits():
     assert volumes == sorted(volumes, reverse=True)  # trié par volume décroissant
     offline = next(row for row in result["channels"] if row["channel"] == "offline")
     assert offline["action_sessions"] == 1
+
+
+def test_count_sources_ai_line_counts_sessions_once_per_action_type():
+    events = [
+        # Entrée IA par utm_source : la session « AI1 » est attribuée à « ai ».
+        {"id": 0, "session_id": "AI1", "event_type": "pageview",
+         "utm_source": "chatgpt.com", "utm_medium": "referral", "ts": 0},
+        {"id": 1, "session_id": "AI1", "event_type": "action", "action": "book", "ts": 1},
+        {"id": 2, "session_id": "AI1", "event_type": "action", "action": "book", "ts": 2},
+        {"id": 3, "session_id": "AI1", "event_type": "action", "action": "call", "ts": 3},
+        # Entrée IA par référent réel (colonne `referer`).
+        {"id": 4, "session_id": "AI2", "event_type": "pageview",
+         "referer": "https://claude.ai/x", "ts": 4},
+        {"id": 5, "session_id": "AI2", "event_type": "action", "action": "call", "ts": 5},
+        # Session sans signal : hors ligne IA.
+        {"id": 6, "session_id": "D", "event_type": "pageview", "ts": 6},
+    ]
+    result = dashboard.count_sources(events, "hotel-a.localhost")
+    ai = next(row for row in result["channels"] if row["channel"] == "ai")
+    assert result["total_sessions"] == 3
+    assert ai["sessions"] == 2                       # AI1 + AI2, chacune une fois
+    assert ai["action_sessions"] == 2                # AI1 (book+call) et AI2 (call)
+    assert ai["actions_by_type"] == {"book": 1, "call": 2}
+    # Les deux clics « Réserver » de AI1 ne comptent qu'une seule visite.
+    assert sum(ai["actions_by_type"].values()) >= ai["action_sessions"]
+    # Une autre ligne de provenance ne porte pas le détail IA.
+    direct = next(row for row in result["channels"] if row["channel"] == "direct")
+    assert "actions_by_type" not in direct
 
 
 # ===========================================================================
@@ -583,6 +645,79 @@ def test_collect_accepts_request_from_its_own_origin(client, client_user):
     assert resp.status_code == 202
     body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
     assert body["cards"]["visits"]["sessions"] == 1
+
+
+def test_collect_ai_provenance_covers_referer_and_source_paths(client, admin_user, client_user):
+    # Chemin réel **PostgreSQL** : le référent est stocké puis relu sous la colonne
+    # `referer` (jamais `ref`). Une arrivée IA par référent doit donc être reconnue.
+    client.post(
+        "/api/dashboard/collect",
+        json={
+            "events": [
+                _event("R1", "pageview", key="r1", referer="https://chatgpt.com/c/abc"),
+                _event(
+                    "R1", "action", action="book", key="r1-book",
+                    referer="https://chatgpt.com/c/abc",
+                ),
+            ]
+        },
+    )
+    # Recette : ?utm_source=chatgpt.com&utm_medium=referral, puis Réserver, Appeler,
+    # Réserver (les deux clics « Réserver » ne comptent qu'une visite).
+    client.post(
+        "/api/dashboard/collect",
+        json={
+            "events": [
+                _event("U1", "pageview", key="u1", utm_source="chatgpt.com", utm_medium="referral"),
+                _event(
+                    "U1", "action", action="book", key="u1-book",
+                    utm_source="chatgpt.com", utm_medium="referral",
+                ),
+                _event(
+                    "U1", "action", action="call", key="u1-call",
+                    utm_source="chatgpt.com", utm_medium="referral",
+                ),
+                _event(
+                    "U1", "action", action="book", key="u1-book-2",
+                    utm_source="chatgpt.com", utm_medium="referral",
+                ),
+            ]
+        },
+    )
+    body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    sources = body["cards"]["sources"]
+    ai = next(row for row in sources["channels"] if row["channel"] == "ai")
+    assert ai["sessions"] == 2
+    assert ai["share"] == round(2 / sources["total_sessions"], 4)
+    assert ai["action_sessions"] == 2
+    assert ai["actions_by_type"] == {"book": 2, "call": 1}
+
+    # Cloisonnement par hôtel : aucun événement de la recette n'est visible ailleurs.
+    other = client.get(
+        "/api/dashboard/summary?period=7d&domain=resto-b.localhost", headers=_header(admin_user)
+    ).json()["cards"]["sources"]
+    assert other["total_sessions"] == 0
+    assert not any(row["sessions"] for row in other["channels"] if row["channel"] == "ai")
+
+
+def test_bot_traffic_without_audience_is_not_ai_provenance(client, fake_repo, client_user):
+    # Une requête robot (`bot_hits`) **sans** événement d'audience n'alimente que
+    # la carte « Services IA » : la ligne de provenance IA reste vide et aucun
+    # User-Agent n'est interprété pour deviner la provenance.
+    fake_repo.bot_rows.append(
+        {
+            "bot_name": "ChatGPT-User", "bot_category": "search_bot",
+            "path": "/tarifs", "requests": 4, "ok": 3,
+        }
+    )
+    body = client.get("/api/dashboard/summary?period=7d", headers=_header(client_user)).json()
+    assert body["cards"]["ai"]["status"] == "ok"
+    assert body["cards"]["ai"]["services"][0]["name"] == "ChatGPT-User"
+    sources = body["cards"]["sources"]
+    assert sources["total_sessions"] == 0
+    ai = next(row for row in sources["channels"] if row["channel"] == "ai")
+    assert ai["sessions"] == 0
+    assert ai["actions_by_type"] == {"book": 0, "call": 0}
 
 
 def test_audience_failure_does_not_break_the_ai_card(client, fake_repo, client_user):

@@ -33,6 +33,7 @@ PERIOD_LABELS = {
 # --- Canaux de provenance (ordre d'affichage souhaité, jamais l'ordre de tri) --
 CHANNELS: list[tuple[str, str]] = [
     ("search_engines", "Moteurs de recherche"),
+    ("ai", "Visites issues d'une IA"),
     ("google_profile", "Fiche Google et cartes"),
     ("comparators", "Comparateurs et sites de voyage"),
     ("social", "Réseaux sociaux et créateurs"),
@@ -87,6 +88,22 @@ SOCIAL_HOSTS = (
     "linkedin.", "twitter.", "x.com", "pinterest.", "threads.", "snapchat.",
 )
 PAID_MEDIUMS = {"cpc", "ppc", "paid", "paidsearch", "ads", "display", "cpm"}
+
+# --- Provenance « Visites issues d'une IA » -----------------------------------
+# Reconnaissance **explicite** (ChatGPT, Claude, Perplexity) : liste fermée
+# d'hôtes référents et de valeurs `utm_source`. On compare le **véritable nom
+# d'hôte** — jamais une sous-chaîne de l'URL — donc un domaine ressemblant comme
+# `chatgpt.com.exemple.fr` n'est **pas** reconnu. Ces signaux sont évalués
+# **après** les campagnes déjà reconnues : leur priorité reste inchangée.
+AI_HOSTS = ("chatgpt.com", "chat.openai.com", "claude.ai", "perplexity.ai")
+AI_SOURCES = {
+    "chatgpt", "chatgpt.com", "chat.openai.com",
+    "claude", "claude.ai",
+    "perplexity", "perplexity.ai",
+}
+# Actions suivies pour la ligne IA : clic « Réserver » (moteur de réservation) et
+# clic « Appeler » (téléphone). Une session compte **une fois par type**.
+AI_ACTION_IDS = ("book", "call")
 
 
 # ---------------------------------------------------------------------------
@@ -213,13 +230,30 @@ def classify_session_channel(event: dict, own_host: str = "") -> tuple[str, str,
         return "partners", detail or "partenaire", False
     if medium in {"organic", "seo"} or source in {"google", "bing", "qwant"}:
         return "search_engines", detail or "recherche organique", False
+    # Provenance IA : reconnue **après** les campagnes ci-dessus (leur priorité
+    # reste inchangée), sur une valeur `utm_source` explicite (`chatgpt.com`,
+    # `claude.ai`, `perplexity.ai`…). Le signal reste un objet **du site** : aucun
+    # User-Agent, aucune lecture de `bot_hits`.
+    if source in AI_SOURCES:
+        return "ai", detail or source, False
     if detail:
         # Marquage présent mais non reconnu : on retombe sur le référent externe.
-        channel, ref_detail, paid = _classify_referer(event.get("ref") or "", own_host)
+        channel, ref_detail, paid = _classify_referer(event.get("referer") or "", own_host)
         return channel, detail if channel == "direct" else ref_detail, paid
 
     # 2. Référent externe reconnu.
-    return _classify_referer(event.get("ref") or "", own_host)
+    return _classify_referer(event.get("referer") or "", own_host)
+
+
+def _is_ai_host(host: str) -> bool:
+    """Vrai si `host` est un hôte IA reconnu — ou l'un de ses sous-domaines.
+
+    La comparaison porte sur le **véritable nom d'hôte** (extrait du référent),
+    jamais sur une sous-chaîne de l'URL : `chatgpt.com.exemple.fr` (host
+    `chatgpt.com.exemple.fr`) n'est donc **pas** reconnu, contrairement à
+    `www.perplexity.ai`.
+    """
+    return any(host == candidate or host.endswith("." + candidate) for candidate in AI_HOSTS)
 
 
 def _classify_referer(referer: str, own_host: str = "") -> tuple[str, str, bool]:
@@ -229,6 +263,8 @@ def _classify_referer(referer: str, own_host: str = "") -> tuple[str, str, bool]
     if own_host and (host == own_host or host.endswith("." + own_host)):
         # Navigation interne au site : ce n'est pas une provenance externe.
         return "direct", "", False
+    if _is_ai_host(host):
+        return "ai", host, False
     if any(signal in referer.lower() for signal in MAPS_SIGNALS):
         return "google_profile", host, False
     if any(host.startswith(prefix) or prefix in host for prefix in SEARCH_HOSTS):
@@ -325,13 +361,30 @@ def count_sources(events: list[dict], own_host: str = "") -> dict:
     fournit (ex. Google Hotels `gmb`/`paid`, campagnes `cpc`). Le total des
     canaux est **toujours** égal au total des visites : chaque session reçoit
     une et une seule source.
+
+    Le canal IA porte en plus `actions_by_type` (`book`, `call`) : le nombre de
+    sessions de ce canal ayant cliqué vers le moteur de réservation ou le
+    téléphone. Une session compte **une fois** par type, quel que soit le nombre
+    de clics — deux clics « Réserver » n'ajoutent qu'une visite.
     """
     channels = session_channels(events, own_host)
     per_channel: dict[str, dict[str, int]] = {
         key: {"sessions": 0, "action_sessions": 0, "paid_sessions": 0} for key, _ in CHANNELS
     }
     hot_sessions = {e["session_id"] for e in events if e.get("event_type") == "action"}
+    # Sessions distinctes par type d'action suivi (book/call) : comptage « une
+    # fois par type », indépendant du nombre de clics.
+    action_sessions_by_type: dict[str, set[str]] = {action_id: set() for action_id in AI_ACTION_IDS}
+    for event in events:
+        action_id = event.get("action")
+        if (
+            event.get("event_type") == "action"
+            and action_id in action_sessions_by_type
+            and event.get("session_id")
+        ):
+            action_sessions_by_type[action_id].add(event["session_id"])
 
+    ai_sessions: set[str] = set()
     for sid, (channel, _detail, paid) in channels.items():
         per_channel.setdefault(channel, {"sessions": 0, "action_sessions": 0, "paid_sessions": 0})
         per_channel[channel]["sessions"] += 1
@@ -339,6 +392,8 @@ def count_sources(events: list[dict], own_host: str = "") -> dict:
             per_channel[channel]["paid_sessions"] += 1
         if sid in hot_sessions:
             per_channel[channel]["action_sessions"] += 1
+        if channel == "ai":
+            ai_sessions.add(sid)
 
     total = sum(item["sessions"] for item in per_channel.values())
     rows = [
@@ -352,6 +407,18 @@ def count_sources(events: list[dict], own_host: str = "") -> dict:
         }
         for key, _ in CHANNELS
     ]
+    for row in rows:
+        if row["channel"] == "ai":
+            # « avec action » de la ligne IA = sessions ayant cliqué « Réserver »
+            # **ou** « Appeler » (une session qui fait les deux compte une fois).
+            row["actions_by_type"] = {
+                action_id: len(ai_sessions & action_sessions_by_type[action_id])
+                for action_id in AI_ACTION_IDS
+            }
+            row["action_sessions"] = len(
+                ai_sessions
+                & (action_sessions_by_type["book"] | action_sessions_by_type["call"])
+            )
     rows.sort(key=lambda item: (-item["sessions"], item["label"]))
     return {"total_sessions": total, "channels": rows}
 
