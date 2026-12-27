@@ -1141,6 +1141,22 @@ def test_repository_is_visible_rejects_foreign_mailbox():
     assert mail_router.MailRepository(database, 1).is_visible(9) is False
 
 
+def test_pending_suspension_blocks_access_immediately():
+    """Suspension **en cours** (`suspending`) : la boîte est déjà coupée côté Pierre.
+
+    La liste des boîtes et la revalidation d'un flux ouvert (`is_visible`) la
+    retirent **immédiatement**, sans attendre la confirmation Stalwart.
+    """
+    rows = [
+        organization_row(1, 1, "contact@hotel-a.localhost", "Réception"),
+        organization_row(2, 1, "resa@hotel-a.localhost", "Réservations", state="suspending"),
+    ]
+    database = FakeDatabase(rows, grants={5: {1, 2}})
+    repository = mail_router.MailRepository(database, 1, user_id=5)
+    assert repository.is_visible(2) is False
+    assert [row["id"] for row in repository.list()] == [1]
+
+
 def test_mailbox_outside_organization_is_invisible(mail_app):
     """Le dépôt simulé ne rend que les boîtes de l'organisation : un id étranger vaut introuvable."""
     client = mail_app.install(jmap_transport())

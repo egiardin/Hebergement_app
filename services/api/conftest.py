@@ -225,7 +225,17 @@ class FakeRepo:
                     return dict(mailbox)
         return None
 
-    def reserve_mailbox(self, org_id, address, display_name, *, capacity, actor_user_id=None):
+    def reserve_mailbox(
+        self,
+        org_id,
+        address,
+        display_name,
+        *,
+        capacity,
+        op_token,
+        credentials_encrypted,
+        actor_user_id=None,
+    ):
         org = self.orgs.get(org_id)
         if org is None:
             raise KeyError(org_id)
@@ -258,7 +268,9 @@ class FakeRepo:
                 "provisioned_at": None,
                 "suspended_at": None,
                 "last_error": None,
-                "credentials_encrypted": "",
+                "stalwart_account_id": None,
+                "op_token": op_token,
+                "credentials_encrypted": credentials_encrypted,
             }
         )
         self.log_access_event(
@@ -266,14 +278,31 @@ class FakeRepo:
         )
         return mailbox_id
 
-    def set_mailbox_provisioned(self, mailbox_id, *, credentials_encrypted):
+    def claim_mailbox_operation(self, mailbox_id, *, op_token, credentials_encrypted=None):
+        """Pose un jeton neuf (CAS) et renvoie la ligne, ou `None` si absente."""
         mailbox = self._find_mailbox(mailbox_id)
-        if mailbox is None or mailbox.get("state") not in ("provisioning", "failed"):
+        if mailbox is None:
+            return None
+        mailbox["op_token"] = op_token
+        if credentials_encrypted is not None:
+            mailbox["credentials_encrypted"] = credentials_encrypted
+        return dict(mailbox)
+
+    def set_mailbox_provisioned(
+        self, mailbox_id, *, credentials_encrypted, op_token, stalwart_account_id=None
+    ):
+        mailbox = self._find_mailbox(mailbox_id)
+        if (
+            mailbox is None
+            or mailbox.get("op_token") != op_token
+            or mailbox.get("state") not in ("provisioning", "failed")
+        ):
             return None
         mailbox.update(
             {
                 "state": "active",
                 "credentials_encrypted": credentials_encrypted,
+                "stalwart_account_id": stalwart_account_id or mailbox.get("stalwart_account_id"),
                 "provisioned_at": datetime.now(timezone.utc),
                 "suspended_at": None,
                 "last_error": None,
@@ -281,9 +310,9 @@ class FakeRepo:
         )
         return dict(mailbox)
 
-    def set_mailbox_state(self, mailbox_id, state, *, last_error=None):
+    def set_mailbox_state(self, mailbox_id, state, *, op_token, last_error=None):
         mailbox = self._find_mailbox(mailbox_id)
-        if mailbox is None:
+        if mailbox is None or mailbox.get("op_token") != op_token:
             return None
         mailbox["state"] = state
         if state == "suspended":
@@ -293,15 +322,21 @@ class FakeRepo:
         mailbox["last_error"] = last_error
         return dict(mailbox)
 
-    def set_mailbox_credentials(self, mailbox_id, *, credentials_encrypted):
+    def set_mailbox_credentials(
+        self, mailbox_id, *, credentials_encrypted, op_token, stalwart_account_id=None
+    ):
         mailbox = self._find_mailbox(mailbox_id)
-        if mailbox is not None:
-            mailbox["credentials_encrypted"] = credentials_encrypted
+        if mailbox is None or mailbox.get("op_token") != op_token:
+            return None
+        mailbox["credentials_encrypted"] = credentials_encrypted
+        if stalwart_account_id is not None:
+            mailbox["stalwart_account_id"] = stalwart_account_id
+        return dict(mailbox)
 
-    def delete_mailbox(self, mailbox_id, *, actor_user_id=None):
+    def delete_mailbox(self, mailbox_id, *, op_token, actor_user_id=None):
         for org_id, mailboxes in self.org_mailboxes.items():
             for mailbox in list(mailboxes):
-                if mailbox["id"] == mailbox_id:
+                if mailbox["id"] == mailbox_id and mailbox.get("op_token") == op_token:
                     mailboxes.remove(mailbox)
                     self.log_access_event(
                         org_id, actor_user_id, "mailbox_deleted", None,
@@ -789,6 +824,8 @@ def _mailbox_row(mailbox_id, org_id, address, display_name, state="active"):
         "provisioned_at": None,
         "suspended_at": None,
         "last_error": None,
+        "stalwart_account_id": None,
+        "op_token": "",
         "credentials_encrypted": "",
     }
 

@@ -220,12 +220,18 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
 
 - **Secrets générés une fois, puis conservés.** `PREPROD_JWT_SECRET` (signature
   des jetons), `PREPROD_MAIL_CREDENTIALS_KEY` (chiffrement Fernet des identifiants
-  de boîtes) et `PREPROD_STALWART_RECOVERY_ADMIN` (compte de secours de
-  l'administration Stalwart) sont **obligatoires** : Compose s'arrête avec un
-  message si l'un manque. Ces valeurs se génèrent **une seule fois** et se
-  **conservent** (gestionnaire de secrets) : les régénérer rend illisibles les
-  jetons déjà émis et les identifiants de boîtes déjà chiffrés. Aucune valeur de
-  développement (`dev-pierre-…`, `recovery:RecoveryDev123!`) n'est réutilisée.
+  de boîtes) et `PREPROD_STALWART_RECOVERY_ADMIN` (compte d'administration
+  Stalwart) sont **obligatoires** : Compose s'arrête avec un message si l'un
+  manque. `PREPROD_STALWART_RECOVERY_ADMIN` est fourni **au conteneur Stalwart
+  et à l'API** : le provisionneur de l'API (création, suspension, réactivation,
+  suppression des boîtes) s'authentifie ainsi directement auprès de Stalwart. Un
+  profil où cette variable manque **échoue avant** la moindre réservation de
+  place. Ces valeurs se génèrent **une seule fois** et se **conservent**
+  (gestionnaire de secrets) : les régénérer rend illisibles les jetons déjà émis
+  et les identifiants de boîtes déjà chiffrés. Aucune valeur de développement
+  (`dev-pierre-…`, `recovery:RecoveryDev123!`) n'est réutilisée. **Aucune valeur
+  n'est écrite dans le dépôt** : les paramètres sont documentés ici **sans leur
+  contenu**.
 - **Identifiants propres au pilote** (`PILOT_ADMIN_EMAIL` / `PILOT_ADMIN_PASSWORD`,
   `PILOT_CLIENT_EMAIL` / `PILOT_CLIENT_PASSWORD`, `PILOT_MAILBOX_PASSWORD`) : **requis**
   au provisionnement ; les fixtures locales (`prepare` / `corpus` / `reset`) restent

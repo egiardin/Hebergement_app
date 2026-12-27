@@ -38,6 +38,7 @@ from app import access
 from app.config import DATABASE_URL
 from app.db import InvitationConflict, OrgArchived, PgRepo
 from app.services import mailboxes as mailbox_service, organizations
+from app.services.stalwart_admin import AccountConflict
 from fixtures import dataset, mailboxes, pilot, settings
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL") or DATABASE_URL
@@ -52,6 +53,9 @@ MIGRATION_005_PATH = os.path.join(
 )
 MIGRATION_006_PATH = os.path.join(
     os.path.dirname(__file__), "..", "migrations", "006_organization_mailboxes.sql"
+)
+MIGRATION_007_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "migrations", "007_mailbox_operations.sql"
 )
 
 CLIENT_PERMISSIONS = {
@@ -135,18 +139,22 @@ def _migration_sql() -> str:
 
 
 def _apply_migration(conn) -> None:
-    """Chaîne réelle de bascule des accès hôtel : `003`, `005` **puis** `006`.
+    """Chaîne réelle de bascule des accès hôtel : `003`, `005`, `006` **puis** `007`.
 
     `005` ajoute l'état d'organisation et le rôle porté par l'invitation ; `006`
     ajoute le quota de boîtes (`organizations.mailbox_quota`) et l'état des
-    boîtes (`mailboxes.state`). Le dépôt (`PgRepo`) dépend des trois, donc la
-    chaîne appliquée par ces tests reflète l'ordre de production. Les migrations
-    sont idempotentes et rejouables.
+    boîtes (`mailboxes.state`) ; `007` ajoute la **preuve de propriété**
+    (`mailboxes.stalwart_account_id`) et le **jeton d'opération**
+    (`mailboxes.op_token`, compare-and-set des retours tardifs) ainsi que l'état
+    `suspending`. Le dépôt (`PgRepo`) dépend des quatre, donc la chaîne appliquée
+    par ces tests reflète l'ordre de production. Les migrations sont idempotentes
+    et rejouables.
     """
     with conn.cursor() as cur:
         cur.execute(_migration_sql())
     _apply_005(conn)
     _apply_006(conn)
+    _apply_007(conn)
 
 
 def _apply_005(conn) -> None:
@@ -160,6 +168,14 @@ def _apply_005(conn) -> None:
 def _apply_006(conn) -> None:
     """Applique `006` (quota de boîtes par organisation + état des boîtes)."""
     with open(MIGRATION_006_PATH, encoding="utf-8") as handle:
+        sql = handle.read()
+    with conn.cursor() as cur:
+        cur.execute(sql)
+
+
+def _apply_007(conn) -> None:
+    """Applique `007` (preuve de propriété + jeton d'opération + état `suspending`)."""
+    with open(MIGRATION_007_PATH, encoding="utf-8") as handle:
         sql = handle.read()
     with conn.cursor() as cur:
         cur.execute(sql)
@@ -1351,33 +1367,69 @@ _PIERRE = {"id": 1, "email": "admin@pierre-ai.fr", "role": "admin", "impersonati
 
 
 class _StubProvisioner:
-    """Provisionnement Stalwart **simulé** : enregistre les appels, pannable."""
+    """Provisionnement Stalwart **simulé** : enregistre les appels, pannable.
+
+    Reproduit la **preuve de propriété** de `StalwartAdmin` : un compte distant
+    **connu** du simulateur (`accounts`) n'est modifié que si `expected_id`
+    correspond — sinon `AccountConflict` (l'appelant ne touche ni identifiants ni
+    messages). Un compte créé par le simulateur entre dans `accounts`.
+    """
 
     def __init__(self) -> None:
-        self.created: list[tuple[str, bool]] = []
+        self.accounts: dict[str, str] = {}   # adresse -> identifiant distant
+        self.passwords: dict[str, str] = {}  # adresse -> dernier secret posé
         self.suspended: list[str] = []
         self.reactivated: list[str] = []
         self.removed: list[str] = []
         self.fail_create = False
         self.fail_remove = False
 
-    async def ensure_account(self, address, password, *, description=None, reset_password=True):
+    def seed(self, address: str, *, account_id: str | None = None) -> None:
+        """Prépare un compte **déjà présent** dans Stalwart (compte tiers/préexistant)."""
+        self.accounts[address] = account_id or f"id-{address}"
+
+    def _owned(self, address: str, expected_id: str | None) -> None:
+        """Preuve de propriété : un compte trouvé **sans** preuve (`expected_id`
+        absent) ou d'un autre identifiant n'est pas le nôtre ⇒ `AccountConflict`."""
+        current = self.accounts.get(address)
+        if current is not None and (expected_id is None or current != expected_id):
+            raise AccountConflict(address)
+
+    async def ensure_account(
+        self, address, password, *, description=None, reset_password=True, expected_id=None
+    ):
         if self.fail_create:
             raise RuntimeError("Stalwart indisponible")
-        self.created.append((address, reset_password))
-        return f"id-{address}"
+        current = self.accounts.get(address)
+        if current is not None:
+            # Compte déjà présent : sans preuve de propriété, on n'y touche pas.
+            if expected_id is None or current != expected_id:
+                raise AccountConflict(address)
+        else:
+            current = f"id-{address}"
+            self.accounts[address] = current
+        if reset_password:
+            self.passwords[address] = password
+        return current
 
-    async def suspend_account(self, address):
+    async def suspend_account(self, address, *, expected_id=None):
+        self._owned(address, expected_id)
+        self.passwords.pop(address, None)
         self.suspended.append(address)
         return True
 
-    async def reactivate_account(self, address, password):
+    async def reactivate_account(self, address, password, *, expected_id=None):
+        self._owned(address, expected_id)
+        self.passwords[address] = password
         self.reactivated.append(address)
         return True
 
-    async def remove_account(self, address):
+    async def remove_account(self, address, *, expected_id=None):
         if self.fail_remove:
             raise RuntimeError("Stalwart indisponible")
+        self._owned(address, expected_id)
+        self.accounts.pop(address, None)
+        self.passwords.pop(address, None)
         self.removed.append(address)
         return True
 
@@ -1555,6 +1607,131 @@ def test_two_concurrent_creations_for_the_last_seat_yield_a_single_success(
     assert errors == []
     assert sorted(outcomes) == ["created", "error:409"]
     assert _used(pg, 1) == 4  # une seule place consommée
+
+
+def test_two_concurrent_creations_for_the_same_address_share_a_single_row(
+    pg, pg_conn_factory
+):
+    """Même adresse demandée **deux fois en parallèle** : une seule ligne, jamais de doublon.
+
+    La contrainte `UNIQUE(address)` (et le verrou d'organisation) sérialise les
+    deux réservations : la seconde constate l'opération **en vol** (`provisioning`)
+    et répond un **conflit** (409) **sans** lui voler son jeton d'opération — la
+    première aboutit donc à une boîte `active` unique.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    _align_mailbox_sequence(pg)
+    with pg.cursor() as cur:
+        cur.execute("UPDATE organizations SET mailbox_quota = 9 WHERE id = 1")
+    hotel = _hotel_admin(pg)
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    errors: list[BaseException] = []
+
+    def attempt(conn):  # pragma: no cover - exercé via les threads
+        repo_i = PgRepo(conn)
+        barrier.wait()
+        try:
+            asyncio.run(
+                mailbox_service.create_mailbox(
+                    repo_i, _StubProvisioner(), _cipher(), hotel, 1, local_part="commercial"
+                )
+            )
+            outcomes.append("created")
+        except mailbox_service.MailboxError as exc:
+            outcomes.append(f"error:{exc.status}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    conn_a = pg_conn_factory()
+    conn_b = pg_conn_factory()
+    threads = [
+        threading.Thread(target=attempt, args=(conn_a,)),
+        threading.Thread(target=attempt, args=(conn_b,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert sorted(outcomes) == ["created", "error:409"]  # un seul gagnant, jamais deux
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM mailboxes WHERE address = %s",
+            ("commercial@hotel-a.localhost",),
+        )
+        assert cur.fetchone()[0] == 1  # une seule boîte pour l'adresse
+    assert _used(pg, 1) == 4           # une seule place consommée
+    # La création gagnante a bien abouti : la boîte est `active` (jeton non volé).
+    assert PgRepo(pg).get_mailbox_by_address("commercial@hotel-a.localhost")["state"] == "active"
+
+
+def test_foreign_account_on_the_server_is_never_touched(pg):
+    """Adresse déjà présente dans Stalwart sans preuve de propriété : **409**, rien modifié.
+
+    Le compte distant existe déjà (compte tiers) : `AccountConflict` survient
+    **avant** toute écriture. La réservation locale reste **reprenable** (`failed`)
+    et le compte distant — identifiants comme messages — est **intact**.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    _align_mailbox_sequence(pg)
+    repo = PgRepo(pg)
+    prov = _StubProvisioner()
+    address = "commercial@hotel-a.localhost"
+    prov.seed(address, account_id="compte-tiers")
+
+    with pytest.raises(mailbox_service.MailboxError) as exc:
+        asyncio.run(
+            mailbox_service.create_mailbox(
+                repo, prov, _cipher(), _PIERRE, 1, local_part="commercial"
+            )
+        )
+    assert exc.value.status == 409
+    assert _used(pg, 1) == 4  # place réservée, état reprenable
+    assert repo.get_mailbox_by_address(address)["state"] == "failed"
+    assert prov.accounts[address] == "compte-tiers"  # compte tiers intact
+    assert address not in prov.passwords             # aucun identifiant posé
+    assert prov.removed == []                        # aucune modification distante
+
+
+def test_suspension_confirmation_and_resume(pg):
+    """Suspension : l'état ne bascule à `suspended` qu'après confirmation Stalwart.
+
+    Une coupure qui échoue laisse la boîte en `suspending` (bloquée, reprenable) ;
+    une relance qui réussit confirme la suspension. La place n'est jamais libérée.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+
+    class FlakyProvisioner(_StubProvisioner):
+        def __init__(self):
+            super().__init__()
+            self.fail_suspend = True
+
+        async def suspend_account(self, address, *, expected_id=None):
+            if self.fail_suspend:
+                raise RuntimeError("Stalwart indisponible")
+            return await super().suspend_account(address, expected_id=expected_id)
+
+    prov = FlakyProvisioner()
+
+    with pytest.raises(mailbox_service.MailboxError) as exc:
+        asyncio.run(mailbox_service.suspend_mailbox(repo, prov, _PIERRE, 1))
+    assert exc.value.status == 502
+    # Accès bloqué côté Pierre **dès** la demande : état intermédiaire, jamais en service.
+    assert repo.get_mailbox(1)["state"] == "suspending"
+    assert _used(pg, 1) == 3  # la place reste prise
+
+    prov.fail_suspend = False
+    confirmed = asyncio.run(mailbox_service.suspend_mailbox(repo, prov, _PIERRE, 1))
+    assert confirmed["state"] == "suspended"
+    assert prov.suspended == ["contact@hotel-a.localhost"]
+    assert _used(pg, 1) == 3
 
 
 def test_lowered_quota_keeps_existing_mailboxes_and_allows_reactivation(pg):

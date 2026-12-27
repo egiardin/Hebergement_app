@@ -72,6 +72,17 @@ def get_connection():
     return psycopg2.connect(DATABASE_URL)
 
 
+# Colonnes d'une boîte renvoyées par les lectures et les écritures de gestion.
+# `op_token` (jeton d'opération, migration 007) sert de **compare-and-set** : une
+# confirmation ne s'applique que si le jeton est encore celui de l'opération, ce
+# qui neutralise un **retour tardif** (voir `services/mailboxes.py`).
+_MAILBOX_VIEW = (
+    "id, org_id, address, display_name, state, stalwart_account_id, "
+    "credentials_encrypted, op_token, created_at, provisioned_at, suspended_at, "
+    "last_error"
+)
+
+
 def _iso_utc(value: Optional[datetime]) -> Optional[str]:
     if value is None:
         return None
@@ -162,13 +173,16 @@ class PgRepo:
     def list_org_mailboxes(self, org_id: int) -> list[dict]:
         """Boîtes d'une organisation, avec leur **état** (migration 006).
 
-        Renvoie `id`, `address`, `display_name` et `state` : l'attribution de
-        droits ne se fait que sur des boîtes de l'organisation, tandis que
-        l'écran de gestion affiche l'état (active/suspendue) de chacune.
+        Renvoie les colonnes **publiques** : l'attribution de droits ne se fait que
+        sur des boîtes de l'organisation, tandis que l'écran de gestion affiche
+        l'état (active/suspendue/suspension en cours/échec), l'échéance de
+        suspension et le **motif** du dernier échec (ligne **reprenable**). Aucun
+        secret (`credentials_encrypted`, `op_token`) n'est jamais exposé.
         """
         return self._query(
             """
-            SELECT id, address, display_name, state
+            SELECT id, org_id, address, display_name, state,
+                   created_at, provisioned_at, suspended_at, last_error
               FROM mailboxes
              WHERE org_id = %s
              ORDER BY is_default DESC, id
@@ -407,19 +421,14 @@ class PgRepo:
 
     def get_mailbox(self, mailbox_id: int) -> Optional[dict]:
         return self._one(
-            """
-            SELECT id, org_id, address, display_name, state,
-                   created_at, provisioned_at, suspended_at, last_error
-              FROM mailboxes
-             WHERE id = %s
-            """,
+            f"SELECT {_MAILBOX_VIEW} FROM mailboxes WHERE id = %s",
             (mailbox_id,),
         )
 
     def get_mailbox_by_address(self, address: str) -> Optional[dict]:
         """Boîte portant une adresse (unicité globale), tous états confondus."""
         return self._one(
-            "SELECT id, org_id, address, display_name, state FROM mailboxes WHERE address = %s",
+            f"SELECT {_MAILBOX_VIEW} FROM mailboxes WHERE address = %s",
             (address,),
         )
 
@@ -430,6 +439,8 @@ class PgRepo:
         display_name: str,
         *,
         capacity: str,
+        op_token: str,
+        credentials_encrypted: str,
         actor_user_id: Optional[int] = None,
     ) -> int:
         """Réserve **atomiquement** une place et crée la ligne `provisioning`.
@@ -444,6 +455,12 @@ class PgRepo:
         Un domaine déjà pris lève `MailboxConflict` (contrainte `UNIQUE`), une
         organisation archivée lève `OrgArchived`, un dépassement lève
         `QuotaExceeded` — la transaction est alors annulée : aucune ligne créée.
+
+        ``op_token`` identifie l'**opération en cours** (compare-and-set) et
+        ``credentials_encrypted`` porte l'identifiant **prévu** pour cette
+        opération : la reprise réutilise la même réservation et le **même** secret,
+        si bien que le mot de passe enregistré dans Pierre correspond **toujours**
+        à celui posé dans Stalwart.
         """
         with self.conn, self.conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor
@@ -473,11 +490,11 @@ class PgRepo:
                 """
                 INSERT INTO mailboxes
                     (org_id, address, display_name, stalwart_principal,
-                     credentials_encrypted, state)
-                VALUES (%s, %s, %s, %s, '', 'provisioning')
+                     credentials_encrypted, state, op_token)
+                VALUES (%s, %s, %s, %s, %s, 'provisioning', %s)
                 RETURNING id
                 """,
-                (org_id, address, display_name, address),
+                (org_id, address, display_name, address, credentials_encrypted, op_token),
             )
             mailbox_id = int(cur.fetchone()["id"])
             cur.execute(
@@ -489,28 +506,65 @@ class PgRepo:
             )
             return mailbox_id
 
+    def claim_mailbox_operation(
+        self,
+        mailbox_id: int,
+        *,
+        op_token: str,
+        credentials_encrypted: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Pose un **jeton d'opération neuf** : toute écriture antérieure devient inopérante.
+
+        Appelée au début d'une opération sur une boîte **existante** (reprise,
+        suspension, réactivation, suppression). Le jeton précédent est remplacé :
+        un **retour tardif** d'une opération plus ancienne ne peut plus écraser le
+        nouvel état (compare-and-set). Renvoie la ligne à jour, ou `None` si la
+        boîte a disparu entre-temps.
+        """
+        if credentials_encrypted is None:
+            return self._write_mailbox(
+                f"UPDATE mailboxes SET op_token = %s WHERE id = %s RETURNING {_MAILBOX_VIEW}",
+                (op_token, mailbox_id),
+            )
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET op_token = %s, credentials_encrypted = %s
+             WHERE id = %s
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (op_token, credentials_encrypted, mailbox_id),
+        )
+
     def set_mailbox_provisioned(
-        self, mailbox_id: int, *, credentials_encrypted: str
+        self,
+        mailbox_id: int,
+        *,
+        credentials_encrypted: str,
+        op_token: str,
+        stalwart_account_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Confirme une boîte réservée : `active` + identifiants chiffrés.
 
-        Idempotent vis-à-vis d'une relance (`provisioning` **ou** `failed`) : une
-        seconde réussite ne duplique pas la boîte, elle réaffirme simplement son
-        état actif.
+        Idempotent vis-à-vis d'une relance (`provisioning` **ou** `failed`) et
+        **conditionné au jeton d'opération** : un **retour tardif** (jeton
+        remplacé par une opération plus récente) ne s'applique pas et renvoie
+        `None`. `stalwart_account_id` fixe la **preuve de propriété** ultérieure
+        (il devra correspondre au compte distant avant toute modification).
         """
         return self._write_mailbox(
-            """
+            f"""
             UPDATE mailboxes
                SET state = 'active',
                    credentials_encrypted = %s,
+                   stalwart_account_id = COALESCE(%s, stalwart_account_id),
                    provisioned_at = NOW(),
                    suspended_at = NULL,
                    last_error = NULL
-             WHERE id = %s AND state IN ('provisioning', 'failed')
-            RETURNING id, org_id, address, display_name, state,
-                      created_at, provisioned_at, suspended_at, last_error
+             WHERE id = %s AND op_token = %s AND state IN ('provisioning', 'failed')
+            RETURNING {_MAILBOX_VIEW}
             """,
-            (credentials_encrypted, mailbox_id),
+            (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
         )
 
     def set_mailbox_state(
@@ -518,16 +572,19 @@ class PgRepo:
         mailbox_id: int,
         state: str,
         *,
+        op_token: str,
         last_error: Optional[str] = None,
     ) -> Optional[dict]:
         """Change l'**état** d'une boîte (suspension, échec, réactivation).
 
-        `suspended_at` est daté à la suspension et effacé à la réactivation.
-        Aucune donnée (messages, brouillons, rattachements) n'est touchée : seule
-        la colonne d'état change.
+        `suspended_at` est daté à la suspension **confirmée** et effacé à la
+        réactivation ; un état **intermédiaire** (`suspending`) ne le modifie pas.
+        **Conditionné au jeton d'opération** : un retour tardif ne s'applique pas
+        (renvoie `None`). Aucune donnée (messages, brouillons, rattachements) n'est
+        touchée : seule la colonne d'état change.
         """
         return self._write_mailbox(
-            """
+            f"""
             UPDATE mailboxes
                SET state = %s,
                    suspended_at = CASE
@@ -535,35 +592,59 @@ class PgRepo:
                        WHEN %s = 'active' THEN NULL
                        ELSE suspended_at END,
                    last_error = %s
-             WHERE id = %s
-            RETURNING id, org_id, address, display_name, state,
-                      created_at, provisioned_at, suspended_at, last_error
+             WHERE id = %s AND op_token = %s
+            RETURNING {_MAILBOX_VIEW}
             """,
-            (state, state, state, last_error, mailbox_id),
+            (state, state, state, last_error, mailbox_id, op_token),
         )
 
-    def set_mailbox_credentials(self, mailbox_id: int, *, credentials_encrypted: str) -> None:
-        """Réécrit les identifiants chiffrés (réactivation : mot de passe neuf)."""
-        with self.conn, self.conn.cursor() as cur:
-            cur.execute(
-                "UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s",
-                (credentials_encrypted, mailbox_id),
-            )
+    def set_mailbox_credentials(
+        self,
+        mailbox_id: int,
+        *,
+        credentials_encrypted: str,
+        op_token: str,
+        stalwart_account_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Réécrit les identifiants chiffrés (réactivation : mot de passe neuf).
 
-    def delete_mailbox(self, mailbox_id: int, *, actor_user_id: Optional[int] = None) -> Optional[dict]:
+        ``stalwart_account_id`` met à jour la **preuve de propriété** si le compte
+        distant a dû être recréé (`COALESCE` : `None` ne l'efface pas).
+        **Conditionné au jeton d'opération** (retour tardif neutralisé).
+        """
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET credentials_encrypted = %s,
+                   stalwart_account_id = COALESCE(%s, stalwart_account_id)
+             WHERE id = %s AND op_token = %s
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
+        )
+
+    def delete_mailbox(
+        self,
+        mailbox_id: int,
+        *,
+        op_token: str,
+        actor_user_id: Optional[int] = None,
+    ) -> Optional[dict]:
         """**Supprime** la boîte (destruction) et **nettoie ses rattachements**.
 
         La place est libérée au retour de cette transaction. Les rattachements
         (`user_mailboxes`) sont retirés dans la **même** transaction que la ligne
-        pour ne laisser aucune référence orpheline.
+        pour ne laisser aucune référence orpheline. **Conditionnée au jeton
+        d'opération** : si une opération plus récente a pris la main, la
+        destruction n'a pas lieu (renvoie `None`).
         """
         with self.conn, self.conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor
         ) as cur:
             cur.execute(
-                "DELETE FROM mailboxes WHERE id = %s "
+                "DELETE FROM mailboxes WHERE id = %s AND op_token = %s "
                 "RETURNING id, org_id, address, display_name",
-                (mailbox_id,),
+                (mailbox_id, op_token),
             )
             row = cur.fetchone()
             if row is None:

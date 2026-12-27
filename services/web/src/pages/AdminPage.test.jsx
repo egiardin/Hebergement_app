@@ -577,4 +577,98 @@ describe("AdminPage — boîtes mail de l'organisation sélectionnée", () => {
       })
     );
   });
+
+  it("recharge l'usage et la liste quand la création échoue (502) et montre la ligne reprenable", async () => {
+    // Un 502 de création peut avoir **réservé** la place avant de perdre la
+    // réponse : le 2ᵉ chargement renvoie une boîte en `failed` (relançable).
+    let boxCalls = 0;
+    apiMock.get.mockImplementation((path) => {
+      if (path === "/admin/organizations") return Promise.resolve(ORGS);
+      if (path === "/admin/organizations/1/access") return Promise.resolve(ACCESS);
+      if (path === "/admin/organizations/2/access") return Promise.resolve(ACCESS_B);
+      if (path === "/admin/organizations/1/mailboxes") {
+        boxCalls += 1;
+        if (boxCalls === 1) return Promise.resolve(BOXES);
+        return Promise.resolve({
+          ...BOXES,
+          mailboxes: [
+            ...BOXES.mailboxes,
+            {
+              id: 3,
+              address: "compta@hotel-a.localhost",
+              display_name: "",
+              state: "failed",
+              last_error: "Réponse Stalwart non confirmée.",
+            },
+          ],
+          usage: { used: 3, quota: 5 },
+        });
+      }
+      return Promise.resolve(null);
+    });
+    apiMock.post.mockRejectedValue({
+      detail: "Le serveur de messagerie n'a pas confirmé la création.",
+    });
+
+    render(<AdminPage />);
+
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "compta" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    // Le message d'erreur est conservé et l'usage reflète la place **réservée**.
+    expect(await screen.findByText(/n'a pas confirmé la création/)).toBeTruthy();
+    expect(await screen.findByText("3 sur 5")).toBeTruthy();
+    expect(boxCalls).toBeGreaterThanOrEqual(2);
+    // La ligne reprenable apparaît avec son action « Relancer ».
+    expect(screen.getByText("compta@hotel-a.localhost")).toBeTruthy();
+    expect(screen.getByText("Échec — à relancer")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Relancer" })).toBeTruthy();
+  });
+
+  it("distingue une suspension en attente et la relance via la route suspend", async () => {
+    mockWithBoxes({
+      ...BOXES,
+      mailboxes: [
+        ...BOXES.mailboxes,
+        { id: 3, address: "attente@hotel-a.localhost", display_name: "", state: "suspending" },
+      ],
+    });
+    apiMock.post.mockResolvedValue({});
+
+    render(<AdminPage />);
+
+    expect(await screen.findByText("Suspension en cours")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Relancer" }));
+
+    // La relance d'une suspension en attente **rappelle Stalwart** (route
+    // `suspend`) sans repasser la boîte en service.
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/admin/organizations/1/mailboxes/3/suspend")
+    );
+  });
+
+  it("ignore le retour tardif d'une action boîte lancée avant un changement d'organisation", async () => {
+    mockWithBoxes();
+    const posts = deferMethod("post");
+
+    render(<AdminPage />);
+
+    // Action lancée pour A : elle reste **en vol**.
+    fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].path).toBe("/admin/organizations/1/mailboxes/1/suspend");
+
+    // Pierre bascule sur B avant que l'action de A ne réponde.
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    expect(await screen.findByText("Aucune boîte pour le moment.")).toBeTruthy();
+
+    // La réponse de A arrive alors que B est affiché : elle ne doit **rien** salir.
+    posts[0].resolve({});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("Boîte suspendue.")).toBeNull();
+    expect(screen.getByText("Aucune boîte pour le moment.")).toBeTruthy();
+  });
 });

@@ -82,6 +82,12 @@ services:
       # L'administration Stalwart est jointe par son nom de service ; les
       # identifiants du pilote et le compte de secours sont passés au `run`.
       STALWART_ADMIN_URL: http://stalwart:8080/jmap/session
+      # Le **provisionneur de l'API** (création/suspension/suppression des boîtes)
+      # doit lui aussi s'authentifier auprès de Stalwart — le secret était transmis
+      # au seul conteneur Stalwart, pas à l'API. Même variable `PREPROD_*` que
+      # ci-dessous : absente, Compose **s'arrête** (échec explicite avant toute
+      # réservation de place). Valeur **hors Git** ; jamais affichée.
+      STALWART_RECOVERY_ADMIN: ${PREPROD_STALWART_RECOVERY_ADMIN:?Définir PREPROD_STALWART_RECOVERY_ADMIN (identifiants d'administration Stalwart) pour la préproduction}
       # Configuration du **relais sortant** (le provisionnement crée la route
       # Stalwart → prestataire). `PREPROD_RELAY_PASSWORD_VAR` doit rester aligné sur
       # le nom injecté dans Stalwart ci-dessous (`PIERRE_RELAY_PASSWORD`).

@@ -12,22 +12,31 @@ const CARD = "rounded-card border border-line bg-white p-5 shadow-card";
 const STATE_LABELS = {
   provisioning: "Création en cours",
   active: "Active",
+  suspending: "Suspension en cours",
   suspended: "Suspendue",
   failed: "Échec — à relancer",
 };
 const STATE_STYLES = {
   provisioning: "border border-line text-muted",
   active: "bg-status-ok-bg text-status-ok",
+  suspending: "border border-status-warn text-status-warn",
   suspended: "bg-status-warn-bg text-status-warn",
   failed: "bg-status-err-bg text-status-err",
 };
 
 /**
- * Libellé de l'action d'une boîte **non active**. Suspendre/suspendue, mais aussi
- * relancer une boîte en échec ou une réservation en cours : la même route
- * `reactivate` reprend l'opération là où elle s'est arrêtée.
+ * Libellé de l'action d'une boîte **non active**. `suspended` se **réactive**
+ * (mot de passe neuf) ; `failed`/`provisioning` **relancent** la création ;
+ * `suspending` (coupure Stalwart en attente ou en échec) **relance** la
+ * suspension — la relance rappelle réellement Stalwart sans remettre la boîte en
+ * service.
  */
-const RESUME_LABELS = { suspended: "Réactiver", failed: "Relancer", provisioning: "Reprendre" };
+const RESUME_LABELS = {
+  suspended: "Réactiver",
+  failed: "Relancer",
+  provisioning: "Reprendre",
+  suspending: "Relancer",
+};
 
 /**
  * Impact d'une suppression définitive — texte **identique** à celui renvoyé par
@@ -118,6 +127,7 @@ export default function MailboxManager({
 
   const afterMutation = async (message) => {
     await load();
+    if (!mounted.current) return;
     callbacks.current.onChanged?.(message);
   };
 
@@ -133,7 +143,12 @@ export default function MailboxManager({
       setForm({ local_part: "", display_name: "" });
       await afterMutation("Boîte créée.");
     } catch (failure) {
+      if (!mounted.current) return;
       callbacks.current.onError?.(failure?.detail || "Création impossible.");
+      // Un échec (502) peut avoir **réservé** la place avant de perdre la réponse :
+      // on recharge l'usage et les boîtes de l'organisation pour montrer la ligne
+      // **reprenable** (état `failed`) et son action « Relancer ».
+      await load();
     } finally {
       setBusy(false);
     }
@@ -141,14 +156,21 @@ export default function MailboxManager({
 
   const act = async (mailbox) => {
     const state = mailbox.state || "active";
-    const action = state === "active" ? "suspend" : "reactivate";
+    // `active` et `suspending` relancent la **suspension** (`suspend_mailbox`
+    // rappelle Stalwart) ; les autres états repassent par la **réactivation**.
+    const action = state === "active" || state === "suspending" ? "suspend" : "reactivate";
     setBusy(true);
     callbacks.current.onError?.("");
     try {
       await api.post(`${collectionPath}/${mailbox.id}/${action}${scopeQuery}`);
       await afterMutation(action === "suspend" ? "Boîte suspendue." : "Boîte réactivée.");
     } catch (failure) {
+      if (!mounted.current) return;
       callbacks.current.onError?.(failure?.detail || "Action impossible.");
+      // Coupure Stalwart non confirmée : la boîte reste `suspending` (accès déjà
+      // bloqué, jamais remise en service) — on recharge pour afficher l'état réel
+      // et proposer la relance.
+      await load();
     } finally {
       setBusy(false);
     }
@@ -163,7 +185,11 @@ export default function MailboxManager({
       setPendingDelete(null);
       await afterMutation(`Boîte ${mailbox.address} supprimée.`);
     } catch (failure) {
+      if (!mounted.current) return;
       callbacks.current.onError?.(failure?.detail || "Suppression impossible.");
+      // Destruction non confirmée : la boîte et sa place sont **conservées** —
+      // on recharge pour l'afficher telle quelle (relançable).
+      await load();
     } finally {
       setBusy(false);
     }

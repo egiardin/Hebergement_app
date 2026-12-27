@@ -32,6 +32,45 @@ MTA_OUTBOUND_STRATEGY = "MtaOutboundStrategy"
 SUBMISSION_PORT = 587
 
 
+class AccountConflict(Exception):
+    """L'adresse existe déjà dans Stalwart **sans preuve de propriété** côté Pierre.
+
+    On ne modifie **ni** les identifiants **ni** les messages du compte distant :
+    l'appelant doit répondre un **conflit** plutôt que d'écraser un compte qui
+    n'est pas le sien.
+    """
+
+    def __init__(self, address: str):
+        super().__init__(f"Compte Stalwart déjà présent : {address}")
+        self.address = address
+
+
+def _reject_refusals(
+    result: dict[str, Any], *, create: Any = None, update: Any = None, destroy: Any = None
+) -> None:
+    """Lève si un `/set` a renvoyé un refus **dans** la réponse (HTTP 200).
+
+    Un HTTP 200 peut porter un échec dans `notCreated`/`notUpdated`/
+    `notDestroyed` : le transport a réussi, **l'opération non**. Sans cette
+    vérification, l'application croirait la boîte créée, suspendue ou détruite
+    alors que Stalwart l'a refusé. Le refus relevé est **certain** (le serveur a
+    répondu) : l'appelant conserve alors un état **reprenable**.
+    """
+    for kind, target in (
+        ("notCreated", create),
+        ("notUpdated", update),
+        ("notDestroyed", destroy),
+    ):
+        if target is None:
+            continue
+        failures = result.get(kind) or {}
+        if not isinstance(failures, dict) or not failures:
+            continue
+        first = next(iter(failures.values()))
+        reason = (first or {}).get("type") if isinstance(first, dict) else None
+        raise JMAPError(f"{kind}:{reason or kind}")
+
+
 class StalwartAdmin(JMAPClient):
     """Accès à l'API de gestion Stalwart, réservé à un compte administrateur."""
 
@@ -69,6 +108,28 @@ class StalwartAdmin(JMAPClient):
             raise JMAPError("invalidResponse", uncertain=True)
         return result
 
+    async def _set(
+        self,
+        object_type: str,
+        *,
+        create: Any = None,
+        update: Any = None,
+        destroy: Any = None,
+    ) -> dict[str, Any]:
+        """`x:{type}/set` avec un seul jeu d'arguments, résultat **brut** renvoyé.
+
+        Le contrôle des refus (`notCreated`/`notUpdated`/`notDestroyed`) est fait
+        par l'appelant, qui sait quel objet il visait.
+        """
+        arguments: dict[str, Any] = {}
+        if create is not None:
+            arguments["create"] = create
+        if update is not None:
+            arguments["update"] = update
+        if destroy is not None:
+            arguments["destroy"] = destroy
+        return await self.admin_call(f"x:{object_type}/set", **arguments)
+
     async def _objects(self, object_type: str) -> list[dict[str, Any]]:
         query = await self.admin_call(f"x:{object_type}/query", filter={})
         ids = query.get("ids") or []
@@ -91,9 +152,10 @@ class StalwartAdmin(JMAPClient):
         existing = (await self.domains()).get(name)
         if existing is not None:
             return existing["id"]
-        created = await self.admin_call(
-            f"x:{DOMAIN}/set", create={"new": {"@type": "Domain", "name": name}}
+        created = await self._set(
+            DOMAIN, create={"new": {"@type": "Domain", "name": name}}
         )
+        _reject_refusals(created, create="new")
         return created["created"]["new"]["id"]
 
     async def ensure_account(
@@ -103,7 +165,20 @@ class StalwartAdmin(JMAPClient):
         *,
         description: str | None = None,
         reset_password: bool = True,
+        expected_id: str | None = None,
     ) -> str:
+        """Garantit le compte d'une adresse, **sans jamais écraser** un compte tiers.
+
+        ``expected_id`` est l'identifiant **déjà enregistré** côté Pierre pour cette
+        boîte (preuve de propriété) :
+
+        * compte **absent** ⇒ création (refus `notCreated` détecté) ;
+        * compte **présent** et `expected_id` **égal** ⇒ c'est le nôtre : on
+          réaffirme le mot de passe (reprise) et on renvoie son identifiant ;
+        * compte **présent** mais `expected_id` **absent ou différent** ⇒
+          `AccountConflict` : Pierre ne peut pas prouver qu'il gère ce compte, on
+          ne touche **ni** ses identifiants **ni** ses messages.
+        """
         local, separator, domain = address.partition("@")
         if not local or not separator or not domain:
             raise ValueError(f"Adresse de messagerie invalide : {address!r}")
@@ -111,10 +186,13 @@ class StalwartAdmin(JMAPClient):
         domain_id = await self.ensure_domain(domain)
         existing = (await self.accounts()).get(address)
         if existing is not None:
-            # Le jeu de données exige un mot de passe reproductible : on le réaffirme.
+            current_id = existing.get("id")
+            if expected_id is None or current_id != expected_id:
+                raise AccountConflict(address)
+            # Le compte est bien le nôtre : on peut réaffirmer le mot de passe.
             if reset_password:
-                await self.set_password(existing["id"], password)
-            return existing["id"]
+                await self.set_password(current_id, password)
+            return current_id
 
         fields: dict[str, Any] = {
             "@type": "User",
@@ -124,16 +202,24 @@ class StalwartAdmin(JMAPClient):
         }
         if description:
             fields["description"] = description
-        created = await self.admin_call(
-            f"x:{ACCOUNT}/set", create={"new": fields}
-        )
+        created = await self._set(ACCOUNT, create={"new": fields})
+        try:
+            _reject_refusals(created, create="new")
+        except JMAPError:
+            # Course d'unicité : un autre acteur a créé la même adresse entre notre
+            # lecture et notre écriture (Stalwart refuse alors en `notCreated`). On
+            # relit : si le compte est désormais là, la **preuve de propriété**
+            # s'applique comme pour un compte préexistant — sans preuve, conflit.
+            if (await self.accounts()).get(address) is not None:
+                raise AccountConflict(address) from None
+            raise
         return created["created"]["new"]["id"]
 
     async def set_password(self, account_id: str, password: str) -> None:
-        await self.admin_call(
-            f"x:{ACCOUNT}/set",
-            update={account_id: {"credentials/0/secret": password}},
+        result = await self._set(
+            ACCOUNT, update={account_id: {"credentials/0/secret": password}}
         )
+        _reject_refusals(result, update=account_id)
 
     async def ensure_submission_listener(self, port: int = SUBMISSION_PORT) -> bool:
         """Garantit un écouteur SMTP de **soumission** (STARTTLS) sur `port`.
@@ -273,7 +359,7 @@ class StalwartAdmin(JMAPClient):
             update={strategy["id"]: {"route": route_expression}},
         )
 
-    async def suspend_account(self, address: str) -> bool:
+    async def suspend_account(self, address: str, *, expected_id: str | None = None) -> bool:
         """Coupe les **accès directs** d'un compte **sans le supprimer**.
 
         La boîte (messages, dossiers, brouillons) et le compte Stalwart sont
@@ -284,36 +370,65 @@ class StalwartAdmin(JMAPClient):
         suspension **supportée** par cette version.
 
         L'état de boîte fait foi dans **la base Pierre** (`mailboxes.state`) ; ce
-        geste n'est que la partie Stalwart. Renvoie `True` si un compte existait.
+        geste n'est que la partie Stalwart. ``expected_id`` est la **preuve de
+        propriété** : l'identifiant distant déjà enregistré. Un compte trouvé sans
+        preuve (`expected_id` absent) ou dont l'identifiant diffère n'est **pas**
+        le nôtre ⇒ `AccountConflict` (on ne coupe pas un compte tiers). Renvoie
+        `True` si un compte existait (et a été coupé).
         """
         account = (await self.accounts()).get(address)
         if account is None:
             return False
+        if expected_id is None or account.get("id") != expected_id:
+            raise AccountConflict(address)
         await self.set_password(account["id"], secrets.token_urlsafe(32))
         return True
 
-    async def reactivate_account(self, address: str, password: str) -> bool:
+    async def reactivate_account(
+        self, address: str, password: str, *, expected_id: str | None = None
+    ) -> bool:
         """Rend un compte suspendu de nouveau utilisable avec un **mot de passe neuf**.
 
         La suspension a révoqué l'ancien secret : la réactivation en pose un
-        nouveau, chiffré côté application. Renvoie `True` si un compte existait.
+        nouveau, chiffré côté application. ``expected_id`` joue le même rôle de
+        preuve de propriété que ci-dessus (absent ou différent ⇒
+        `AccountConflict`). Renvoie `True` si un compte existait.
         """
         account = (await self.accounts()).get(address)
         if account is None:
             return False
+        if expected_id is None or account.get("id") != expected_id:
+            raise AccountConflict(address)
         await self.set_password(account["id"], password)
         return True
 
-    async def remove_account(self, address: str) -> bool:
+    async def remove_account(self, address: str, *, expected_id: str | None = None) -> bool:
+        """Détruit le compte distant **après confirmation** de sa disparition.
+
+        Un HTTP 200 **ne suffit pas** : on vérifie `notDestroyed` puis l'**absence
+        réelle** du compte (relecture). Renvoie `True` si le compte est **absent**
+        (détruit à l'instant ou déjà absent — absence fiable, la place peut être
+        libérée). Lève `AccountConflict` si le compte trouvé n'est **pas prouvé**
+        nôtre (`expected_id` absent ou différent), et `JMAPError(uncertain=True)`
+        si la destruction n'est pas confirmée : la réservation locale reste alors
+        **reprenable**.
+        """
         account = (await self.accounts()).get(address)
         if account is None:
-            return False
-        await self.admin_call(f"x:{ACCOUNT}/set", destroy=[account["id"]])
+            return True
+        if expected_id is None or account.get("id") != expected_id:
+            raise AccountConflict(address)
+        result = await self._set(ACCOUNT, destroy=[account["id"]])
+        _reject_refusals(result, destroy=account["id"])
+        if (await self.accounts()).get(address) is not None:
+            # Le serveur a répondu, mais la relecture montre encore le compte :
+            # destruction **non confirmée** — on ne libère pas la place.
+            raise JMAPError("destroyUnconfirmed", uncertain=True)
         return True
 
     async def remove_domain(self, name: str) -> bool:
         domain = (await self.domains()).get(name)
         if domain is None:
             return False
-        await self.admin_call(f"x:{DOMAIN}/set", destroy=[domain["id"]])
+        await self._set(DOMAIN, destroy=[domain["id"]])
         return True
