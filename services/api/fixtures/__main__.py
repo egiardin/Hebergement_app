@@ -8,15 +8,19 @@ Depuis `services/api` :
     python -m fixtures corpus --bulk 200 # ajoute un lot volumineux à la demande
     python -m fixtures reset             # prepare --reset puis corpus
     python -m fixtures pilot             # provisionne le pilote public (hôtel fictif)
+    python -m fixtures admin             # rattache le super-admin déployé à l'org Pierre
     python -m fixtures mailboxes --domain hotel-pilote.pierre-ai.fr \
         --mailboxes "seminaires:Séminaires"   # ajoute des boîtes à un hôtel existant
 
 `prepare`/`corpus`/`reset` alimentent le **jeu de démonstration local** ;
 `pilot` provisionne la **pile publique** (hôtel fictif + super-admin Pierre) avec
 des identifiants propres au pilote exigés (voir `fixtures.settings.pilot_env`) et
-sans jamais réécrire un mot de passe existant. `mailboxes` **ajoute** des boîtes à
-un hôtel déjà préparé (rejouable, sans doublon, **sans ouvrir de droit**) : une
-boîte ajoutée devient disponible pour attribution depuis Pierre.
+sans jamais réécrire un mot de passe existant. `admin` **rattache le login
+déployé** du super-admin à l'**organisation Pierre** et à **sa** boîte explicite
+(commande séparée, rejouable : aucun rattachement automatique, mot de passe, rôle
+et boîtes préservés). `mailboxes` **ajoute** des boîtes à un hôtel déjà préparé
+(rejouable, sans doublon, **sans ouvrir de droit**) : une boîte ajoutée devient
+disponible pour attribution depuis Pierre.
 
 Les identifiants sont lus dans l'environnement (voir `fixtures.settings`) : aucun secret
 n'est codé en dur, et la chaîne de connexion PostgreSQL est **masquée** dans les traces.
@@ -54,6 +58,10 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser("reset", help="Réinitialise tout puis remplit le corpus.")
     subparsers.add_parser(
         "pilot", help="Provisionne le pilote public (hôtel fictif) — identifiants requis."
+    )
+    subparsers.add_parser(
+        "admin",
+        help="Rattache le super-admin déployé à l'organisation Pierre — identifiants requis.",
     )
 
     add_mailboxes = subparsers.add_parser(
@@ -100,6 +108,12 @@ async def _run(args: argparse.Namespace) -> None:
                     f"(PostgreSQL : {settings.mask_dsn(settings.DATABASE_URL)})"
                 )
                 await pilot.provision(connection, _admin(http))
+            if args.command == "admin":
+                print(
+                    "🏢 Raccordement du super-admin à l'organisation Pierre "
+                    f"(PostgreSQL : {settings.mask_dsn(settings.DATABASE_URL)})"
+                )
+                await pilot.attach_super_admin(connection, _admin(http))
             if args.command == "mailboxes":
                 print(
                     "📬 Ajout de boîtes à un hôtel existant "

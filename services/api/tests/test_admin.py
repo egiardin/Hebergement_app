@@ -1,4 +1,6 @@
 """Tests — Section 4 : Admin & Impersonation."""
+import re
+
 from app import access
 from app.main import app as fastapi_app
 from app.routers import mail as mail_router
@@ -33,8 +35,16 @@ def _member(repo, user_id, org_id, *, org_role="member", permissions=(), mailbox
     return user
 
 
-def _token(url: str) -> str:
-    return url.rsplit("/", 1)[-1]
+def _outbox_token(repo, index: int = -1) -> str:
+    """Extrait le jeton du lien d'activation déposé dans la boîte de capture.
+
+    Le canal `outbox` est la boîte de capture des tests : le lien y est écrit en
+    clair (comme le ferait un vrai e-mail), jamais renvoyé par l'API.
+    """
+    body = repo.outbox[index]["body"]
+    match = re.search(r"/invitation/(\S+)", body)
+    assert match is not None, "lien d'activation introuvable dans la boîte de capture"
+    return match.group(1)
 
 
 def test_non_admin_forbidden(client, client_user):
@@ -95,13 +105,13 @@ def test_organization_access_unknown_org(client, admin_user):
     assert resp.status_code == 404
 
 
-def test_create_user_with_grants(client, admin_user):
+def test_create_user_invites_without_password_or_secret(client, admin_user, fake_repo):
+    """Créer un compte = l'**inviter** : aucun mot de passe, aucun jeton renvoyé."""
     resp = client.post(
         "/api/admin/organizations/1/users",
         headers=_header(admin_user),
         json={
             "email": "reception@hotel-a.localhost",
-            "password": "motdepasse",
             "full_name": "Réception Hôtel A",
             "mailbox_ids": [1],
         },
@@ -110,17 +120,24 @@ def test_create_user_with_grants(client, admin_user):
     body = resp.json()
     assert body["email"] == "reception@hotel-a.localhost"
     assert body["mailbox_ids"] == [1]
-
-    access = client.get("/api/admin/organizations/1/access", headers=_header(admin_user)).json()
-    created = next(u for u in access["users"] if u["email"] == "reception@hotel-a.localhost")
-    assert created["mailbox_ids"] == [1]
+    assert body["state"] == "pending"
+    # L'opérateur ne reçoit **aucun** secret d'activation : seul le statut d'envoi.
+    assert "invitation_url" not in body
+    assert "token" not in body
+    assert body["delivery"]["status"] == "captured"
+    # Le compte n'existe pas encore : il naîtra à l'acceptation.
+    assert fake_repo.get_user_by_email("reception@hotel-a.localhost") is None
+    # Le jeton n'existe en clair que dans le canal d'envoi (boîte de capture) ;
+    # la base n'en garde que l'empreinte hachée.
+    invitation = next(iter(fake_repo.invitations.values()))
+    assert invitation["token_hash"] == hash_token(_outbox_token(fake_repo))
 
 
 def test_create_user_rejects_duplicate_email(client, admin_user):
     resp = client.post(
         "/api/admin/organizations/1/users",
         headers=_header(admin_user),
-        json={"email": "direction@hotel-a.localhost", "password": "motdepasse", "full_name": "Dup"},
+        json={"email": "direction@hotel-a.localhost", "full_name": "Dup"},
     )
     assert resp.status_code == 409
 
@@ -131,7 +148,6 @@ def test_create_user_rejects_foreign_mailbox(client, admin_user):
         headers=_header(admin_user),
         json={
             "email": "x@hotel-a.localhost",
-            "password": "motdepasse",
             "full_name": "X",
             "mailbox_ids": [9],
         },
@@ -143,7 +159,7 @@ def test_create_user_requires_admin(client, client_user):
     resp = client.post(
         "/api/admin/organizations/1/users",
         headers=_header(client_user),
-        json={"email": "y@hotel-a.localhost", "password": "motdepasse", "full_name": "Y"},
+        json={"email": "y@hotel-a.localhost", "full_name": "Y"},
     )
     assert resp.status_code == 403
 
@@ -288,22 +304,25 @@ def test_invite_the_first_admin_of_an_organization(client, admin_user, fake_repo
     assert body["org_role"] == "admin"
     assert body["state"] == "pending"
     assert body["delivery"]["status"] == "captured"
+    # Aucun secret d'activation renvoyé à l'opérateur.
+    assert "invitation_url" not in body
     # Le rôle visé est porté par l'invitation, pas par un rattachement.
     invitation = next(iter(fake_repo.invitations.values()))
     assert invitation["org_role"] == "admin"
     # Seule l'empreinte (sha256) du jeton est stockée, jamais le jeton en clair.
-    assert invitation["token_hash"] == hash_token(_token(body["invitation_url"]))
+    assert invitation["token_hash"] == hash_token(_outbox_token(fake_repo))
 
 
-def test_accepting_the_admin_invitation_creates_a_hotel_admin(client, admin_user):
-    created = client.post(
+def test_accepting_the_admin_invitation_creates_a_hotel_admin(client, admin_user, fake_repo):
+    client.post(
         "/api/admin/organizations/1/invitations",
         headers=_header(admin_user),
         json={"email": "patron@hotel-a.localhost", "full_name": "Patron"},
-    ).json()
+    )
+    token = _outbox_token(fake_repo)
 
     accepted = client.post(
-        f"/api/invitations/{_token(created['invitation_url'])}/accept",
+        f"/api/invitations/{token}/accept",
         json={"password": "motdepasse", "full_name": "Patron"},
     )
     assert accepted.status_code == 201
@@ -313,6 +332,13 @@ def test_accepting_the_admin_invitation_creates_a_hotel_admin(client, admin_user
     assert set(user["permissions"]) == set(access.ALL_PERMISSIONS)
     assert user["hotel_admin"] is True
     assert user["landing"] == "/dashboard"
+
+    # Le jeton est à **usage unique** : une seconde acceptation est refusée.
+    replay = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "autre-motdepasse", "full_name": "Patron"},
+    )
+    assert replay.status_code in (404, 409, 410)
 
 
 def test_invite_unknown_organization(client, admin_user):
@@ -370,6 +396,100 @@ def test_archive_then_reactivate_is_reversible(client, admin_user, fake_repo):
         json={"email": "collab@hotel-a.localhost"},
     )
     assert ok.status_code == 201
+
+
+# --- Permissions par module (console Administration Pierre) -----------------
+# Constat de revue 4 : Pierre affiche et règle les permissions d'un **membre**,
+# en réutilisant le catalogue et le service existants. Les droits d'un
+# administrateur d'hôtel, eux, **dérivent de son rôle** (non réglables ici).
+
+
+def test_organization_access_exposes_catalog_and_effective_permissions(
+    client, admin_user, fake_repo
+):
+    _member(fake_repo, 40, 1, permissions=["dashboard.read"])
+    _member(fake_repo, 41, 1, org_role="admin")
+
+    body = client.get(
+        "/api/admin/organizations/1/access", headers=_header(admin_user)
+    ).json()
+
+    assert {entry["key"] for entry in body["catalog"]} == set(access.DELEGABLE_PERMISSIONS)
+    assert body["permission_labels"]["dashboard.read"] == "Consulter le Dashboard"
+
+    member = next(u for u in body["users"] if u["id"] == 40)
+    assert member["permissions"] == ["dashboard.read"]  # droits explicites
+    assert member["effective_permissions"] == ["dashboard.read"]  # droits effectifs
+
+    hotel_admin = next(u for u in body["users"] if u["id"] == 41)
+    # Droits dérivés du rôle : rien n'est stocké, tout est effectif.
+    assert hotel_admin["permissions"] == []
+    assert set(hotel_admin["effective_permissions"]) == set(access.ALL_PERMISSIONS)
+
+
+def test_set_member_permissions_takes_effect_on_an_open_session(
+    client, admin_user, fake_repo
+):
+    member = _member(
+        fake_repo, 40, 1, permissions=["dashboard.read", "documents.read"]
+    )
+    headers = _header(member)
+    assert client.get("/api/documents", headers=headers).status_code == 200
+
+    # Pierre retire le droit Documents, alors que la session est **déjà ouverte**.
+    resp = client.put(
+        "/api/admin/users/40/access",
+        headers=_header(admin_user),
+        json={"permissions": ["dashboard.read"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["effective_now"] is True
+
+    # Le retrait prend effet à la requête suivante, sans reconnexion ; le droit
+    # conservé reste actif.
+    assert client.get("/api/documents", headers=headers).status_code == 403
+    assert client.get("/api/dashboard/summary", headers=headers).status_code == 200
+
+    # L'acte est journalisé (acteur, action, cible).
+    assert any(
+        event["action"] == "permissions_updated"
+        and event["actor_user_id"] == admin_user["id"]
+        and event["target_user_id"] == 40
+        for event in fake_repo.access_events
+    )
+
+
+def test_set_permissions_refuses_a_hotel_admin(client, admin_user, fake_repo):
+    """Les droits d'un admin d'hôtel relèvent de son rôle : refus explicite (403)."""
+    _member(fake_repo, 41, 1, org_role="admin")
+    resp = client.put(
+        "/api/admin/users/41/access",
+        headers=_header(admin_user),
+        json={"permissions": ["dashboard.read"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 403
+
+
+def test_set_permissions_refuses_a_mailbox_of_another_organization(
+    client, admin_user, fake_repo
+):
+    _member(fake_repo, 40, 1)
+    resp = client.put(
+        "/api/admin/users/40/access",
+        headers=_header(admin_user),
+        json={"permissions": ["dashboard.read"], "mailbox_ids": [9]},  # boîte du Resto B
+    )
+    assert resp.status_code == 422
+
+
+def test_set_permissions_rejects_an_unknown_permission(client, admin_user, fake_repo):
+    _member(fake_repo, 40, 1)
+    resp = client.put(
+        "/api/admin/users/40/access",
+        headers=_header(admin_user),
+        json={"permissions": ["root.everything"], "mailbox_ids": []},
+    )
+    assert resp.status_code == 422
 
 
 # --- Rôles et permissions ---------------------------------------------------
@@ -515,3 +635,91 @@ def test_platform_admin_only_sees_explicitly_granted_boxes():
         granted, 1, user_id=1, permissions=list(access.ALL_PERMISSIONS), privileged=True
     )
     assert [row["id"] for row in repository.list()] == [2]
+
+
+# --- Raccordement du super-admin à l'organisation Pierre (constat 5) --------
+# La commande opérateur `fixtures admin` rattache le **login déployé** à
+# l'organisation Pierre (une organisation ordinaire) et à **sa** boîte explicite.
+# Le **même** login sert alors aux deux usages — administrer les clients
+# (`/api/admin`) et lire **sa** boîte Pierre — sans jamais les confondre ni
+# recevoir de rattachement automatique.
+
+_PIERRE_ORG = {
+    "id": 3,
+    "name": "Pierre",
+    "domain": "pierre-ai.fr",
+    "plan": "heberge",
+    "status": "active",
+    "archived_at": None,
+}
+
+_PIERRE_MAILBOX = {
+    "id": 50,
+    "org_id": 3,
+    "address": "contact@pierre-ai.fr",
+    "display_name": "Contact Pierre",
+    "color_tag": "#18181b",
+    "signature_html": "",
+    "signature_photo_file_id": None,
+    "stalwart_principal": "contact@pierre-ai.fr",
+    "credentials_encrypted": "x",
+    "is_default": True,
+}
+
+
+def _bind_pierre_login(repo, admin_user):
+    """Reproduit l'effet de `fixtures admin` : le **même** login rattaché à Pierre
+    et à **sa** boîte explicite (aucun compte fabriqué, aucun mot de passe touché)."""
+    repo.orgs[_PIERRE_ORG["id"]] = dict(_PIERRE_ORG)
+    repo.org_mailboxes[_PIERRE_ORG["id"]] = [dict(_PIERRE_MAILBOX)]
+    repo.add_user({**admin_user, "org_id": _PIERRE_ORG["id"]})
+    repo.grants[admin_user["id"]] = {_PIERRE_MAILBOX["id"]}
+    return repo
+
+
+def test_the_pierre_login_administers_clients_and_reads_only_its_own_box(
+    client, admin_user, fake_repo
+):
+    _bind_pierre_login(fake_repo, admin_user)
+    headers = _header(admin_user)
+
+    # 1) Le même login **administre les clients** (routes Pierre).
+    orgs = client.get("/api/admin/organizations", headers=headers)
+    assert orgs.status_code == 200
+    assert _PIERRE_ORG["name"] in {org["name"] for org in orgs.json()}
+
+    # 2) ...et **consulte sa** boîte Pierre, jamais celles d'un client, même en
+    #    cumul « admin global + boîte attribuée » (le login ne voit que sa boîte).
+    db = _MailDb(
+        rows=[_PIERRE_MAILBOX, *_CLIENT_MAILBOXES],
+        grants={admin_user["id"]: {_PIERRE_MAILBOX["id"]}},
+    )
+    repository = mail_router.MailRepository(
+        db,
+        _PIERRE_ORG["id"],
+        user_id=admin_user["id"],
+        permissions=list(access.ALL_PERMISSIONS),
+        privileged=True,
+    )
+    assert [row["address"] for row in repository.list()] == ["contact@pierre-ai.fr"]
+
+
+def test_the_pierre_login_cannot_be_granted_a_client_mailbox(client, admin_user, fake_repo):
+    """La boîte explicite d'un client ne se rattache jamais au login Pierre (422)."""
+    _bind_pierre_login(fake_repo, admin_user)
+    resp = client.put(
+        f"/api/admin/users/{admin_user['id']}/access",
+        headers=_header(admin_user),
+        json={"permissions": [], "mailbox_ids": [_CLIENT_MAILBOXES[0]["id"]]},
+    )
+    assert resp.status_code == 422
+
+
+def test_impersonation_assistance_cannot_administrer_pierre(client, admin_user, fake_repo):
+    """Une session d'assistance n'ouvre **jamais** `/api/admin` (403)."""
+    _bind_pierre_login(fake_repo, admin_user)
+    token = create_access_token(admin_user, org_id=_PIERRE_ORG["id"], impersonating=True)
+    resp = client.get(
+        "/api/admin/organizations", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert resp.status_code == 403

@@ -6,17 +6,18 @@ d'impersonation) en est **exclue**. C'est ici que Pierre désigne explicitement
 le **premier administrateur d'un hôtel** (`org_role`), distinct des permissions
 de données.
 
-La création d'un compte et l'enregistrement de ses droits sont **une seule
-transaction** (`create_user_with_access`) : elles réussissent ensemble ou sont
-annulées ensemble.
+Créer un compte revient toujours à l'**inviter** : **le client choisit son mot
+de passe** à l'activation, et l'opérateur ne voit que le **statut d'envoi**
+(jamais le jeton ni le lien). Les rôles, permissions par module et boîtes d'un
+membre se règlent sur le compte déjà créé (`/access`, `/org-role`).
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from .. import access, validation
+from .. import access
 from ..db import PgRepo
 from ..deps import get_repo, require_admin
-from ..security import create_access_token, hash_password, impersonation_expires_minutes
+from ..security import create_access_token, impersonation_expires_minutes
 from ..services import organizations
 
 router = APIRouter()
@@ -28,7 +29,6 @@ DEFAULT_MEMBER_PERMISSIONS = list(access.DELEGABLE_PERMISSIONS)
 
 class NewUser(BaseModel):
     email: str
-    password: str
     full_name: str
     mailbox_ids: list[int] = Field(default_factory=list)
     permissions: list[str] | None = None
@@ -36,6 +36,11 @@ class NewUser(BaseModel):
 
 
 class MailboxGrants(BaseModel):
+    mailbox_ids: list[int] = Field(default_factory=list)
+
+
+class AccessUpdate(BaseModel):
+    permissions: list[str] = Field(default_factory=list)
     mailbox_ids: list[int] = Field(default_factory=list)
 
 
@@ -139,8 +144,9 @@ def invite_organization_admin(
 ):
     """Invite l'**administrateur** d'une organisation (premier admin).
 
-    Le client choisit son mot de passe à l'activation. `invitation_url` n'est
-    montré **qu'ici** (seule l'empreinte du jeton est stockée).
+    Le client choisit son mot de passe à l'activation. Le lien d'activation part
+    par le **canal d'envoi** (boîte de capture ou SMTP) : la réponse ne porte
+    **aucun secret**, seulement le **statut d'envoi**.
     """
     return _service(
         lambda: organizations.invite_admin(
@@ -224,12 +230,38 @@ def organization_access(
     user: dict = Depends(require_admin),
     repo: PgRepo = Depends(get_repo),
 ):
-    """État des accès d'une organisation : logins, droits, boîtes, rôle d'hôtel."""
+    """État des accès d'une organisation : logins, droits, boîtes, rôle d'hôtel.
+
+    Chaque login porte ses **permissions explicites** (`permissions`, stockées)
+    **et** ses **droits effectifs** (`effective_permissions`) : un membre se
+    limite à ses droits explicites, un administrateur d'hôtel les dérive de son
+    rôle. `catalog` liste les permissions délégables avec leurs libellés, pour
+    que l'interface reflète exactement le catalogue serveur.
+    """
     org = _org(repo, org_id)
+    users = []
+    for member in repo.list_org_users(org_id):
+        granted = list(member.get("permissions") or [])
+        users.append(
+            {
+                **member,
+                "effective_permissions": access.permissions_for(
+                    {
+                        "role": member.get("role"),
+                        "org_role": member.get("org_role"),
+                        "org_id": org_id,
+                        "permissions": granted,
+                    },
+                    granted,
+                ),
+            }
+        )
     return {
         "organization": {"id": org["id"], "name": org["name"], "domain": org["domain"]},
         "mailboxes": repo.list_org_mailboxes(org_id),
-        "users": repo.list_org_users(org_id),
+        "catalog": access.catalog(),
+        "permission_labels": access.PERMISSION_LABELS,
+        "users": users,
     }
 
 
@@ -240,54 +272,29 @@ def create_organization_user(
     user: dict = Depends(require_admin),
     repo: PgRepo = Depends(get_repo),
 ):
-    """Crée un compte d'hôtel **avec ses droits**, en une seule transaction.
+    """Invite un compte d'organisation — **le client choisit son mot de passe**.
 
-    `org_role: "admin"` désigne explicitement le premier administrateur de
-    l'hôtel (ou un suivant) ; le rôle par défaut est « membre ».
+    Ancien point d'entrée de la console Pierre, désormais aligné sur le circuit
+    d'**invitation** : l'opérateur ne choisit **aucun** mot de passe, un lien
+    d'activation à usage unique part par le canal d'envoi. La réponse ne porte
+    **aucun secret** — uniquement le **statut d'envoi**.
+
+    `org_role: "admin"` désigne explicitement l'administrateur de l'hôtel ; le
+    rôle par défaut est « membre ». Les boîtes visées doivent appartenir à
+    l'organisation.
     """
-    _org(repo, org_id)
-    email = validation.normalize_email(body.email)
-    error = validation.email_error(email)
-    if error:
-        raise HTTPException(status_code=422, detail=error)
-    error = validation.password_error(body.password)
-    if error:
-        raise HTTPException(status_code=422, detail=error)
-    full_name = (body.full_name or "").strip()
-    if not full_name:
-        raise HTTPException(status_code=422, detail="Le nom complet est requis.")
-    if body.org_role not in (access.ORG_ROLE_ADMIN, access.ORG_ROLE_MEMBER):
-        raise HTTPException(status_code=422, detail="Rôle d'hôtel invalide.")
-    if repo.get_user_by_email(email) is not None:
-        raise HTTPException(status_code=409, detail="Cette adresse e-mail est déjà utilisée.")
-
-    mailbox_ids = _grantable(repo, org_id, body.mailbox_ids)
-    # Un administrateur d'hôtel tire tous ses droits de son rôle : on ne stocke
-    # aucune permission pour lui (invariant « droits dérivés du rôle »).
-    permissions = (
-        [] if body.org_role == access.ORG_ROLE_ADMIN else _permissions(body.permissions)
+    return _service(
+        lambda: organizations.invite_member(
+            repo,
+            user,
+            org_id,
+            email=body.email,
+            full_name=body.full_name,
+            permissions=body.permissions,
+            mailbox_ids=body.mailbox_ids,
+            org_role=body.org_role,
+        )
     )
-
-    created = repo.create_user_with_access(
-        org_id=org_id,
-        email=email,
-        password_hash=hash_password(body.password),
-        full_name=full_name,
-        role=access.ROLE_CLIENT,
-        permissions=permissions,
-        mailbox_ids=mailbox_ids,
-        org_role=body.org_role,
-        actor_user_id=user["id"],
-    )
-    return {
-        "id": created["id"],
-        "email": created["email"],
-        "full_name": created["full_name"],
-        "role": created["role"],
-        "org_role": created.get("org_role"),
-        "permissions": permissions,
-        "mailbox_ids": mailbox_ids,
-    }
 
 
 @router.put("/users/{user_id}/mailboxes")
@@ -305,6 +312,44 @@ def set_user_mailboxes(
     repo.set_user_access(user_id, repo.list_user_permissions(user_id), mailbox_ids,
                          actor_user_id=user["id"], action="mailboxes_updated")
     return {"id": user_id, "mailbox_ids": mailbox_ids}
+
+
+@router.put("/users/{user_id}/access")
+def set_user_permissions(
+    user_id: int,
+    body: AccessUpdate,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Règle les **permissions par module** et les boîtes d'un **membre**.
+
+    Réutilise le même service que « Gérer mon hôtel » (`set_user_access`) : le
+    remplacement est transactionnel et **journalisé** (`permissions_updated`).
+    Les droits prennent effet à la requête suivante du membre, y compris sur une
+    session déjà ouverte (les permissions sont relues en base à chaque requête).
+
+    Les droits d'un administrateur d'hôtel **dérivent de son rôle** : on refuse
+    de les régler ici (403) — il faut d'abord retirer son rôle. Les boîtes visées
+    doivent appartenir à son organisation (422 sinon).
+    """
+    target = repo.get_user_by_id(user_id)
+    if target is None or target.get("org_id") is None:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
+    if (target.get("org_role") or access.ORG_ROLE_MEMBER) == access.ORG_ROLE_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Les droits d'un administrateur d'hôtel dérivent de son rôle.",
+        )
+    permissions = _permissions(body.permissions)
+    mailbox_ids = _grantable(repo, target["org_id"], body.mailbox_ids)
+    updated = repo.set_user_access(
+        user_id,
+        permissions,
+        mailbox_ids,
+        actor_user_id=user["id"],
+        action="permissions_updated",
+    )
+    return {**updated, "effective_now": True}
 
 
 @router.put("/users/{user_id}/org-role")

@@ -26,6 +26,12 @@ le domaine de l'hôtel est appliqué aux adresses — **sans `contact@`**.
 
 Il ne crée que l'hôtel fictif, son administrateur, le super-admin Pierre et les
 boîtes du site — jamais les données de test (Hôtel B, boîte de capture, corpus).
+
+`attach_super_admin` (commande `fixtures admin`) complète ce provisionnement : il
+**rattache le login déployé** du super-admin à l'**organisation Pierre** et à
+**sa** boîte explicite. Cette étape est **volontairement séparée** (jamais un
+effet de bord de `pilot`) : on ne rattache un compte que sur demande explicite,
+et un rejeu ne réécrit ni mot de passe, ni rôle, ni boîte.
 """
 
 from __future__ import annotations
@@ -181,4 +187,61 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
     log("✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés")
 
 
-__all__ = ["Pilot", "load", "provision"]
+async def attach_super_admin(conn, admin: StalwartAdmin, *, log=print) -> dict:
+    """Rattache le **login déployé** du super-admin à l'organisation Pierre.
+
+    Entrée de la commande `fixtures admin` — **rejouable** et **jamais
+    automatique** : elle ne crée **aucun** compte (le login doit **exister**),
+    rattache l'organisation Pierre (une organisation ordinaire) et **la boîte
+    explicite** de ce login. L'identité, le mot de passe et les rôles (global et
+    d'hôtel) sont **préservés** : un rejeu ne défait rien, et une boîte retirée
+    depuis Pierre reste retirée.
+
+    Erreurs : `SystemExit` si le login déployé est absent — on rattache un compte
+    existant, on n'en fabrique **pas** un second.
+    """
+    values = settings.pierre_env()
+    email = values["PIERRE_ADMIN_EMAIL"]
+    domain = settings.PIERRE_DOMAIN
+    boxes = dataset.parse_mailboxes(values["PIERRE_ADMIN_MAILBOX"], domain)
+    password = settings.new_mailbox_password()
+    token = settings.cipher().encrypt(password.encode("utf-8")).decode("ascii")
+    try:
+        with conn.cursor() as cur:
+            user_id = dataset.find_user_id(cur, email)
+            if user_id is None:
+                raise SystemExit(
+                    f"Login « {email} » introuvable en base : la commande rattache un "
+                    "compte **existant** (le super-admin déployé), elle n'en crée aucun."
+                )
+            org_id = dataset.upsert_org(
+                cur, settings.PIERRE_ORG_NAME, domain, settings.PIERRE_PLAN
+            )
+            dataset.attach_user_to_org(cur, user_id, org_id)
+            log(
+                f"🏢 Login {email} rattaché à l'organisation "
+                f"« {settings.PIERRE_ORG_NAME} » (id={org_id}) : {domain}"
+            )
+            mailbox_ids = await mailboxes.ensure_hotel_mailboxes(
+                cur,
+                admin,
+                org_id=org_id,
+                domain=domain,
+                mailboxes=boxes,
+                password=password,
+                token=token,
+                log=log,
+            )
+            dataset.attach_mailboxes(cur, user_id, mailbox_ids)
+            log(
+                f"📬 Boîte(s) rattachée(s) explicitement à {email} : "
+                f"{len(mailbox_ids)} — mot de passe, rôle et boîtes préservés"
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"user_id": user_id, "org_id": org_id, "mailbox_ids": mailbox_ids}
+
+
+__all__ = ["Pilot", "load", "provision", "attach_super_admin"]

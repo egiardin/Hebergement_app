@@ -61,16 +61,43 @@ rôle. Le rôle est **désigné** (admin Pierre) ou **délégué** (admin d'hôt
 ## 4. Chemin — désigner le premier administrateur d'un hôtel
 
 Un hôtel sans administrateur ne peut pas être géré depuis « Gérer mon hôtel » :
-la **première** désignation se fait par l'**admin Pierre**.
+la **première** désignation se fait par l'**admin Pierre**, depuis la console
+Administration (`/admin`).
 
-1. Admin Pierre : `POST /api/admin/organizations/{org_id}/users` avec
-   `{ "email", "password", "full_name", "org_role": "admin", "mailbox_ids": [int] }`
-   — création du compte **et** de ses droits en une seule transaction.
+1. Admin Pierre : `POST /api/admin/organizations/{org_id}/invitations` avec
+   `{ "email", "full_name"? }` — l'invitation porte `org_role: "admin"`. **Le
+   client choisit son mot de passe** à l'activation, par le lien qu'il reçoit.
+   L'opérateur ne voit que le **statut d'envoi** (jamais le lien).
 2. Ce compte devient **admin d'hôtel** : à sa connexion, il voit le module
    « Gérer mon hôtel » et peut à son tour **inviter** des membres et régler leurs droits.
-3. Les administrateurs suivants : même route avec `org_role: "admin"`, ou
+3. Les administrateurs suivants : même route, ou
    `PUT /api/admin/users/{user_id}/org-role`.
 4. Protection : retirer le rôle au **dernier** admin d'un hôtel est refusé (**409**).
+
+**Permissions par module (`/admin`)** : l'admin Pierre règle les droits d'un
+**membre** via `PUT /api/admin/users/{user_id}/access`
+(`{ "permissions": [...], "mailbox_ids": [...] }`) — au minimum
+dashboard, lire/envoyer/gérer la messagerie et les **boîtes attribuées**. La
+console lit le **catalogue serveur** (`GET …/access` → `catalog`,
+`permission_labels`) et affiche, côte à côte, les **permissions explicites**
+(`permissions`) et les **droits dérivés du rôle** (`effective_permissions`) :
+ceux d'un **admin d'hôtel** ne se règlent pas ici (**403** — il faut d'abord
+retirer son rôle). Le changement prend effet **à la requête suivante**, y compris
+sur une session déjà ouverte.
+
+**Archivage et invitations** : une organisation **archivée** refuse **toute**
+création ou renvoi d'invitation, quel que soit le parcours (console Pierre,
+« Gérer mon hôtel », assistance) — le contrôle est **centralisé** et vérifié côté
+serveur à l'écriture **et** à l'acceptation. Une invitation **en attente** est
+**suspendue** pendant l'archivage ; après réactivation, elle n'est **utilisable
+que si elle est encore valide** (sa date d'expiration n'est pas modifiée).
+
+**Super-admin rattaché à Pierre** : le login **déployé** du super-admin est
+rattaché à l'organisation Pierre (une organisation ordinaire) et à **sa** boîte
+explicite par la commande **rejouable** `python -m fixtures admin`
+(voir `API_CONTRACT.md` §4). Le **même** login **administre les clients**
+(`/api/admin`) et **consulte sa boîte Pierre** ; il ne voit **jamais** une boîte
+cliente (ses boîtes visibles se limitent à ses rattachements explicites).
 
 ## 5. Procédure — inviter / régler / révoquer
 

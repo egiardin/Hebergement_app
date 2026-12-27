@@ -236,6 +236,9 @@ class FakeRepo:
     ):
         self.grants[user_id] = set(mailbox_ids)
         self.user_permissions[user_id] = set(permissions or [])
+        # Journalisation (comme `PgRepo.set_user_access`) : qui, quoi, pour quel hôtel.
+        org_id = (self.users_by_id.get(user_id) or {}).get("org_id")
+        self.log_access_event(org_id, actor_user_id, action, target_user_id=user_id)
         return {
             "id": user_id,
             "permissions": list(permissions or []),
@@ -480,6 +483,15 @@ class FakeRepo:
 
     def get_org(self, org_id):
         return self.orgs.get(org_id)
+
+    def org_domain_dependencies(self, org_id, domain):
+        return {
+            "sites": sum(1 for s in self.sites.values() if s["org_id"] == org_id),
+            "mailboxes": len(self.org_mailboxes.get(org_id, [])),
+            "measurements": sum(
+                1 for e in self.site_events if e["domain"] == domain
+            ) + sum(1 for r in self.bot_rows if r.get("domain") == domain),
+        }
 
     def list_orgs_with_stats(self, days=7):
         stats = {row["id"]: row for row in self.org_stats}

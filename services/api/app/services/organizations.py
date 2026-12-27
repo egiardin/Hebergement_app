@@ -79,6 +79,15 @@ PLANS: tuple[str, ...] = ("heberge", "analyse")
 
 INVITATION_PENDING = "pending"
 
+# Motifs lisibles du **verrouillage du domaine** (pour l'interface et l'API) :
+# le domaine est indexé sur le site, les boîtes et les mesures historiques ; le
+# changer orphelinerait ces dépendances.
+DOMAIN_DEPENDENCY_LABELS = {
+    "sites": "un site web rattaché",
+    "mailboxes": "des boîtes e-mail",
+    "measurements": "des mesures d'audience historiques",
+}
+
 
 class OrganizationError(Exception):
     """Erreur métier destinée à l'appelant (routeur HTTP ou futur MCP)."""
@@ -129,21 +138,41 @@ def organization_json(org: dict) -> dict:
 
 
 # --- Lecture ---------------------------------------------------------------
+def domain_lock_reasons(repo, org_id: int, domain: str) -> list[str]:
+    """Raisons (lisibles) qui **lient une organisation à son domaine**.
+
+    Le domaine d'une organisation qui porte un site, des boîtes ou des mesures
+    historiques ne peut pas être changé : ces dépendances sont indexées sur le
+    domaine et deviendraient orphelines. Liste vide = changement autorisé.
+    """
+    counts = repo.org_domain_dependencies(org_id, domain)
+    return [
+        label for key, label in DOMAIN_DEPENDENCY_LABELS.items() if counts.get(key)
+    ]
+
+
 def list_organizations(repo, actor: dict, days: int = 7) -> list[dict]:
     """Liste administrable : identité, **état** et statistiques d'usage.
 
     Entrées : ``actor`` (admin.global) ; ``days`` (fenêtre des hits, 7 par défaut).
-    Sortie  : ``[{id, name, domain, plan, status, archived_at, mailbox_count, hits_7d}]``.
+    Sortie  : ``[{id, name, domain, plan, status, archived_at, mailbox_count,
+    hits_7d, domain_locked, domain_lock_reasons}]`` — le domaine verrouillé est
+    signalé à l'interface avec ses motifs.
     """
     _require_platform_admin(actor)
-    return [
-        {
-            **organization_json(org),
-            "mailbox_count": org.get("mailbox_count", 0),
-            "hits_7d": org.get("hits_7d", 0),
-        }
-        for org in repo.list_orgs_with_stats(days=days)
-    ]
+    rows = []
+    for org in repo.list_orgs_with_stats(days=days):
+        reasons = domain_lock_reasons(repo, org["id"], org["domain"])
+        rows.append(
+            {
+                **organization_json(org),
+                "mailbox_count": org.get("mailbox_count", 0),
+                "hits_7d": org.get("hits_7d", 0),
+                "domain_locked": bool(reasons),
+                "domain_lock_reasons": reasons,
+            }
+        )
+    return rows
 
 
 def get_organization(repo, actor: dict, org_id: int) -> dict:
@@ -175,12 +204,25 @@ def update_organization(
 ) -> dict:
     """Modifie l'identité d'une organisation (nom, domaine, formule).
 
+    **Le nom et la formule restent modifiables** ; le **domaine** ne l'est que
+    si l'organisation n'a aucune dépendance (site, boîtes, mesures). Sinon la
+    modification est refusée (**409**) pour ne pas orpheliner l'historique.
+
     Erreurs : 404 (introuvable), 422 (entrée invalide), 409 (domaine déjà pris
-    par une **autre** organisation).
+    par une **autre** organisation, ou domaine verrouillé par des dépendances).
     """
     _require_platform_admin(actor)
-    _organization(repo, org_id)
+    current = _organization(repo, org_id)
     name, domain, plan = _identity(name, domain, plan)
+    if domain != current["domain"]:
+        reasons = domain_lock_reasons(repo, org_id, current["domain"])
+        if reasons:
+            raise OrganizationError(
+                409,
+                "Le domaine est verrouillé : cette organisation a "
+                + ", ".join(reasons)
+                + ". Tu peux modifier le nom et la formule, mais pas le domaine.",
+            )
     try:
         org = repo.update_org(
             org_id=org_id, name=name, domain=domain, plan=plan, actor_user_id=actor["id"]
@@ -222,6 +264,126 @@ def reactivate_organization(repo, actor: dict, org_id: int) -> dict:
     )
 
 
+def _grantable_mailboxes(repo, org_id: int, mailbox_ids) -> list[int]:
+    """Valide que les boîtes visées appartiennent bien à l'organisation."""
+    allowed = {mailbox["id"] for mailbox in repo.list_org_mailboxes(org_id)}
+    wanted = sorted(set(mailbox_ids or []))
+    if any(mailbox_id not in allowed for mailbox_id in wanted):
+        raise OrganizationError(422, "Une adresse ne fait pas partie de cette organisation.")
+    return wanted
+
+
+def _permissions(wanted) -> list[str]:
+    """Permissions délégables demandées, ou toutes par défaut (jamais `hotel.manage`)."""
+    if wanted is None:
+        return list(access.DELEGABLE_PERMISSIONS)
+    unknown = sorted(set(wanted) - set(access.DELEGABLE_PERMISSIONS))
+    if unknown:
+        raise OrganizationError(422, f"Droits inconnus : {', '.join(unknown)}.")
+    return sorted(set(wanted))
+
+
+def ensure_invitable(repo, org_id: int) -> dict:
+    """Contrôle **central** d'état avant toute invitation ou activation.
+
+    Une organisation archivée n'accepte **ni création ni renvoi** d'invitation,
+    **ni activation** d'un lien déjà émis, quel que soit le parcours (console
+    Pierre, « Gérer mon hôtel », assistance). Renvoie l'organisation si elle est
+    active.
+
+    Erreurs : 404 (introuvable), 409 (archivée).
+    """
+    org = _organization(repo, org_id)
+    if (org.get("status") or ORG_ACTIVE) == ORG_ARCHIVED:
+        raise OrganizationError(
+            409, "Cette organisation est archivée : réactive-la avant d'inviter."
+        )
+    return org
+
+
+def invite_member(
+    repo,
+    actor: dict,
+    org_id: int,
+    *,
+    email: str,
+    full_name: str = "",
+    permissions: list[str] | None = None,
+    mailbox_ids: list[int] | None = None,
+    org_role: str = access.ORG_ROLE_MEMBER,
+) -> dict:
+    """Invite un compte d'organisation — **le client choisit son mot de passe**.
+
+    Un seul circuit pour la console Pierre, l'API et le futur MCP : jeton à
+    **usage unique**, expirant, stocké **haché**. Le lien d'activation part par le
+    **canal d'envoi** (`mailer.deliver` : boîte de capture ou SMTP) et n'est
+    **jamais renvoyé à l'opérateur**, qui ne voit que le **statut d'envoi**.
+
+    ``org_role='admin'`` désigne un administrateur d'hôtel (aucune permission
+    stockée : les droits dérivent du rôle) ; ``member`` reçoit les permissions
+    délégables demandées (toutes par défaut). Les boîtes visées doivent
+    appartenir à l'organisation.
+
+    Erreurs : 403 (pas admin Pierre), 404 (organisation introuvable), 409
+    (organisation archivée, adresse déjà prise, invitation déjà en attente), 422
+    (e-mail, rôle, permission ou adresse invalide).
+    """
+    _require_platform_admin(actor)
+    org = ensure_invitable(repo, org_id)
+    if org_role not in (access.ORG_ROLE_ADMIN, access.ORG_ROLE_MEMBER):
+        raise OrganizationError(422, "Rôle d'hôtel invalide.")
+
+    email = validation.normalize_email(email)
+    error = validation.email_error(email)
+    if error:
+        raise OrganizationError(422, error)
+    if repo.get_user_by_email(email) is not None:
+        raise OrganizationError(409, "Cette adresse a déjà un compte Pierre.")
+
+    allowed = _grantable_mailboxes(repo, org_id, mailbox_ids)
+    # Un administrateur d'hôtel tire tous ses droits de son rôle : on ne stocke
+    # aucune permission pour lui (invariant « droits dérivés du rôle »).
+    stored_permissions = (
+        [] if org_role == access.ORG_ROLE_ADMIN else _permissions(permissions)
+    )
+
+    token, token_hash = mailer.issue_token()
+    expires_at = mailer.invitation_expiry()
+    try:
+        created = repo.create_invitation(
+            org_id=org_id,
+            email=email,
+            token_hash=token_hash,
+            permissions=stored_permissions,
+            mailbox_ids=allowed,
+            expires_at=expires_at,
+            invited_by=actor["id"],
+            full_name=(full_name or "").strip(),
+            org_role=org_role,
+        )
+    except InvitationConflict:
+        raise OrganizationError(409, "Une invitation est déjà en attente pour cette adresse.")
+
+    url = mailer.invitation_url(token)
+    subject, message = mailer.invitation_email(org["name"], url, expires_at)
+    delivery = mailer.deliver(repo, email, subject, message)
+    repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
+
+    # Aucun secret d'activation dans la réponse : le jeton/lien reste dans le
+    # canal d'envoi. L'opérateur ne voit que le statut d'envoi.
+    return {
+        "id": created["id"],
+        "email": created["email"],
+        "full_name": created.get("full_name") or "",
+        "org_role": org_role,
+        "permissions": stored_permissions,
+        "mailbox_ids": allowed,
+        "state": INVITATION_PENDING,
+        "expires_at": expires_at,
+        "delivery": delivery.as_dict(),
+    }
+
+
 def invite_admin(
     repo,
     actor: dict,
@@ -232,60 +394,17 @@ def invite_admin(
 ) -> dict:
     """Invite l'**administrateur** d'une organisation (premier admin).
 
-    Réutilise le circuit d'invitation : jeton à usage unique, expirant, stocké
-    haché ; **le client choisit son mot de passe** à l'activation. L'invitation
-    porte ``org_role = 'admin'`` : l'activation crée directement l'administrateur
-    d'hôtel (aucune permission stockée — les droits dérivent du rôle). Aucun
-    rattachement de boîte n'est posé : l'invité n'administre pas les boîtes par
-    défaut.
-
-    Erreurs : 404 (organisation introuvable), 422 (e-mail invalide), 409
-    (organisation archivée, adresse déjà prise, invitation déjà en attente).
+    Raccourci de :func:`invite_member` avec ``org_role='admin'`` et **aucun**
+    rattachement de boîte : l'invité n'administre pas les boîtes par défaut. Le
+    jeton/lien reste dans le canal d'envoi (seul le statut est renvoyé).
     """
-    _require_platform_admin(actor)
-    org = _organization(repo, org_id)
-    if (org.get("status") or ORG_ACTIVE) == ORG_ARCHIVED:
-        raise OrganizationError(
-            409, "Cette organisation est archivée : réactive-la avant d'inviter."
-        )
-
-    email = validation.normalize_email(email)
-    error = validation.email_error(email)
-    if error:
-        raise OrganizationError(422, error)
-    if repo.get_user_by_email(email) is not None:
-        raise OrganizationError(409, "Cette adresse a déjà un compte Pierre.")
-
-    token, token_hash = mailer.issue_token()
-    expires_at = mailer.invitation_expiry()
-    try:
-        created = repo.create_invitation(
-            org_id=org_id,
-            email=email,
-            token_hash=token_hash,
-            permissions=[],
-            mailbox_ids=[],
-            expires_at=expires_at,
-            invited_by=actor["id"],
-            full_name=(full_name or "").strip(),
-            org_role=access.ORG_ROLE_ADMIN,
-        )
-    except InvitationConflict:
-        raise OrganizationError(409, "Une invitation est déjà en attente pour cette adresse.")
-
-    url = mailer.invitation_url(token)
-    subject, message = mailer.invitation_email(org["name"], url, expires_at)
-    delivery = mailer.deliver(repo, email, subject, message)
-    repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
-
-    return {
-        "id": created["id"],
-        "email": created["email"],
-        "full_name": created.get("full_name") or "",
-        "org_role": access.ORG_ROLE_ADMIN,
-        "state": INVITATION_PENDING,
-        "expires_at": expires_at,
-        "delivery": delivery.as_dict(),
-        # Le jeton n'est montré qu'ici : seul son empreinte est stockée.
-        "invitation_url": url,
-    }
+    return invite_member(
+        repo,
+        actor,
+        org_id,
+        email=email,
+        full_name=full_name,
+        permissions=[],
+        mailbox_ids=[],
+        org_role=access.ORG_ROLE_ADMIN,
+    )

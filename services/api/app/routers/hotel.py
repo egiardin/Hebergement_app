@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from .. import access, mailer, validation
 from ..db import InvitationConflict, PgRepo
 from ..deps import get_repo, hotel_scope, require_hotel_manage
+from ..services import organizations
 
 router = APIRouter()
 
@@ -46,6 +47,18 @@ def _org(repo: PgRepo, org_id: int) -> dict:
     if org is None:
         raise HTTPException(status_code=404, detail="Hôtel introuvable.")
     return org
+
+
+def _ensure_invitable(repo: PgRepo, org_id: int) -> dict:
+    """Contrôle **central** d'état (partagé avec la console Pierre et l'assistance).
+
+    Une organisation archivée bloque la **création** et le **renvoi** d'une
+    invitation : le message d'erreur (409) invite à réactiver l'hôtel.
+    """
+    try:
+        return organizations.ensure_invitable(repo, org_id)
+    except organizations.OrganizationError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
 def _member(repo: PgRepo, org_id: int, user_id: int) -> dict:
@@ -156,7 +169,7 @@ def create_invitation(
     repo: PgRepo = Depends(get_repo),
 ):
     scope = hotel_scope(actor, org_id)
-    org = _org(repo, scope)
+    org = _ensure_invitable(repo, scope)
 
     email = validation.normalize_email(body.email)
     error = validation.email_error(email)
@@ -220,7 +233,7 @@ def resend_invitation(
 ):
     """Relance : nouvel envoi, nouveau jeton — l'invitation en cours est conservée."""
     scope = hotel_scope(actor, org_id)
-    org = _org(repo, scope)
+    org = _ensure_invitable(repo, scope)
     invitation = repo.get_invitation(invitation_id, scope)
     if invitation is None:
         raise HTTPException(status_code=404, detail="Invitation introuvable.")

@@ -538,6 +538,91 @@ def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     assert "PIERRE_RELAY_PASSWORD" in relay_log  # le nom, pas la valeur
 
 
+# --- Raccordement du super-admin à l'organisation Pierre ---------------------------
+# Constat de revue 5 : le login **déployé** est rattaché à l'organisation Pierre et
+# à **sa** boîte explicite par une commande **séparée** et **rejouable** — jamais un
+# effet de bord du provisionnement, et un rejeu ne défait rien.
+
+
+@pytest.fixture()
+def pierre_env(monkeypatch):
+    """Login déployé + boîte explicite, sur le domaine public de recette."""
+    monkeypatch.setenv("PIERRE_ADMIN_EMAIL", "admin@pierre-ai.fr")
+    monkeypatch.setenv("PIERRE_ADMIN_MAILBOX", "contact@pierre-ai.fr")
+    monkeypatch.setenv("PILOT_MAILBOX_PASSWORD", "motdepasse-boite")
+    monkeypatch.setenv("MAIL_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "PIERRE_DOMAIN", "pierre-ai.fr")
+    monkeypatch.setattr(settings, "PIERRE_ORG_NAME", "Pierre")
+
+
+def test_attach_super_admin_binds_the_existing_login(pierre_env):
+    # fetchone successifs : le login existant (7), l'organisation Pierre (5), puis
+    # la boîte (propriétaire absent + identifiant).
+    cur = RecordingCursor(rows=[(7,), (5,), None, (20,)])
+    connection = FakeConnection(cur)
+    admin = FakeMailboxAdmin()
+    journal: list[str] = []
+
+    result = asyncio.run(pilot.attach_super_admin(connection, admin, log=journal.append))
+
+    assert result == {"user_id": 7, "org_id": 5, "mailbox_ids": [20]}
+    # Le login est rattaché à l'organisation Pierre **sans** toucher au reste.
+    assert ("UPDATE users SET org_id = %s WHERE id = %s", (5, 7)) in cur.queries
+    # La boîte explicite du login est créée puis rattachée (jamais un mot de passe
+    # réécrit : la boîte, si elle existe déjà, garde ses identifiants).
+    assert [address for address, _ in admin.calls] == ["contact@pierre-ai.fr"]
+    assert all(reset is False for _, reset in admin.calls)
+    assert ("INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)"
+            " ON CONFLICT DO NOTHING") in [sql for sql, _ in cur.queries]
+    assert (7, 20) in [params for sql, params in cur.queries if sql.startswith("INSERT INTO user_mailboxes")]
+    # Ni mot de passe ni rôle ne sont réécrits : identité et rôle global préservés.
+    assert all("password_hash" not in sql for sql, _ in cur.queries)
+    assert all("org_role" not in sql for sql, _ in cur.queries)
+    assert connection.commits == 1
+
+
+def test_attach_super_admin_refuses_an_unknown_login(pierre_env):
+    # Le login déployé est absent : on n'en fabrique pas un second.
+    cur = RecordingCursor(rows=[None])
+    admin = FakeMailboxAdmin()
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(pilot.attach_super_admin(FakeConnection(cur), admin, log=lambda *_: None))
+    assert "introuvable" in str(excinfo.value)
+    # Aucune organisation, aucune boîte, aucun compte n'a été créé.
+    assert admin.calls == []
+    assert all("INSERT INTO organizations" not in sql for sql, _ in cur.queries)
+    assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
+
+
+def test_attach_super_admin_replay_is_non_destructive(pierre_env):
+    """Un rejeu réutilise le login, l'organisation et la boîte ; rien n'est dupliqué."""
+    rows = [(7,), (5,), None, (20,)]
+    first_cur = RecordingCursor(rows=list(rows))
+    second_cur = RecordingCursor(rows=list(rows))
+
+    asyncio.run(pilot.attach_super_admin(FakeConnection(first_cur), FakeMailboxAdmin(), log=lambda *_: None))
+    asyncio.run(pilot.attach_super_admin(FakeConnection(second_cur), FakeMailboxAdmin(), log=lambda *_: None))
+
+    # Le rattachement de boîte reste idempotent (`ON CONFLICT DO NOTHING`) et le
+    # login n'est jamais recréé (aucun `INSERT INTO users`).
+    assert all("INSERT INTO users" not in sql for sql, _ in second_cur.queries)
+    assert all(
+        "ON CONFLICT DO NOTHING" in sql
+        for sql, _ in second_cur.queries
+        if sql.startswith("INSERT INTO user_mailboxes")
+    )
+
+
+def test_pierre_env_refuses_missing_credentials(monkeypatch):
+    for name in settings.PIERRE_REQUIRED:
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(SystemExit) as exception:
+        settings.pierre_env()
+    message = str(exception.value)
+    assert "PIERRE_ADMIN_EMAIL" in message
+    assert "PIERRE_ADMIN_MAILBOX" in message
+
+
 # --- Configuration du relais (relay_env) -------------------------------------------
 
 def test_relay_env_none_without_host(monkeypatch):

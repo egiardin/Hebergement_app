@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 /**
  * Tests — console Administration Pierre (navigateur).
@@ -46,7 +46,36 @@ const ORGS = [
 const ACCESS = {
   organization: { id: 1, name: "Hôtel A", domain: "hotel-a.localhost" },
   mailboxes: [{ id: 1, address: "contact@hotel-a.localhost", display_name: "Réception" }],
-  users: [],
+  catalog: [
+    { key: "dashboard.read", label: "Consulter le Dashboard" },
+    { key: "mail.read", label: "Lire les messages" },
+  ],
+  permission_labels: {
+    "dashboard.read": "Consulter le Dashboard",
+    "mail.read": "Lire les messages",
+  },
+  users: [
+    {
+      id: 40,
+      email: "membre@hotel-a.localhost",
+      full_name: "Membre",
+      org_role: "member",
+      status: "active",
+      permissions: ["dashboard.read"],
+      mailbox_ids: [1],
+      effective_permissions: ["dashboard.read"],
+    },
+    {
+      id: 41,
+      email: "patron@hotel-a.localhost",
+      full_name: "Patron",
+      org_role: "admin",
+      status: "active",
+      permissions: [],
+      mailbox_ids: [],
+      effective_permissions: ["dashboard.read", "mail.read"],
+    },
+  ],
 };
 
 function mockList(orgs) {
@@ -145,22 +174,24 @@ describe("AdminPage — console Administration Pierre", () => {
     );
   });
 
-  it("invite le premier admin et montre le lien une seule fois", async () => {
+  it("invite le premier admin et n'affiche que le statut d'envoi", async () => {
     apiMock.post.mockResolvedValue({
       id: 5,
       email: "patron@hotel-a.localhost",
       org_role: "admin",
       state: "pending",
       delivery: { status: "captured", channel: "outbox" },
-      invitation_url: "http://localhost:5173/invitation/jeton-secret",
     });
     render(<AdminPage />);
     await screen.findByText("Organisations");
 
+    const section = (await screen.findByText("Inviter le premier admin de Hôtel A")).closest(
+      "section"
+    );
     fireEvent.change(screen.getByPlaceholderText("direction@hotel-a.localhost"), {
       target: { value: "patron@hotel-a.localhost" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /Envoyer l'invitation/ }));
+    fireEvent.click(within(section).getByRole("button", { name: /Envoyer l'invitation/ }));
 
     await waitFor(() =>
       expect(apiMock.post).toHaveBeenCalledWith("/admin/organizations/1/invitations", {
@@ -168,7 +199,9 @@ describe("AdminPage — console Administration Pierre", () => {
         full_name: "",
       })
     );
-    expect(await screen.findByText(/http:\/\/localhost:5173\/invitation\/jeton-secret/)).toBeTruthy();
+    // L'opérateur ne voit que le statut d'envoi : ni jeton, ni lien d'activation.
+    expect(await within(section).findByText(/Déposée dans la boîte de capture/)).toBeTruthy();
+    expect(within(section).queryByText(/invitation\//)).toBeNull();
   });
 
   it("interdit d'inviter une organisation archivée", async () => {
@@ -176,7 +209,37 @@ describe("AdminPage — console Administration Pierre", () => {
     render(<AdminPage />);
     await screen.findByText("Archivée");
 
-    expect(await screen.findByText(/réactive-la avant d.inviter/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Envoyer l'invitation/ })).toBeNull();
+    const section = (await screen.findByText(/réactive-la avant d.inviter/)).closest("section");
+    expect(within(section).queryByRole("button", { name: /Envoyer l'invitation/ })).toBeNull();
+  });
+
+  it("enregistre les permissions et les boîtes d'un membre", async () => {
+    apiMock.put.mockResolvedValue({});
+    render(<AdminPage />);
+    const logins = (await screen.findByText("Logins et accès")).closest("section");
+
+    // Membre : dashboard.read coché, mail.read non coché, une boîte rattachée.
+    fireEvent.click(within(logins).getByRole("checkbox", { name: "Consulter le Dashboard" }));
+    fireEvent.click(within(logins).getByRole("checkbox", { name: "Lire les messages" }));
+    fireEvent.click(within(logins).getByRole("checkbox", { name: "contact@hotel-a.localhost" }));
+    fireEvent.click(within(logins).getByRole("button", { name: "Enregistrer les droits" }));
+
+    await waitFor(() =>
+      expect(apiMock.put).toHaveBeenCalledWith("/admin/users/40/access", {
+        permissions: ["mail.read"],
+        mailbox_ids: [],
+      })
+    );
+  });
+
+  it("affiche les droits dérivés du rôle admin au lieu d'un éditeur", async () => {
+    render(<AdminPage />);
+    const logins = (await screen.findByText("Logins et accès")).closest("section");
+
+    // Le patron (admin d'hôtel) : droits lisibles, aucune case à cocher.
+    expect(within(logins).getByText("Droits dérivés du rôle admin :")).toBeTruthy();
+    expect(within(logins).getByText("Consulter le Dashboard, Lire les messages")).toBeTruthy();
+    // Seul le membre expose des cases : 2 permissions + 1 boîte.
+    expect(within(logins).getAllByRole("checkbox")).toHaveLength(3);
   });
 });

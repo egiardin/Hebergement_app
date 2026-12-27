@@ -37,6 +37,7 @@ from cryptography.fernet import Fernet
 from app import access
 from app.config import DATABASE_URL
 from app.db import InvitationConflict, PgRepo
+from app.services import organizations
 from fixtures import dataset, mailboxes, pilot, settings
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL") or DATABASE_URL
@@ -998,3 +999,99 @@ def test_migration_005_invitation_carries_the_first_admin_role(pg):
     )
     assert accepted["org_role"] == access.ORG_ROLE_ADMIN
     assert _permissions(pg, accepted["id"]) == set()  # droits dérivés du rôle
+
+
+# --- 10. Verrouillage du domaine sur PostgreSQL (constat de revue 2) --------
+
+_ACTOR = {"id": 1, "email": "admin@pierre-ai.fr", "role": "admin", "impersonating": False}
+
+
+def _measured_hotel(pg) -> None:
+    """Établissement « vivant » : site, boîtes et **visite mesurée** (historique)."""
+    _seed(pg)            # organisations, boîtes, compte admin, un hit IA
+    _apply_002(pg)       # amorce un `site` par organisation (clé de collecte)
+    _apply_migration(pg)  # 003 puis 005 — ordre de production
+    with pg.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO site_events
+                (domain, session_id, event_type, path, event_key, occurred_at)
+            VALUES ('hotel-a.localhost', 'S1', 'pageview', '/chambres',
+                    'pg-lock-1', NOW() - INTERVAL '2 days')
+            """
+        )
+
+
+def test_domain_is_locked_while_the_establishment_has_history(pg):
+    """Changer le domaine d'un établissement rattaché est refusé en **409**.
+
+    Le domaine indexe le site, les boîtes et l'historique mesuré : le changer
+    orphelinerait ces dépendances. Le **nom** et la **formule** restent, eux,
+    modifiables, et l'établissement continue de fonctionner après le refus.
+    """
+    _measured_hotel(pg)
+    repo = PgRepo(pg)
+
+    deps = repo.org_domain_dependencies(1, "hotel-a.localhost")
+    assert deps["sites"] >= 1
+    assert deps["mailboxes"] == 3
+    assert deps["measurements"] >= 1  # la visite mesurée compte
+
+    with pytest.raises(organizations.OrganizationError) as exc:
+        organizations.update_organization(
+            repo, _ACTOR, 1,
+            name="Hôtel A (rénové)", domain="nouveau.localhost", plan="heberge",
+        )
+    assert exc.value.status == 409
+
+    # Nom et formule restent modifiables sur le **même** domaine.
+    renamed = organizations.update_organization(
+        repo, _ACTOR, 1,
+        name="Hôtel A (rénové)", domain="hotel-a.localhost", plan="analyse",
+    )
+    assert renamed["name"] == "Hôtel A (rénové)"
+    assert renamed["plan"] == "analyse"
+
+    # L'historique mesuré est intact : l'établissement continue de fonctionner.
+    with pg.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM bot_hits WHERE domain = 'hotel-a.localhost'")
+        assert cur.fetchone()[0] == 1
+        cur.execute("SELECT COUNT(*) FROM site_events WHERE domain = 'hotel-a.localhost'")
+        assert cur.fetchone()[0] == 1
+        cur.execute("SELECT domain FROM organizations WHERE id = 1")
+        assert cur.fetchone()[0] == "hotel-a.localhost"
+
+
+def test_domain_change_is_allowed_without_dependencies_and_rejects_duplicates(pg):
+    """Sans dépendance : le domaine est modifiable ; un doublon reste refusé."""
+    _measured_hotel(pg)
+    repo = PgRepo(pg)
+    # `_seed` insère des id explicites : on aligne la séquence pour que la
+    # création applicative ci-dessous n'entre pas en conflit.
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT setval(pg_get_serial_sequence('organizations', 'id'),"
+            " (SELECT MAX(id) FROM organizations))"
+        )
+
+    created = organizations.create_organization(
+        repo, _ACTOR, name="Nouveau", domain="nouveau.localhost", plan="analyse"
+    )
+    assert repo.org_domain_dependencies(created["id"], "nouveau.localhost") == {
+        "sites": 0, "mailboxes": 0, "measurements": 0,
+    }
+
+    updated = organizations.update_organization(
+        repo, _ACTOR, created["id"],
+        name="Nouveau (rénové)", domain="autre.localhost", plan="heberge",
+    )
+    assert updated["domain"] == "autre.localhost"
+    assert updated["plan"] == "heberge"
+
+    # Contrôle des doublons : reprendre le domaine d'un autre est refusé (409).
+    with pytest.raises(organizations.OrganizationError) as exc:
+        organizations.update_organization(
+            repo, _ACTOR, created["id"],
+            name="Nouveau", domain="hotel-a.localhost", plan="analyse",
+        )
+    assert exc.value.status == 409

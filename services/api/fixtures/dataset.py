@@ -281,12 +281,44 @@ def grant_hotel_admin(cur, user_id: int, mailbox_ids: list[int]) -> None:
         " WHERE id = %s",
         (access.ORG_ROLE_ADMIN, user_id),
     )
-    if mailbox_ids:
-        cur.executemany(
-            "INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)"
-            " ON CONFLICT DO NOTHING",
-            [(user_id, mailbox_id) for mailbox_id in mailbox_ids],
-        )
+    attach_mailboxes(cur, user_id, mailbox_ids)
+
+
+def attach_mailboxes(cur, user_id: int, mailbox_ids: list[int]) -> None:
+    """Rattache **explicitement** des boîtes à un login (non destructif).
+
+    `ON CONFLICT DO NOTHING` : un rattachement déjà présent n'est **pas** réécrit
+    et un rejeu n'en ajoute aucun — les boîtes retirées depuis Pierre restent donc
+    retirées. Une liste vide ne touche à rien.
+    """
+    if not mailbox_ids:
+        return
+    cur.executemany(
+        "INSERT INTO user_mailboxes (user_id, mailbox_id) VALUES (%s, %s)"
+        " ON CONFLICT DO NOTHING",
+        [(user_id, mailbox_id) for mailbox_id in mailbox_ids],
+    )
+
+
+def find_user_id(cur, email: str) -> int | None:
+    """Identifiant du login **existant** pour une adresse, ou `None`.
+
+    Le raccordement du super-admin **rattache un login déjà déployé** : il ne le
+    recrée jamais. Un login absent doit arrêter l'opérateur, pas fabriquer un
+    compte parallèle.
+    """
+    cur.execute("SELECT id FROM users WHERE email = %s", (email.strip().lower(),))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def attach_user_to_org(cur, user_id: int, org_id: int) -> None:
+    """Rattache un login **existant** à une organisation.
+
+    N'écrit **que** `org_id` : l'identité, le mot de passe et les rôles (global et
+    d'hôtel) sont **préservés** — un rejeu ne défait donc rien.
+    """
+    cur.execute("UPDATE users SET org_id = %s WHERE id = %s", (org_id, user_id))
 
 
 def site_key(domain: str) -> str:

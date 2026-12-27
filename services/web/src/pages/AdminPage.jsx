@@ -199,6 +199,8 @@ export default function AdminPage() {
                       key={user.id}
                       user={user}
                       mailboxes={access.mailboxes}
+                      catalog={access.catalog}
+                      permissionLabels={access.permission_labels}
                       onSaved={() => {
                         loadAccess(orgId);
                         flash("Accès enregistrés.");
@@ -229,15 +231,21 @@ export default function AdminPage() {
   );
 }
 
-function UserAccess({ user, mailboxes, onSaved, onError }) {
+function UserAccess({ user, mailboxes, catalog, permissionLabels, onSaved, onError }) {
   const [selected, setSelected] = useState(() => new Set(user.mailbox_ids));
   const [role, setRole] = useState(user.org_role || "member");
+  const [permissions, setPermissions] = useState(() => new Set(user.permissions));
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setSelected(new Set(user.mailbox_ids));
     setRole(user.org_role || "member");
-  }, [user.id, user.mailbox_ids, user.org_role]);
+    setPermissions(new Set(user.permissions));
+  }, [user.id, user.mailbox_ids, user.org_role, user.permissions]);
+
+  const isHotelAdmin = (user.org_role || "member") === "admin";
+  const labels = permissionLabels || {};
+  const labelOf = (key) => labels[key] || key;
 
   const toggle = (mailboxId) => {
     setSelected((current) => {
@@ -248,11 +256,21 @@ function UserAccess({ user, mailboxes, onSaved, onError }) {
     });
   };
 
+  const togglePermission = (key) => {
+    setPermissions((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
   const save = async () => {
     setBusy(true);
     onError("");
     try {
-      await api.put(`/admin/users/${user.id}/mailboxes`, {
+      await api.put(`/admin/users/${user.id}/access`, {
+        permissions: [...permissions].sort(),
         mailbox_ids: [...selected].sort((a, b) => a - b),
       });
       onSaved();
@@ -281,54 +299,110 @@ function UserAccess({ user, mailboxes, onSaved, onError }) {
   };
 
   return (
-    <div className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center">
-      <div className="min-w-0 sm:w-56">
-        <p className="truncate text-sm font-bold text-ink">{user.full_name}</p>
-        <p className="truncate text-xs text-muted">{user.email}</p>
-        <select
-          value={role}
-          onChange={(event) => saveRole(event.target.value)}
-          disabled={busy}
-          aria-label={`Rôle d'hôtel de ${user.full_name}`}
-          className="mt-1.5 w-full rounded-input border border-line bg-white px-2 py-1 text-xs font-bold text-ink outline-none transition focus:border-forest"
-        >
-          <option value="member">Membre</option>
-          <option value="admin">Admin d'hôtel</option>
-        </select>
+    <div className="flex flex-col gap-3 py-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="min-w-0 sm:w-56">
+          <p className="truncate text-sm font-bold text-ink">{user.full_name}</p>
+          <p className="truncate text-xs text-muted">{user.email}</p>
+          <select
+            value={role}
+            onChange={(event) => saveRole(event.target.value)}
+            disabled={busy}
+            aria-label={`Rôle d'hôtel de ${user.full_name}`}
+            className="mt-1.5 w-full rounded-input border border-line bg-white px-2 py-1 text-xs font-bold text-ink outline-none transition focus:border-forest"
+          >
+            <option value="member">Membre</option>
+            <option value="admin">Admin d'hôtel</option>
+          </select>
+        </div>
+        {isHotelAdmin ? (
+          <span className="rounded-full bg-soft px-2.5 py-1 text-[11px] font-bold text-forest-dark">
+            Admin d'hôtel
+          </span>
+        ) : null}
       </div>
-      <div className="flex flex-1 flex-wrap gap-2">
-        {mailboxes.map((box) => {
-          const checked = selected.has(box.id);
-          return (
-            <label
-              key={box.id}
-              className={`flex cursor-pointer items-center gap-2 rounded-input border px-3 py-1.5 text-xs font-bold transition ${
-                checked
-                  ? "border-forest bg-soft text-forest-dark"
-                  : "border-line bg-white text-muted hover:border-forest"
-              }`}
-            >
-              <input
-                type="checkbox"
-                className="accent-forest"
-                checked={checked}
-                onChange={() => toggle(box.id)}
-              />
-              {box.address}
-            </label>
-          );
-        })}
-      </div>
-      <Button variant="ghost" onClick={save} disabled={busy} className="sm:ml-auto">
-        {busy ? "…" : "Enregistrer"}
-      </Button>
+
+      {isHotelAdmin ? (
+        <div className="rounded-input border border-line bg-cream px-3 py-2 text-xs text-ink">
+          <p className="font-bold">Droits dérivés du rôle admin :</p>
+          <p className="mt-1 text-muted">
+            {(user.effective_permissions || []).map(labelOf).join(", ") || "—"}
+          </p>
+        </div>
+      ) : (
+        <>
+          <div>
+            <span className="text-xs font-bold text-ink">Permissions</span>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {catalog.map((permission) => {
+                const checked = permissions.has(permission.key);
+                return (
+                  <label
+                    key={permission.key}
+                    className={`flex cursor-pointer items-center gap-2 rounded-input border px-3 py-1.5 text-xs font-bold transition ${
+                      checked
+                        ? "border-forest bg-soft text-forest-dark"
+                        : "border-line bg-white text-muted hover:border-forest"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="accent-forest"
+                      checked={checked}
+                      onChange={() => togglePermission(permission.key)}
+                    />
+                    {permission.label}
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <span className="text-xs font-bold text-ink">Boîtes attribuées</span>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {mailboxes.map((box) => {
+                const checked = selected.has(box.id);
+                return (
+                  <label
+                    key={box.id}
+                    className={`flex cursor-pointer items-center gap-2 rounded-input border px-3 py-1.5 text-xs font-bold transition ${
+                      checked
+                        ? "border-forest bg-soft text-forest-dark"
+                        : "border-line bg-white text-muted hover:border-forest"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="accent-forest"
+                      checked={checked}
+                      onChange={() => toggle(box.id)}
+                    />
+                    {box.address}
+                  </label>
+                );
+              })}
+            </div>
+            {!mailboxes.length ? (
+              <p className="mt-2 text-xs text-muted">Aucune adresse pour cette organisation.</p>
+            ) : null}
+          </div>
+
+          <div>
+            <Button variant="ghost" onClick={save} disabled={busy}>
+              {busy ? "…" : "Enregistrer les droits"}
+            </Button>
+          </div>
+        </>
+      )}
     </div>
   );
 }
 
 function CreateUser({ orgId, mailboxes, onCreated, onError }) {
-  const [form, setForm] = useState({ full_name: "", email: "", password: "", mailbox_ids: [] });
+  const [form, setForm] = useState({ full_name: "", email: "", mailbox_ids: [] });
   const [busy, setBusy] = useState(false);
+  const [invitation, setInvitation] = useState(null);
 
   const update = (field, value) => setForm((current) => ({ ...current, [field]: value }));
 
@@ -345,17 +419,18 @@ function CreateUser({ orgId, mailboxes, onCreated, onError }) {
     event.preventDefault();
     setBusy(true);
     onError("");
+    setInvitation(null);
     try {
-      await api.post(`/admin/organizations/${orgId}/users`, {
+      const result = await api.post(`/admin/organizations/${orgId}/users`, {
         full_name: form.full_name.trim(),
         email: form.email.trim(),
-        password: form.password,
         mailbox_ids: [...form.mailbox_ids].sort((a, b) => a - b),
       });
-      setForm({ full_name: "", email: "", password: "", mailbox_ids: [] });
+      setInvitation(result);
+      setForm({ full_name: "", email: "", mailbox_ids: [] });
       onCreated();
     } catch (failure) {
-      onError(failure?.detail || "Création impossible.");
+      onError(failure?.detail || "Invitation impossible.");
     } finally {
       setBusy(false);
     }
@@ -364,10 +439,14 @@ function CreateUser({ orgId, mailboxes, onCreated, onError }) {
   return (
     <section className="rounded-card border border-line bg-white p-5 shadow-card">
       <h2 className="flex items-center gap-2 text-sm font-extrabold text-ink">
-        <Icon.Plus size={16} /> Nouveau login
+        <Icon.Send size={16} /> Inviter un compte
       </h2>
+      <p className="mt-1 text-xs text-muted">
+        Le client choisit son <strong>propre mot de passe</strong> à l'activation : un lien
+        d'activation lui est envoyé. L'opérateur ne voit que le <strong>statut d'envoi</strong>.
+      </p>
       <form className="mt-4 flex flex-col gap-4" onSubmit={submit}>
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid gap-4 sm:grid-cols-2">
           <label className="flex flex-col gap-1.5">
             <span className="text-xs font-bold text-ink">Nom complet</span>
             <input
@@ -387,18 +466,6 @@ function CreateUser({ orgId, mailboxes, onCreated, onError }) {
               onChange={(event) => update("email", event.target.value)}
               className={INPUT}
               placeholder="reception@hotel-a.localhost"
-            />
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-bold text-ink">Mot de passe (8 caractères min.)</span>
-            <input
-              required
-              type="password"
-              minLength={8}
-              value={form.password}
-              onChange={(event) => update("password", event.target.value)}
-              className={INPUT}
-              placeholder="••••••••"
             />
           </label>
         </div>
@@ -435,15 +502,33 @@ function CreateUser({ orgId, mailboxes, onCreated, onError }) {
 
         <div>
           <Button type="submit" disabled={busy}>
-            {busy ? "Création…" : "Créer le login"}
+            {busy ? "Envoi…" : "Envoyer l'invitation"}
           </Button>
         </div>
       </form>
+
+      {invitation ? (
+        <div className="mt-4 rounded-input border border-line bg-cream px-3 py-2 text-xs text-ink">
+          Invitation <strong>en attente</strong> pour {invitation.email}.{" "}
+          {invitation.delivery?.status === "captured"
+            ? "Déposée dans la boîte de capture."
+            : `Envoi : ${invitation.delivery?.status || "inconnu"}.`}
+        </div>
+      ) : null}
     </section>
   );
 }
 
-function OrganizationForm({ value, onChange, submitLabel, busy, onSubmit, onCancel }) {
+function OrganizationForm({
+  value,
+  onChange,
+  submitLabel,
+  busy,
+  onSubmit,
+  onCancel,
+  domainLocked = false,
+  lockReasons = [],
+}) {
   const update = (field) => (event) => onChange({ ...value, [field]: event.target.value });
   return (
     <form className="flex flex-col gap-3" onSubmit={onSubmit}>
@@ -466,6 +551,7 @@ function OrganizationForm({ value, onChange, submitLabel, busy, onSubmit, onCanc
             onChange={update("domain")}
             className={INPUT}
             placeholder="pierre-ai.fr"
+            disabled={domainLocked}
           />
         </label>
         <label className="flex flex-col gap-1.5">
@@ -476,6 +562,13 @@ function OrganizationForm({ value, onChange, submitLabel, busy, onSubmit, onCanc
           </select>
         </label>
       </div>
+      {domainLocked ? (
+        <p className="rounded-input border border-line bg-cream px-3 py-2 text-xs text-muted">
+          Domaine verrouillé : cette organisation a {lockReasons.join(", ")}. Le changer
+          orphelinerait ces données — le <strong>nom</strong> et la <strong>formule</strong> restent
+          modifiables.
+        </p>
+      ) : null}
       <div className="flex gap-2">
         <Button type="submit" disabled={busy}>
           {busy ? "…" : submitLabel}
@@ -580,6 +673,8 @@ function OrganizationRow({ org, onChanged, onError }) {
           submitLabel="Enregistrer"
           busy={busy}
           onSubmit={save}
+          domainLocked={!!org.domain_locked}
+          lockReasons={org.domain_lock_reasons || []}
           onCancel={() => {
             setForm({ name: org.name, domain: org.domain, plan: org.plan });
             setEditing(false);
@@ -596,6 +691,11 @@ function OrganizationRow({ org, onChanged, onError }) {
         <p className="truncate text-xs text-muted">
           {org.domain} — {PLAN_LABELS[org.plan] || org.plan}
         </p>
+        {org.domain_locked ? (
+          <p className="mt-0.5 truncate text-[11px] text-muted">
+            Domaine verrouillé : {(org.domain_lock_reasons || []).join(", ")}.
+          </p>
+        ) : null}
       </div>
       <span
         className={`self-start rounded-full px-3 py-1 text-xs font-bold ${
@@ -693,16 +793,11 @@ function InviteAdmin({ org, onInvited, onError }) {
       )}
 
       {invitation ? (
-        <div className="mt-4 flex flex-col gap-1 rounded-input border border-line bg-cream px-3 py-2 text-xs text-ink">
-          <p>
-            Invitation <strong>en attente</strong> pour {invitation.email} (rôle admin).{" "}
-            {invitation.delivery?.status === "captured"
-              ? "Déposée dans la boîte de capture."
-              : `Envoi : ${invitation.delivery?.status || "inconnu"}.`}
-          </p>
-          <p className="break-all text-muted">
-            Lien (à transmettre) : {invitation.invitation_url}
-          </p>
+        <div className="mt-4 rounded-input border border-line bg-cream px-3 py-2 text-xs text-ink">
+          Invitation <strong>en attente</strong> pour {invitation.email} (rôle admin).{" "}
+          {invitation.delivery?.status === "captured"
+            ? "Déposée dans la boîte de capture."
+            : `Envoi : ${invitation.delivery?.status || "inconnu"}.`}
         </div>
       ) : null}
     </section>

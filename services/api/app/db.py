@@ -169,6 +169,31 @@ class PgRepo:
             (org_id,),
         )
 
+    def org_domain_dependencies(self, org_id: int, domain: str) -> dict:
+        """Compte les dépendances d'une organisation à son **domaine**.
+
+        Sert au verrouillage du domaine : tant qu'un site, des boîtes ou des
+        mesures historiques (événements de site ou hits GEO) sont rattachés au
+        domaine, le changer orphelinerait ces données. Renvoie
+        ``{"sites", "mailboxes", "measurements"}`` (entiers ≥ 0).
+        """
+        row = self._one(
+            """
+            SELECT
+              (SELECT COUNT(*) FROM sites WHERE org_id = %s)       AS sites,
+              (SELECT COUNT(*) FROM mailboxes WHERE org_id = %s)   AS mailboxes,
+              (SELECT COUNT(*) FROM site_events WHERE domain = %s) AS site_events,
+              (SELECT COUNT(*) FROM bot_hits WHERE domain = %s)    AS bot_hits
+            """,
+            (org_id, org_id, domain, domain),
+        ) or {}
+        return {
+            "sites": int(row.get("sites") or 0),
+            "mailboxes": int(row.get("mailboxes") or 0),
+            "measurements": int(row.get("site_events") or 0)
+            + int(row.get("bot_hits") or 0),
+        }
+
     def list_orgs_with_stats(self, days: int = 7) -> list[dict]:
         return self._query(
             """
