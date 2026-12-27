@@ -37,6 +37,14 @@ export default function AdminPage() {
   // le courant vient d'une sélection **abandonnée** et doit être ignorée.
   const accessRequest = useRef(0);
 
+  // Dernière organisation **sélectionnée**, tenue à jour à chaque rendu (jamais
+  // lue pendant le rendu). Les retours d'action asynchrones y comparent leur
+  // organisation d'origine : une action lancée pour A qui se termine après le
+  // passage à B ne doit toucher ni les accès, ni le chargement, ni les messages
+  // affichés pour B.
+  const selectedOrgRef = useRef(orgId);
+  selectedOrgRef.current = orgId;
+
   const loadAccess = useCallback(async (id) => {
     if (!id) {
       setAccess(null);
@@ -94,6 +102,21 @@ export default function AdminPage() {
   const flash = (message) => {
     setNotice(message);
     window.setTimeout(() => setNotice(""), 3000);
+  };
+
+  // Une action (sauvegarde de droits, changement de rôle, invitation) est lancée
+  // **pour une organisation**. Son retour ne s'applique que si cette organisation
+  // est encore celle affichée : sinon on laisse intacts les accès, le chargement
+  // et les messages de l'organisation désormais sélectionnée.
+  const stillShowing = (actionOrgId) => actionOrgId === selectedOrgRef.current;
+  const settle = (actionOrgId, message) => {
+    if (!stillShowing(actionOrgId)) return;
+    loadAccess(actionOrgId);
+    flash(message);
+  };
+  const scopedError = (actionOrgId) => (detail) => {
+    if (!stillShowing(actionOrgId)) return; // échec tardif d'une autre organisation
+    setError(detail || "");
   };
 
   return (
@@ -164,12 +187,10 @@ export default function AdminPage() {
 
           {selectedOrg ? (
             <InviteAdmin
+              key={selectedOrg.id}
               org={selectedOrg}
-              onInvited={() => {
-                loadAccess(orgId);
-                flash("Invitation envoyée.");
-              }}
-              onError={setError}
+              onInvited={() => settle(orgId, "Invitation envoyée.")}
+              onError={scopedError(orgId)}
             />
           ) : null}
 
@@ -224,11 +245,8 @@ export default function AdminPage() {
                       mailboxes={currentAccess.mailboxes}
                       catalog={currentAccess.catalog}
                       permissionLabels={currentAccess.permission_labels}
-                      onSaved={() => {
-                        loadAccess(orgId);
-                        flash("Accès enregistrés.");
-                      }}
-                      onError={setError}
+                      onSaved={() => settle(orgId, "Accès enregistrés.")}
+                      onError={scopedError(orgId)}
                     />
                   ))}
                   {currentAccess.users.length === 0 ? (
@@ -241,11 +259,8 @@ export default function AdminPage() {
                 key={orgId}
                 orgId={orgId}
                 mailboxes={currentAccess.mailboxes}
-                onCreated={() => {
-                  loadAccess(orgId);
-                  flash("Login créé.");
-                }}
-                onError={setError}
+                onCreated={() => settle(orgId, "Login créé.")}
+                onError={scopedError(orgId)}
               />
             </>
           ) : null}

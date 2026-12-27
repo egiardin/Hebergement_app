@@ -78,14 +78,6 @@ const ACCESS = {
   ],
 };
 
-function mockList(orgs) {
-  apiMock.get.mockImplementation((path) => {
-    if (path === "/admin/organizations") return Promise.resolve(orgs);
-    if (path === "/admin/organizations/1/access") return Promise.resolve(ACCESS);
-    return Promise.resolve(null);
-  });
-}
-
 // Accès de l'organisation B (org 2) : un seul login, aucune boîte — de quoi
 // distinguer sans ambiguïté les deux établissements.
 const ACCESS_B = {
@@ -107,6 +99,15 @@ const ACCESS_B = {
   ],
 };
 
+function mockList(orgs) {
+  apiMock.get.mockImplementation((path) => {
+    if (path === "/admin/organizations") return Promise.resolve(orgs);
+    if (path === "/admin/organizations/1/access") return Promise.resolve(ACCESS);
+    if (path === "/admin/organizations/2/access") return Promise.resolve(ACCESS_B);
+    return Promise.resolve(null);
+  });
+}
+
 /**
  * Met en attente **chaque** demande d'accès et rend la main sur l'ordre d'arrivée
  * des réponses : c'est la seule façon de rejouer une sélection A → B → A dont les
@@ -124,6 +125,21 @@ function deferAccess() {
     });
   });
   return pending;
+}
+
+/**
+ * Met en attente **chaque** appel de la méthode donnée (`put`/`post`) et rend la
+ * main sur le moment où il se termine : une action lancée **pour A** peut ainsi
+ * se terminer **après** le passage à B.
+ */
+function deferMethod(name) {
+  const calls = [];
+  apiMock[name].mockImplementation((path, body) => {
+    return new Promise((resolve, reject) => {
+      calls.push({ path, body, resolve, reject });
+    });
+  });
+  return calls;
 }
 
 const orgSelector = () => screen.getByRole("combobox", { name: "Organisation" });
@@ -334,5 +350,113 @@ describe("AdminPage — console Administration Pierre", () => {
     // La réponse de B, elle, s'affiche normalement.
     pending[2][0].resolve(ACCESS_B);
     expect(await screen.findByText("equipe@pierre-ai.fr")).toBeTruthy();
+  });
+
+  it("ignore le retour d'une sauvegarde de A terminée après le passage à B", async () => {
+    const saves = deferMethod("put");
+    render(<AdminPage />);
+    const loginsA = (await screen.findByText("Logins et accès")).closest("section");
+
+    // Sauvegarde lancée pour A : elle reste **en vol**.
+    fireEvent.click(within(loginsA).getByRole("checkbox", { name: "Lire les messages" }));
+    fireEvent.click(within(loginsA).getByRole("button", { name: "Enregistrer les droits" }));
+    await waitFor(() => expect(saves).toHaveLength(1));
+    expect(saves[0].path).toBe("/admin/users/40/access");
+
+    // On passe à B : ses accès se chargent normalement.
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    expect(await screen.findByText("equipe@pierre-ai.fr")).toBeTruthy();
+    const getCalls = apiMock.get.mock.calls.length;
+
+    // La sauvegarde de A se termine **alors que B est affiché**.
+    saves[0].resolve({ id: 40 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Ni rechargement de A, ni message : l'écran de B reste **intact**.
+    expect(apiMock.get.mock.calls.length).toBe(getCalls);
+    expect(screen.getByText("equipe@pierre-ai.fr")).toBeTruthy();
+    expect(screen.queryByText("membre@hotel-a.localhost")).toBeNull();
+    expect(screen.queryByText("Accès enregistrés.")).toBeNull();
+
+    // B reste **utilisable** : on peut enregistrer les droits de son membre.
+    const loginsB = screen.getByText("Logins et accès").closest("section");
+    fireEvent.click(within(loginsB).getByRole("button", { name: "Enregistrer les droits" }));
+    await waitFor(() => expect(saves).toHaveLength(2));
+    expect(saves[1].path).toBe("/admin/users/90/access");
+  });
+
+  it("ignore l'échec d'une sauvegarde de A terminée après le passage à B", async () => {
+    const saves = deferMethod("put");
+    render(<AdminPage />);
+    const loginsA = (await screen.findByText("Logins et accès")).closest("section");
+
+    fireEvent.click(within(loginsA).getByRole("button", { name: "Enregistrer les droits" }));
+    await waitFor(() => expect(saves).toHaveLength(1));
+
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    expect(await screen.findByText("equipe@pierre-ai.fr")).toBeTruthy();
+
+    // L'échec de A arrive alors que B est affiché : il ne doit **rien** salir.
+    saves[0].reject({ detail: "Enregistrement impossible pour A" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("Enregistrement impossible pour A")).toBeNull();
+    expect(screen.getByText("equipe@pierre-ai.fr")).toBeTruthy();
+  });
+
+  it("ignore un changement de rôle de A terminé après le passage à B", async () => {
+    const saves = deferMethod("put");
+    render(<AdminPage />);
+    const loginsA = (await screen.findByText("Logins et accès")).closest("section");
+
+    fireEvent.change(within(loginsA).getByRole("combobox", { name: "Rôle d'hôtel de Membre" }), {
+      target: { value: "admin" },
+    });
+    await waitFor(() => expect(saves).toHaveLength(1));
+    expect(saves[0].path).toBe("/admin/users/40/org-role");
+
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    expect(await screen.findByText("equipe@pierre-ai.fr")).toBeTruthy();
+
+    saves[0].resolve({ id: 40 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("Accès enregistrés.")).toBeNull();
+    expect(screen.getByText("equipe@pierre-ai.fr")).toBeTruthy();
+  });
+
+  it("ignore une invitation lancée pour A terminée après le passage à B", async () => {
+    const invites = deferMethod("post");
+    render(<AdminPage />);
+    await screen.findByText("Organisations");
+
+    const sectionA = (await screen.findByText("Inviter le premier admin de Hôtel A")).closest(
+      "section"
+    );
+    fireEvent.change(screen.getByPlaceholderText("direction@hotel-a.localhost"), {
+      target: { value: "patron@hotel-a.localhost" },
+    });
+    fireEvent.click(within(sectionA).getByRole("button", { name: /Envoyer l'invitation/ }));
+    await waitFor(() => expect(invites).toHaveLength(1));
+    expect(invites[0].path).toBe("/admin/organizations/1/invitations");
+
+    // On passe à B : la section d'invitation devient celle de Pierre.
+    fireEvent.change(orgSelector(), { target: { value: "2" } });
+    expect(await screen.findByText("Inviter le premier admin de Pierre")).toBeTruthy();
+
+    // L'invitation de A se termine : rien ne doit s'afficher sous B.
+    invites[0].resolve({
+      id: 7,
+      email: "patron@hotel-a.localhost",
+      org_role: "admin",
+      state: "pending",
+      delivery: { status: "captured", channel: "outbox" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("Invitation envoyée.")).toBeNull();
+    const sectionB = screen.getByText("Inviter le premier admin de Pierre").closest("section");
+    expect(within(sectionB).queryByText(/patron@hotel-a.localhost/)).toBeNull();
+    expect(within(sectionB).queryByText(/Déposée dans la boîte de capture/)).toBeNull();
   });
 });
