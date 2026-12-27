@@ -775,30 +775,52 @@ function SourcesCard({ card, period, onRetry }) {
   return (
     <div className="flex flex-1 flex-col">
       <ul className="flex flex-col gap-3">
-        {channels.map((row) => (
-          <li key={row.channel} className="flex flex-col gap-1">
-            <div className="flex items-baseline justify-between gap-3">
-              <span className="min-w-0 truncate text-sm font-bold text-ink" title={row.label}>
-                {row.label}
-              </span>
-              <span className="flex-none text-sm font-bold text-ink">
-                {numberFmt.format(row.sessions)}
-                <span className="ml-2 text-xs font-normal text-muted">
+        {channels.map((row) =>
+          row.channel === "ai" ? (
+            // Ligne IA : une visite issue d'une IA compte une fois, puis une fois
+            // par type d'action (Réserver / Appeler), détail fourni par l'API.
+            <li key={row.channel} className="flex flex-col gap-1">
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="min-w-0 text-sm font-bold text-ink">
+                  {numberFmt.format(row.sessions)}{" "}
+                  {row.sessions === 1 ? "visite issue" : "visites issues"} d'une IA ·{" "}
+                  {numberFmt.format(row.action_sessions)} avec action
+                </span>
+                <span className="flex-none text-xs font-normal text-muted">
                   {percent(row.share)}
                 </span>
-              </span>
-            </div>
-            <Bar width={Math.max(3, barWidth(row.sessions, card.total_sessions))} />
-            {row.action_sessions > 0 ? (
+              </div>
+              <Bar width={Math.max(3, barWidth(row.sessions, card.total_sessions))} />
               <span className="text-xs text-muted">
-                {numberFmt.format(row.action_sessions)} avec action
-                {row.paid_sessions > 0
-                  ? ` · dont ${numberFmt.format(row.paid_sessions)} payantes`
-                  : ""}
+                Réserver {numberFmt.format(row.actions_by_type?.book ?? 0)} · Appeler{" "}
+                {numberFmt.format(row.actions_by_type?.call ?? 0)}
               </span>
-            ) : null}
-          </li>
-        ))}
+            </li>
+          ) : (
+            <li key={row.channel} className="flex flex-col gap-1">
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="min-w-0 truncate text-sm font-bold text-ink" title={row.label}>
+                  {row.label}
+                </span>
+                <span className="flex-none text-sm font-bold text-ink">
+                  {numberFmt.format(row.sessions)}
+                  <span className="ml-2 text-xs font-normal text-muted">
+                    {percent(row.share)}
+                  </span>
+                </span>
+              </div>
+              <Bar width={Math.max(3, barWidth(row.sessions, card.total_sessions))} />
+              {row.action_sessions > 0 ? (
+                <span className="text-xs text-muted">
+                  {numberFmt.format(row.action_sessions)} avec action
+                  {row.paid_sessions > 0
+                    ? ` · dont ${numberFmt.format(row.paid_sessions)} payantes`
+                    : ""}
+                </span>
+              ) : null}
+            </li>
+          )
+        )}
       </ul>
       <p className="mt-3 text-[11px] text-muted">
         Une seule source par visite. Total : {numberFmt.format(card.total_sessions)} visites.
