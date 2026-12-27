@@ -11,14 +11,15 @@ de passe** à l'activation, et l'opérateur ne voit que le **statut d'envoi**
 (jamais le jeton ni le lien). Les rôles, permissions par module et boîtes d'un
 membre se règlent sur le compte déjà créé (`/access`, `/org-role`).
 """
+from cryptography.fernet import Fernet
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import access
 from ..db import PgRepo
-from ..deps import get_repo, require_admin
+from ..deps import get_mail_cipher, get_provisioner, get_repo, require_admin
 from ..security import create_access_token, impersonation_expires_minutes
-from ..services import organizations
+from ..services import mailboxes, organizations
 
 router = APIRouter()
 
@@ -65,11 +66,40 @@ class AdminInvite(BaseModel):
     full_name: str = ""
 
 
+class NewMailbox(BaseModel):
+    """Création d'une boîte : **partie locale** seule (le domaine est côté serveur)."""
+
+    local_part: str
+    display_name: str = ""
+
+
+class MailboxDelete(BaseModel):
+    confirm: bool = False
+
+
+class MailboxQuotaUpdate(BaseModel):
+    quota: int | None = None
+
+
 def _service(call):
     """Traduit une erreur métier du service en réponse HTTP explicite."""
     try:
         return call()
     except organizations.OrganizationError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+def _mailbox_service(call):
+    try:
+        return call()
+    except mailboxes.MailboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+async def _mailbox_service_async(call):
+    try:
+        return await call()
+    except mailboxes.MailboxError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
@@ -383,3 +413,111 @@ def set_org_role(
         "org_id": result["org_id"],
         "org_role": result["org_role"],
     }
+
+
+# --- Boîtes mail d'une organisation (console Pierre) ----------------------
+# Pierre gère les boîtes de **toute** organisation, crée **au-delà** du quota
+# (capacité `platform`) et est le **seul** à régler ce quota. Le domaine autorisé
+# est résolu côté serveur : le formulaire ne fournit que la partie locale.
+
+
+@router.get("/organizations/{org_id}/mailboxes")
+def list_org_mailboxes(
+    org_id: int,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Boîtes d'une organisation, leur **état** et l'**usage** « n sur quota »."""
+    return _mailbox_service(lambda: mailboxes.list_mailboxes(repo, user, org_id))
+
+
+@router.post("/organizations/{org_id}/mailboxes", status_code=201)
+async def create_org_mailbox(
+    org_id: int,
+    body: NewMailbox,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+    cipher: Fernet = Depends(get_mail_cipher),
+):
+    """Crée une boîte dans une organisation (réservation atomique + provisionnement).
+
+    L'adresse est construite **côté serveur** à partir de la partie locale et du
+    domaine de l'organisation. Pierre n'est **jamais** borné par le quota ; la
+    boîte compte toutefois dans l'usage. `409` si l'adresse est prise, `502` si
+    Stalwart échoue (état explicite et reprenable).
+    """
+    return await _mailbox_service_async(
+        lambda: mailboxes.create_mailbox(
+            repo,
+            provisioner,
+            cipher,
+            user,
+            org_id,
+            local_part=body.local_part,
+            display_name=body.display_name,
+        )
+    )
+
+
+@router.post("/organizations/{org_id}/mailboxes/{mailbox_id}/suspend")
+async def suspend_org_mailbox(
+    org_id: int,
+    mailbox_id: int,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+):
+    """Suspend une boîte : accès et envois bloqués, messages/rattachements conservés."""
+    return await _mailbox_service_async(
+        lambda: mailboxes.suspend_mailbox(repo, provisioner, user, mailbox_id, org_id=org_id)
+    )
+
+
+@router.post("/organizations/{org_id}/mailboxes/{mailbox_id}/reactivate")
+async def reactivate_org_mailbox(
+    org_id: int,
+    mailbox_id: int,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+    cipher: Fernet = Depends(get_mail_cipher),
+):
+    """Réactive une boîte suspendue avec un **mot de passe neuf**."""
+    return await _mailbox_service_async(
+        lambda: mailboxes.reactivate_mailbox(
+            repo, provisioner, cipher, user, mailbox_id, org_id=org_id
+        )
+    )
+
+
+@router.post("/organizations/{org_id}/mailboxes/{mailbox_id}/delete")
+async def delete_org_mailbox(
+    org_id: int,
+    mailbox_id: int,
+    body: MailboxDelete,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+):
+    """Supprime **définitivement** une boîte après **confirmation explicite** (`confirm`)."""
+    return await _mailbox_service_async(
+        lambda: mailboxes.delete_mailbox(
+            repo, provisioner, user, mailbox_id, confirm=body.confirm, org_id=org_id
+        )
+    )
+
+
+@router.put("/organizations/{org_id}/mailbox-quota")
+def set_org_mailbox_quota(
+    org_id: int,
+    body: MailboxQuotaUpdate,
+    user: dict = Depends(require_admin),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Règle le **nombre maximal de boîtes** d'une organisation (Pierre seul).
+
+    `quota = null` referme le libre-service ; abaisser le quota sous l'usage
+    courant ne touche pas les boîtes existantes.
+    """
+    return _mailbox_service(lambda: mailboxes.set_quota(repo, user, org_id, body.quota))

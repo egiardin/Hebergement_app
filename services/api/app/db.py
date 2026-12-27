@@ -5,7 +5,7 @@ Le routeur ne parle jamais directement à psycopg2 : il appelle les méthodes de
 """
 import json
 from datetime import date, datetime, timezone
-from typing import Optional
+from typing import Mapping, Optional
 
 import psycopg2
 import psycopg2.extras
@@ -41,6 +41,30 @@ class OrgArchived(Exception):
     annulée : aucun jeton n'est consommé, aucune invitation ni aucun compte n'est
     écrit. Les appelants la traduisent en **409**.
     """
+
+
+class MailboxConflict(Exception):
+    """L'**adresse** visée est déjà utilisée par une autre boîte.
+
+    Levée par `PgRepo.reserve_mailbox` quand l'`INSERT` se heurte à la contrainte
+    `UNIQUE` de `mailboxes.address` — y compris lors de deux créations
+    concurrentes pour la même adresse. Le routeur la traduit en **409**.
+    """
+
+
+class QuotaExceeded(Exception):
+    """La **place** demandée dépasse le quota de l'organisation.
+
+    Levée dans la transaction de réservation quand l'usage atteint le quota, ou
+    quand le quota n'est **pas réglé** (`quota is None` : libre-service fermé).
+    Le routeur la traduit en **409** avec un motif lisible (`reason`).
+    """
+
+    def __init__(self, reason: str, quota: Optional[int], used: int):
+        super().__init__(reason)
+        self.reason = reason
+        self.quota = quota
+        self.used = used
 
 
 def get_connection():
@@ -136,9 +160,15 @@ class PgRepo:
         )
 
     def list_org_mailboxes(self, org_id: int) -> list[dict]:
+        """Boîtes d'une organisation, avec leur **état** (migration 006).
+
+        Renvoie `id`, `address`, `display_name` et `state` : l'attribution de
+        droits ne se fait que sur des boîtes de l'organisation, tandis que
+        l'écran de gestion affiche l'état (active/suspendue) de chacune.
+        """
         return self._query(
             """
-            SELECT id, address, display_name
+            SELECT id, address, display_name, state
               FROM mailboxes
              WHERE org_id = %s
              ORDER BY is_default DESC, id
@@ -176,7 +206,7 @@ class PgRepo:
     # --- Organisations / Admin --------------------------------------------
     def get_org(self, org_id: int) -> Optional[dict]:
         return self._one(
-            "SELECT id, name, domain, plan, status, archived_at "
+            "SELECT id, name, domain, plan, status, archived_at, mailbox_quota "
             "FROM organizations WHERE id = %s",
             (org_id,),
         )
@@ -233,6 +263,7 @@ class PgRepo:
         return self._query(
             """
             SELECT o.id, o.name, o.domain, o.plan, o.status, o.archived_at,
+                   o.mailbox_quota,
                    (SELECT COUNT(*) FROM mailboxes m WHERE m.org_id = o.id) AS mailbox_count,
                    (SELECT COUNT(*) FROM bot_hits b
                      WHERE b.domain = o.domain
@@ -364,6 +395,228 @@ class PgRepo:
                 ),
             )
             return org
+
+    # --- Boîtes mail : gestion (migration 006) ---------------------------
+    # L'**usage** d'une organisation est le nombre de ses lignes `mailboxes`,
+    # tous états confondus : une boîte suspendue **occupe** une place, une
+    # création en cours en **réserve** une, une suppression (destruction de la
+    # ligne) en **libère** une.
+    def count_org_mailboxes(self, org_id: int) -> int:
+        row = self._one("SELECT COUNT(*) AS n FROM mailboxes WHERE org_id = %s", (org_id,))
+        return int((row or {}).get("n") or 0)
+
+    def get_mailbox(self, mailbox_id: int) -> Optional[dict]:
+        return self._one(
+            """
+            SELECT id, org_id, address, display_name, state,
+                   created_at, provisioned_at, suspended_at, last_error
+              FROM mailboxes
+             WHERE id = %s
+            """,
+            (mailbox_id,),
+        )
+
+    def get_mailbox_by_address(self, address: str) -> Optional[dict]:
+        """Boîte portant une adresse (unicité globale), tous états confondus."""
+        return self._one(
+            "SELECT id, org_id, address, display_name, state FROM mailboxes WHERE address = %s",
+            (address,),
+        )
+
+    def reserve_mailbox(
+        self,
+        org_id: int,
+        address: str,
+        display_name: str,
+        *,
+        capacity: str,
+        actor_user_id: Optional[int] = None,
+    ) -> int:
+        """Réserve **atomiquement** une place et crée la ligne `provisioning`.
+
+        Le verrou `SELECT … FOR UPDATE` sur l'organisation sérialise les
+        réservations concurrentes : pour la **dernière** place, deux créations
+        simultanées donnent **une seule** réussite (la seconde, une fois le
+        verrou obtenu, relit l'usage et constate le quota atteint → 409).
+
+        ``capacity`` vaut ``"platform"`` (admin Pierre : **jamais** borné) ou
+        ``"hotel"`` (borné au quota ; `quota is None` ⇒ libre-service **fermé**).
+        Un domaine déjà pris lève `MailboxConflict` (contrainte `UNIQUE`), une
+        organisation archivée lève `OrgArchived`, un dépassement lève
+        `QuotaExceeded` — la transaction est alors annulée : aucune ligne créée.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "SELECT status, mailbox_quota FROM organizations WHERE id = %s FOR UPDATE",
+                (org_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(org_id)
+            status = (row["status"] if isinstance(row, Mapping) else row[0]) or "active"
+            if status == "archived":
+                raise OrgArchived(org_id)
+            quota = row["mailbox_quota"] if isinstance(row, Mapping) else row[1]
+            cur.execute("SELECT id FROM mailboxes WHERE address = %s", (address,))
+            if cur.fetchone() is not None:
+                raise MailboxConflict(address)
+            cur.execute("SELECT COUNT(*) AS n FROM mailboxes WHERE org_id = %s", (org_id,))
+            used = int(cur.fetchone()["n"])
+            if capacity != "platform":
+                if quota is None:
+                    raise QuotaExceeded("self_service_closed", quota, used)
+                if used >= int(quota):
+                    raise QuotaExceeded("quota_reached", quota, used)
+            cur.execute(
+                """
+                INSERT INTO mailboxes
+                    (org_id, address, display_name, stalwart_principal,
+                     credentials_encrypted, state)
+                VALUES (%s, %s, %s, %s, '', 'provisioning')
+                RETURNING id
+                """,
+                (org_id, address, display_name, address),
+            )
+            mailbox_id = int(cur.fetchone()["id"])
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'mailbox_reserved', %s::jsonb)
+                """,
+                (org_id, actor_user_id, json.dumps({"address": address})),
+            )
+            return mailbox_id
+
+    def set_mailbox_provisioned(
+        self, mailbox_id: int, *, credentials_encrypted: str
+    ) -> Optional[dict]:
+        """Confirme une boîte réservée : `active` + identifiants chiffrés.
+
+        Idempotent vis-à-vis d'une relance (`provisioning` **ou** `failed`) : une
+        seconde réussite ne duplique pas la boîte, elle réaffirme simplement son
+        état actif.
+        """
+        return self._write_mailbox(
+            """
+            UPDATE mailboxes
+               SET state = 'active',
+                   credentials_encrypted = %s,
+                   provisioned_at = NOW(),
+                   suspended_at = NULL,
+                   last_error = NULL
+             WHERE id = %s AND state IN ('provisioning', 'failed')
+            RETURNING id, org_id, address, display_name, state,
+                      created_at, provisioned_at, suspended_at, last_error
+            """,
+            (credentials_encrypted, mailbox_id),
+        )
+
+    def set_mailbox_state(
+        self,
+        mailbox_id: int,
+        state: str,
+        *,
+        last_error: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Change l'**état** d'une boîte (suspension, échec, réactivation).
+
+        `suspended_at` est daté à la suspension et effacé à la réactivation.
+        Aucune donnée (messages, brouillons, rattachements) n'est touchée : seule
+        la colonne d'état change.
+        """
+        return self._write_mailbox(
+            """
+            UPDATE mailboxes
+               SET state = %s,
+                   suspended_at = CASE
+                       WHEN %s = 'suspended' THEN COALESCE(suspended_at, NOW())
+                       WHEN %s = 'active' THEN NULL
+                       ELSE suspended_at END,
+                   last_error = %s
+             WHERE id = %s
+            RETURNING id, org_id, address, display_name, state,
+                      created_at, provisioned_at, suspended_at, last_error
+            """,
+            (state, state, state, last_error, mailbox_id),
+        )
+
+    def set_mailbox_credentials(self, mailbox_id: int, *, credentials_encrypted: str) -> None:
+        """Réécrit les identifiants chiffrés (réactivation : mot de passe neuf)."""
+        with self.conn, self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE mailboxes SET credentials_encrypted = %s WHERE id = %s",
+                (credentials_encrypted, mailbox_id),
+            )
+
+    def delete_mailbox(self, mailbox_id: int, *, actor_user_id: Optional[int] = None) -> Optional[dict]:
+        """**Supprime** la boîte (destruction) et **nettoie ses rattachements**.
+
+        La place est libérée au retour de cette transaction. Les rattachements
+        (`user_mailboxes`) sont retirés dans la **même** transaction que la ligne
+        pour ne laisser aucune référence orpheline.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "DELETE FROM mailboxes WHERE id = %s "
+                "RETURNING id, org_id, address, display_name",
+                (mailbox_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            removed = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'mailbox_deleted', %s::jsonb)
+                """,
+                (removed["org_id"], actor_user_id, json.dumps({"address": removed["address"]})),
+            )
+            return removed
+
+    def set_org_mailbox_quota(
+        self, org_id: int, quota: Optional[int], *, actor_user_id: Optional[int] = None
+    ) -> dict:
+        """Règle le **nombre maximal de boîtes** d'une organisation (Pierre seul).
+
+        Journalise l'acte (`mailbox_quota_updated`). Abaisser le quota **sous**
+        l'usage courant ne touche pas les boîtes existantes : seules les
+        nouvelles créations en libre-service sont bloquées.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "SELECT id FROM organizations WHERE id = %s FOR UPDATE", (org_id,)
+            )
+            if cur.fetchone() is None:
+                raise KeyError(org_id)
+            cur.execute(
+                "UPDATE organizations SET mailbox_quota = %s WHERE id = %s "
+                "RETURNING id, name, domain, plan, status, archived_at, mailbox_quota",
+                (quota, org_id),
+            )
+            org = dict(cur.fetchone())
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'mailbox_quota_updated', %s::jsonb)
+                """,
+                (org_id, actor_user_id, json.dumps({"quota": quota})),
+            )
+            return org
+
+    def _write_mailbox(self, sql: str, params: tuple) -> Optional[dict]:
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(sql, params)
+            row = cur.fetchone()
+            return dict(row) if row else None
 
     # --- Analytics GEO -----------------------------------------------------
     def analytics_summary(self, domain: str, days: int) -> dict:

@@ -460,3 +460,121 @@ describe("AdminPage — console Administration Pierre", () => {
     expect(within(sectionB).queryByText(/Déposée dans la boîte de capture/)).toBeNull();
   });
 });
+
+/**
+ * Gestion des boîtes mail depuis la console Pierre (lot `feat/organization-mailboxes`).
+ *
+ * Pierre voit l'**usage** « n sur q » et l'**état** de chaque boîte, crée
+ * au-delà du quota (capacité `platform`), **règle le quota** (lui seul) et
+ * supprime après **confirmation explicite**. Les routes portent l'organisation.
+ */
+const BOXES = {
+  organization: { id: 1, name: "Hôtel A", domain: "hotel-a.localhost" },
+  mailbox_domain: "hotel-a.localhost",
+  mailboxes: [
+    { id: 1, address: "contact@hotel-a.localhost", display_name: "Réception", state: "active" },
+    { id: 2, address: "resa@hotel-a.localhost", display_name: "", state: "suspended" },
+  ],
+  usage: { used: 2, quota: 5 },
+  capacity: "platform",
+};
+
+/** Réponses de la console : organisations, accès, puis boîtes de l'organisation 1. */
+function mockWithBoxes(boxes = BOXES) {
+  apiMock.get.mockImplementation((path) => {
+    if (path === "/admin/organizations") return Promise.resolve(ORGS);
+    if (path === "/admin/organizations/1/access") return Promise.resolve(ACCESS);
+    if (path === "/admin/organizations/2/access") return Promise.resolve(ACCESS_B);
+    if (path === "/admin/organizations/1/mailboxes") return Promise.resolve(boxes);
+    if (path === "/admin/organizations/2/mailboxes") {
+      return Promise.resolve({
+        ...boxes,
+        organization: { id: 2, name: "Pierre", domain: "pierre-ai.fr" },
+        mailboxes: [],
+        usage: { used: 0, quota: null },
+      });
+    }
+    return Promise.resolve(null);
+  });
+}
+
+describe("AdminPage — boîtes mail de l'organisation sélectionnée", () => {
+  it("affiche l'usage, l'état et la capacité plateforme", async () => {
+    mockWithBoxes();
+
+    render(<AdminPage />);
+
+    expect(await screen.findByText("2 sur 5")).toBeTruthy();
+    expect(screen.getByText("Suspendue")).toBeTruthy();
+    expect(screen.getByText(/peux créer/)).toBeTruthy();
+  });
+
+  it("affiche « libre-service fermé » quand le quota n'est pas réglé", async () => {
+    mockWithBoxes({ ...BOXES, usage: { used: 0, quota: null } });
+
+    render(<AdminPage />);
+
+    expect(await screen.findByText(/libre-service fermé/)).toBeTruthy();
+  });
+
+  it("crée une boîte dans l'organisation sélectionnée (partie locale seule)", async () => {
+    mockWithBoxes();
+    apiMock.post.mockResolvedValue({ id: 3, address: "compta@hotel-a.localhost" });
+
+    render(<AdminPage />);
+
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "compta" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/admin/organizations/1/mailboxes", {
+        local_part: "compta",
+        display_name: "",
+      })
+    );
+  });
+
+  it("règle le nombre maximal de boîtes de l'organisation", async () => {
+    mockWithBoxes();
+    apiMock.put.mockResolvedValue({ org_id: 1, mailbox_quota: 8 });
+
+    render(<AdminPage />);
+
+    fireEvent.change(await screen.findByPlaceholderText("Vide = libre-service fermé"), {
+      target: { value: "8" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Enregistrer le quota/ }));
+
+    await waitFor(() =>
+      expect(apiMock.put).toHaveBeenCalledWith("/admin/organizations/1/mailbox-quota", {
+        quota: 8,
+      })
+    );
+  });
+
+  it("exige une confirmation explicite avant la suppression définitive", async () => {
+    mockWithBoxes();
+    apiMock.post.mockResolvedValue({});
+
+    render(<AdminPage />);
+
+    const deletes = await screen.findAllByRole("button", { name: "Supprimer" });
+    fireEvent.click(deletes[0]);
+
+    expect(
+      await screen.findByText(/Supprimer définitivement contact@hotel-a.localhost/)
+    ).toBeTruthy();
+    expect(screen.getByText(/irréversible/)).toBeTruthy();
+    expect(apiMock.post).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirmer la suppression" }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/admin/organizations/1/mailboxes/1/delete", {
+        confirm: true,
+      })
+    );
+  });
+});

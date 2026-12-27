@@ -268,7 +268,7 @@ class MailRepository:
                 """
                 SELECT id, address, display_name, color_tag, signature_html,
                        signature_photo_file_id,
-                       stalwart_principal, credentials_encrypted, is_default
+                       stalwart_principal, credentials_encrypted, is_default, state
                   FROM mailboxes
                  WHERE org_id = %s
                  ORDER BY is_default DESC, id
@@ -276,6 +276,11 @@ class MailRepository:
                 (self.org_id,),
             )
             rows = [dict(row) for row in cursor.fetchall()]
+        # Seules les boîtes **actives** sont consultables et expéditrices : une
+        # boîte suspendue (ou en cours de provisionnement, ou en échec) disparaît
+        # de la messagerie, y compris pour une session déjà ouverte. Ses messages,
+        # brouillons et rattachements restent en place — rien n'est supprimé.
+        rows = [row for row in rows if (row.get("state") or "active") == "active"]
         if self.user_id is None:
             # Appel technique : accès borné à l'organisation, non filtré par personne.
             return rows
@@ -294,11 +299,28 @@ class MailRepository:
             )
             return {row[0] for row in cursor.fetchall()}
 
+    def mailbox_state(self, mailbox_id: int) -> str | None:
+        """État d'une boîte **dans l'organisation** (`None` si hors périmètre)."""
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                "SELECT state FROM mailboxes WHERE id = %s AND org_id = %s",
+                (mailbox_id, self.org_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return row["state"] if isinstance(row, Mapping) else row[0]
+
     def is_visible(self, mailbox_id: int) -> bool:
-        """La boîte est visible par ce login (mêmes règles que `list`)."""
-        if self.user_id is None:
-            return True
-        return mailbox_id in self.granted_mailbox_ids()
+        """La boîte est visible par ce login (mêmes règles que `list`).
+
+        Une boîte **non active** (suspendue, en cours de provisionnement ou en
+        échec) cesse d'être visible : la revalidation d'un flux déjà ouvert
+        (`mailbox_visible`) coupe alors la consultation et les envois.
+        """
+        if self.user_id is not None and mailbox_id not in self.granted_mailbox_ids():
+            return False
+        return self.mailbox_state(mailbox_id) == "active"
 
     def session_revoked(self) -> bool:
         """Revalide l'accès **avant d'émettre** sur un flux déjà ouvert.

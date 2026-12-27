@@ -13,6 +13,7 @@ complet même en fonctionnement normal et doit être retiré en production.
 
 from __future__ import annotations
 
+import secrets
 from typing import Any
 
 from .jmap_client import CORE, JMAP_ID, JMAPClient, JMAPError
@@ -271,6 +272,37 @@ class StalwartAdmin(JMAPClient):
             f"x:{MTA_OUTBOUND_STRATEGY}/set",
             update={strategy["id"]: {"route": route_expression}},
         )
+
+    async def suspend_account(self, address: str) -> bool:
+        """Coupe les **accès directs** d'un compte **sans le supprimer**.
+
+        La boîte (messages, dossiers, brouillons) et le compte Stalwart sont
+        conservés : on remplace simplement le secret d'authentification par une
+        valeur aléatoire **inconnue de tous**, ce qui rend toute connexion (JMAP,
+        IMAP, SMTP de soumission) impossible. Stalwart 1.2.4 n'expose pas de champ
+        « désactivé » sur `User` : la révocation du secret est l'opération de
+        suspension **supportée** par cette version.
+
+        L'état de boîte fait foi dans **la base Pierre** (`mailboxes.state`) ; ce
+        geste n'est que la partie Stalwart. Renvoie `True` si un compte existait.
+        """
+        account = (await self.accounts()).get(address)
+        if account is None:
+            return False
+        await self.set_password(account["id"], secrets.token_urlsafe(32))
+        return True
+
+    async def reactivate_account(self, address: str, password: str) -> bool:
+        """Rend un compte suspendu de nouveau utilisable avec un **mot de passe neuf**.
+
+        La suspension a révoqué l'ancien secret : la réactivation en pose un
+        nouveau, chiffré côté application. Renvoie `True` si un compte existait.
+        """
+        account = (await self.accounts()).get(address)
+        if account is None:
+            return False
+        await self.set_password(account["id"], password)
+        return True
 
     async def remove_account(self, address: str) -> bool:
         account = (await self.accounts()).get(address)

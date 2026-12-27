@@ -16,13 +16,20 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from cryptography.fernet import Fernet
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import access, mailer, validation
 from ..db import InvitationConflict, OrgArchived, PgRepo
-from ..deps import get_repo, hotel_scope, require_hotel_manage
-from ..services import organizations
+from ..deps import (
+    get_mail_cipher,
+    get_provisioner,
+    get_repo,
+    hotel_scope,
+    require_hotel_manage,
+)
+from ..services import mailboxes, organizations
 
 router = APIRouter()
 
@@ -39,6 +46,17 @@ class InvitationCreate(BaseModel):
 class AccessUpdate(BaseModel):
     permissions: list[str] = Field(default_factory=list)
     mailbox_ids: list[int] = Field(default_factory=list)
+
+
+class NewMailbox(BaseModel):
+    """Création d'une boîte : **partie locale** seule (le domaine est côté serveur)."""
+
+    local_part: str
+    display_name: str = ""
+
+
+class MailboxDelete(BaseModel):
+    confirm: bool = False
 
 
 # --- Helpers ---------------------------------------------------------------
@@ -365,3 +383,110 @@ def enable_member(
     _member(repo, scope, user_id)
     result = repo.set_user_status(user_id, access.STATUS_ACTIVE, actor_user_id=actor["id"])
     return {"id": user_id, "status": result["status"]}
+
+
+# --- Boîtes mail de l'hôtel -----------------------------------------------
+# L'admin d'établissement (ou une **session d'assistance**) gère les boîtes de
+# **sa** propre organisation, sur **son** domaine. La création est bornée au quota
+# (`409` si atteint ou libre-service fermé). Le domaine autorisé est résolu côté
+# serveur : le formulaire ne fournit que la partie locale.
+
+
+def _mailbox_service(call):
+    try:
+        return call()
+    except mailboxes.MailboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+async def _mailbox_service_async(call):
+    try:
+        return await call()
+    except mailboxes.MailboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@router.get("/mailboxes")
+def list_hotel_mailboxes(
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Boîtes de l'hôtel, leur **état** et l'**usage** « n sur quota »."""
+    scope = hotel_scope(actor, org_id)
+    return _mailbox_service(lambda: mailboxes.list_mailboxes(repo, actor, scope))
+
+
+@router.post("/mailboxes", status_code=201)
+async def create_hotel_mailbox(
+    body: NewMailbox,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+    cipher: Fernet = Depends(get_mail_cipher),
+):
+    """Crée une boîte sur le domaine de l'hôtel — **409 au quota atteint**."""
+    scope = hotel_scope(actor, org_id)
+    return await _mailbox_service_async(
+        lambda: mailboxes.create_mailbox(
+            repo,
+            provisioner,
+            cipher,
+            actor,
+            scope,
+            local_part=body.local_part,
+            display_name=body.display_name,
+        )
+    )
+
+
+@router.post("/mailboxes/{mailbox_id}/suspend")
+async def suspend_hotel_mailbox(
+    mailbox_id: int,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+):
+    """Suspend une boîte de l'hôtel : accès et envois bloqués, données conservées."""
+    scope = hotel_scope(actor, org_id)
+    return await _mailbox_service_async(
+        lambda: mailboxes.suspend_mailbox(repo, provisioner, actor, mailbox_id, org_id=scope)
+    )
+
+
+@router.post("/mailboxes/{mailbox_id}/reactivate")
+async def reactivate_hotel_mailbox(
+    mailbox_id: int,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+    cipher: Fernet = Depends(get_mail_cipher),
+):
+    """Réactive une boîte suspendue avec un **mot de passe neuf**."""
+    scope = hotel_scope(actor, org_id)
+    return await _mailbox_service_async(
+        lambda: mailboxes.reactivate_mailbox(
+            repo, provisioner, cipher, actor, mailbox_id, org_id=scope
+        )
+    )
+
+
+@router.post("/mailboxes/{mailbox_id}/delete")
+async def delete_hotel_mailbox(
+    mailbox_id: int,
+    body: MailboxDelete,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+    provisioner=Depends(get_provisioner),
+):
+    """Supprime **définitivement** une boîte après **confirmation explicite** (`confirm`)."""
+    scope = hotel_scope(actor, org_id)
+    return await _mailbox_service_async(
+        lambda: mailboxes.delete_mailbox(
+            repo, provisioner, actor, mailbox_id, confirm=body.confirm, org_id=scope
+        )
+    )

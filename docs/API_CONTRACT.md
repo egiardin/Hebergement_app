@@ -132,6 +132,42 @@ Pierre est modélisée comme une **organisation ordinaire** (création, modifica
 - `PUT /api/admin/users/{user_id}/mailboxes` -> remplace les adresses autorisées d'un compte. Corps : `{ "mailbox_ids": [int] }`. **Liste vide = zéro boîte.** Réponses : `200` `{ "id", "mailbox_ids" }`, `404` compte inconnu, `422` adresse hors organisation.
 - `PUT /api/admin/users/{user_id}/org-role` -> **désigne ou retire** un administrateur d'hôtel (`org_role`). Corps : `{ "org_role": "admin|member" }`. Réponses : `200` `{ "id", "email", "org_id", "org_role" }`, `404` compte inconnu, `422` rôle invalide, **409** si l'on retire le rôle au **dernier** administrateur de l'hôtel (protection contre la suppression du dernier admin).
 
+### Boîtes mail d'une organisation (console Pierre)
+
+Gestion des boîtes d'une organisation par l'**admin Pierre** : il agit sur **toute** organisation, **crée au-delà du quota** (capacité `platform` : jamais borné) et est le **seul** à régler le quota. Chaque boîte qu'il crée **compte** dans l'usage. Le domaine autorisé est **résolu côté serveur** depuis l'organisation : le formulaire ne fournit que la **partie locale** (jamais un domaine). Toute opération est journalisée (`access_audit` : `mailbox_created`/`mailbox_suspended`/`mailbox_reactivated`/`mailbox_deleted`, acteur + organisation + adresse).
+
+- `GET /api/admin/organizations/{org_id}/mailboxes` -> boîtes, **états** et **usage**.
+  - Réponse 200 : `{ "organization": { "id", "name", "domain" }, "mailbox_domain": string, "mailboxes": [{ "id", "org_id", "address", "display_name", "state", "created_at", "provisioned_at", "suspended_at", "last_error" }], "usage": { "used": int, "quota": int|null }, "capacity": "platform" }`.
+  - `mailbox_domain` est le domaine **autorisé** (celui de l'organisation) ; l'interface l'affiche comme suffixe fixe `@<domaine>` à côté de la partie locale.
+  - `usage.used` compte **toutes** les boîtes de l'organisation (**tous états confondus**) ; `usage.quota` à `null` = **libre-service fermé**. `capacity: "platform"` : la création n'est **pas** bornée.
+  - Erreurs : `404` organisation introuvable ; `403` appelant sans droit.
+- `POST /api/admin/organizations/{org_id}/mailboxes` -> **crée une boîte** (réservation **atomique** de la place + provisionnement Stalwart).
+  - Corps : `{ "local_part": string, "display_name": string? }`. L'adresse est construite côté serveur (`<local_part>@<domaine de l'organisation>`).
+  - Réponse `201` : vue d'une boîte (`mailbox_json` ci-dessus, `state` = `active`).
+  - **Dépassement Pierre** : la création n'est **jamais** refusée pour quota (capacité `platform`) ; la place reste comptée dans `usage`.
+  - **Atomicité** : la place est réservée sous **verrou de ligne** de l'organisation (`SELECT … FOR UPDATE`). Deux créations concurrentes pour la **dernière** place (côté établissement) donnent **une seule** réussite.
+  - **Reprise** : si Stalwart échoue ou répond trop tard, la boîte passe à `failed` (place **réservée**, état **explicite** et **reprenable**) et la réponse est **502** ; une relance sur la **même** adresse réutilise la **ligne** existante (pas de doublon, la place n'est **pas** libérée).
+  - Erreurs : `404` organisation introuvable ; `409` adresse déjà utilisée **ou** organisation **archivée** ; `422` partie locale invalide ; `502` échec Stalwart (place conservée).
+- `POST /api/admin/organizations/{org_id}/mailboxes/{mailbox_id}/suspend` -> **suspend** une boîte. L'**état en base** fait foi : la consultation et les envois sont **bloqués immédiatement**, **y compris pour une session déjà ouverte** ; les **accès directs Stalwart** sont coupés (mot de passe révoqué). **Messages, brouillons et rattachements sont conservés** ; la boîte **occupe toujours sa place**. Idempotent (une boîte déjà suspendue est rendue telle quelle).
+  - Réponse `200` : vue de la boîte (`state` = `suspended`). Erreurs : `404` boîte hors de cette organisation ou introuvable ; `403` sans droit.
+- `POST /api/admin/organizations/{org_id}/mailboxes/{mailbox_id}/reactivate` -> **réactive** une boîte suspendue (ou `failed`/`provisioning`) avec un **mot de passe neuf**. Idempotent. La réactivation d'une boîte **déjà comptée** reste possible **même si le quota a été abaissé sous l'usage courant**.
+  - Réponse `200` : vue de la boîte (`state` = `active`). Erreurs : `404`, `403`, `502` (échec Stalwart, état conservé pour reprise).
+- `POST /api/admin/organizations/{org_id}/mailboxes/{mailbox_id}/delete` -> **supprime définitivement** une boîte.
+  - Corps : `{ "confirm": true }` — la suppression est **irréversible**, `confirm` **faux ou absent** ⇒ **422**.
+  - L'accès est coupé (compte Stalwart **retiré**) **avant** la destruction de la ligne ; les **rattachements** (`user_mailboxes`) partent **en cascade**. La place est **libérée une fois la suppression confirmée** (au retour de la transaction).
+  - Réponse `200` : `{ "id", "address", "state": "deleted", "message_impact": string }`. `message_impact` est le texte d'impact affiché **avant** confirmation : « La boîte est retirée du serveur de messagerie : ses messages, brouillons et rattachements sont définitivement perdus. … Cette action est irréversible. »
+  - Erreurs : `404`, `403`, `422` (confirmation absente), `502` (échec Stalwart).
+- `PUT /api/admin/organizations/{org_id}/mailbox-quota` -> **règle le quota** (nombre maximal de boîtes) — **Pierre seul**.
+  - Corps : `{ "quota": int|null }`. `null` **referme le libre-service** (les créations d'établissement sont refusées en `409 reason=self_service_closed`, les boîtes existantes continuent de fonctionner). Abaisser le quota **sous** l'usage courant ne touche **pas** les boîtes existantes (seules les **nouvelles** créations sont bloquées, `reason=quota_reached`).
+  - Réponse `200` : `{ "org_id", "mailbox_quota": int|null }`. Erreurs : `403` (pas admin Pierre), `404` organisation introuvable, `422` quota négatif ou non entier.
+
+#### Modèle commun (migration 006, états, permissions, erreurs)
+
+- **Migration** `006_organization_mailboxes.sql` (additive, idempotente, rejouable ; `db/init.sql` **non** modifié) : `organizations.mailbox_quota INTEGER` (CHECK `NULL OR >= 0`) ; `mailboxes.state TEXT NOT NULL DEFAULT 'active'` (CHECK `provisioning|active|suspended|failed`), `provisioned_at`, `suspended_at`, `last_error` ; index `idx_mailboxes_org_state (org_id, state)`. Les **boîtes existantes** (provisionnées par l'opérateur ou les fixtures) gardent `state = 'active'` et continuent de fonctionner ; aucun rattachement (`user_mailboxes`) ni identifiant chiffré n'est touché. Le **provisionnement opérateur** reste inchangé et ses boîtes **comptent** dans l'usage.
+- **États** : `provisioning` (place **réservée**, compte Stalwart en cours de création) → `active` (en service) ; `suspended` (messages/brouillons/rattachements **conservés**, consultation et envois **bloqués**) ; `failed` (échec ou réponse tardive de Stalwart : place **réservée**, état **explicite** et **reprenable**, relance **sans duplication**). **L'usage** = nombre de lignes `mailboxes` de l'organisation, **tous états confondus** : une boîte suspendue **occupe** une place, une création **en cours** en **réserve** une, une **suppression** en **libère** une.
+- **Permissions** (contrôle **côté serveur**, à **chaque** opération, dans le service métier — hérité par le futur MCP) : **admin Pierre** ⇒ capacité `platform` (toute organisation, **jamais** borné, **seul** à régler le quota) ; **admin d'établissement** ou **session d'assistance** ⇒ capacité `hotel` (**sa** propre organisation, **bornée** au quota). Un **membre** sans droit est refusé (**403**). Le **créateur** d'une boîte ne reçoit **aucun** rattachement automatique.
+- **Erreurs** : `403` sans droit / hors périmètre ; `404` organisation ou boîte introuvable (ou boîte d'une **autre** organisation sur les routes d'administration) ; `409` quota atteint (`reason=quota_reached`), libre-service fermé (`reason=self_service_closed`), adresse déjà utilisée, ou organisation **archivée** ; `422` partie locale invalide, quota invalide, ou confirmation de suppression absente ; `502` échec Stalwart (état conservé, reprenable).
+
 ### Raccordement du super-admin à l'organisation Pierre (commande opérateur)
 
 Le login **déployé** du super-admin est rattaché à l'organisation Pierre (une organisation **ordinaire**) et à **sa** boîte explicite par une commande **séparée**, **rejouable** et **jamais automatique** — aucun provisionnement ne la déclenche :
@@ -544,6 +580,20 @@ via `?org_id=<id>` (sinon **400**) ; un admin d'hôtel est borné à **son** hô
   - Erreurs : **404** collaborateur introuvable dans l'hôtel ; **409** auto-modification refusée ; **403** cible administrateur d'hôtel (ses droits relèvent de l'admin Pierre), ou droit non délégable ; **422** boîte hors hôtel.
 - `POST /api/hotel/members/{user_id}/disable[?org_id=<id>]` — **révoque l'accès** : sessions invalidées (incrément de `session_epoch`), compte, boîtes et historiques **conservés**. Réponse 200 : `{ "id", "status": "disabled", "session_revoked": true }`. **409** auto-révocation ; **403** si la cible est un admin d'hôtel.
 - `POST /api/hotel/members/{user_id}/enable[?org_id=<id>]` — réactive un accès. Réponse 200 : `{ "id", "status": "active" }`.
+
+### Boîtes mail de l'hôtel
+
+L'**admin d'établissement** (ou une **session d'assistance** bornée) gère les boîtes de **sa** propre organisation, sur **son** domaine ; la **création est bornée au quota** (`409` si atteint ou **libre-service fermé**). Le domaine autorisé est **résolu côté serveur** : le formulaire ne fournit que la **partie locale**. Mêmes **états**, **usage**, **contrôle serveur** et **journalisation** que la console Pierre (voir §4) ; la seule différence est la **capacité** : `capacity: "hotel"` (bornée), contre `"platform"` pour Pierre (jamais borné).
+
+- `GET /api/hotel/mailboxes[?org_id=<id>]` — boîtes, **états** et **usage**. Réponse 200 : même objet que §4 (`organization`, `mailbox_domain`, `mailboxes`, `usage: { used, quota }`), avec `capacity: "hotel"`. `usage.quota` à `null` = **libre-service fermé** (l'interface affiche « libre-service fermé » au lieu de « n sur quota »).
+  - Erreurs : `400` (admin Pierre sans `org_id`), `403` (admin d'hôtel visant un autre hôtel).
+- `POST /api/hotel/mailboxes[?org_id=<id>]` — **crée une boîte** sur le domaine de l'hôtel (réservation **atomique** + provisionnement Stalwart).
+  - Corps : `{ "local_part": string, "display_name": string? }`. Réponse `201` : vue de la boîte (`state` = `active`).
+  - **Refus au quota** : `409` — motif `quota_reached` (quota atteint) ou `self_service_closed` (quota **non réglé**). Deux créations concurrentes pour la **dernière** place ⇒ **une seule** réussite.
+  - Erreurs : `409` adresse déjà utilisée **ou** organisation archivée ; `422` partie locale invalide ; `502` échec Stalwart (place conservée, états `failed`/`provisioning` **reprenables**).
+- `POST /api/hotel/mailboxes/{mailbox_id}/suspend[?org_id=<id>]` — **suspend** une boîte de l'hôtel : données **conservées**, accès et envois **bloqués** (état en base, y compris **session déjà ouverte**). Réponse `200` : vue de la boîte (`state` = `suspended`). Erreurs : `404` boîte hors hôtel ou introuvable ; `403` sans droit.
+- `POST /api/hotel/mailboxes/{mailbox_id}/reactivate[?org_id=<id>]` — **réactive** (mot de passe neuf). La réactivation d'une boîte **déjà comptée** reste possible **même quota abaissé sous l'usage**. Réponse `200` : vue de la boîte (`state` = `active`). Erreurs : `404`, `403`, `502`.
+- `POST /api/hotel/mailboxes/{mailbox_id}/delete[?org_id=<id>]` — **supprime définitivement** après **confirmation explicite** (`{ "confirm": true }`, sinon **422**). Compte Stalwart **retiré**, rattachements en **cascade**, place **libérée** à la confirmation. Réponse `200` : `{ "id", "address", "state": "deleted", "message_impact": string }`. Erreurs : `404`, `403`, `422`, `502`.
 
 ### Journalisation (`access_audit`)
 Qui a invité, modifié ou révoqué un accès, pour quel hôtel, à quelle date. Aucun

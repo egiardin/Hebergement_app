@@ -14,7 +14,13 @@ import psycopg2
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import InvitationConflict, OrgConflict
+from app.db import (
+    InvitationConflict,
+    MailboxConflict,
+    OrgArchived,
+    OrgConflict,
+    QuotaExceeded,
+)
 from app.deps import get_repo
 from app.main import app as fastapi_app
 from app.security import hash_password
@@ -28,6 +34,7 @@ ORG_HOTEL_A = {
     "plan": "heberge",
     "status": "active",
     "archived_at": None,
+    "mailbox_quota": None,
 }
 ORG_RESTO_B = {
     "id": 2,
@@ -36,6 +43,7 @@ ORG_RESTO_B = {
     "plan": "analyse",
     "status": "active",
     "archived_at": None,
+    "mailbox_quota": None,
 }
 
 ADMIN_PASSWORD = "admin1234"
@@ -111,9 +119,9 @@ class FakeRepo:
         # rattachements `user_id -> {mailbox_id}` (vide = propriétaire).
         self.org_mailboxes = {
             1: [
-                {"id": 1, "address": "contact@hotel-a.localhost", "display_name": "Réception"},
-                {"id": 2, "address": "reservations@hotel-a.localhost", "display_name": "Réservations"},
-                {"id": 3, "address": "direction@hotel-a.localhost", "display_name": "Direction"},
+                _mailbox_row(1, 1, "contact@hotel-a.localhost", "Réception"),
+                _mailbox_row(2, 1, "reservations@hotel-a.localhost", "Réservations"),
+                _mailbox_row(3, 1, "direction@hotel-a.localhost", "Direction"),
             ],
             2: [],
         }
@@ -192,6 +200,130 @@ class FakeRepo:
 
     def set_user_mailboxes(self, user_id, mailbox_ids):
         self.grants[user_id] = set(mailbox_ids)
+
+    # --- Boîtes mail : gestion (migration 006) ----------------------------
+    def _find_mailbox(self, mailbox_id):
+        """Ligne **mutable** d'une boîte (tous organisations confondues), ou `None`."""
+        for mailboxes in self.org_mailboxes.values():
+            for mailbox in mailboxes:
+                if mailbox["id"] == mailbox_id:
+                    return mailbox
+        return None
+
+    def count_org_mailboxes(self, org_id):
+        """Usage = nombre de lignes `mailboxes`, **tous états confondus**."""
+        return len(self.org_mailboxes.get(org_id, []))
+
+    def get_mailbox(self, mailbox_id):
+        mailbox = self._find_mailbox(mailbox_id)
+        return dict(mailbox) if mailbox else None
+
+    def get_mailbox_by_address(self, address):
+        for mailboxes in self.org_mailboxes.values():
+            for mailbox in mailboxes:
+                if mailbox["address"] == address:
+                    return dict(mailbox)
+        return None
+
+    def reserve_mailbox(self, org_id, address, display_name, *, capacity, actor_user_id=None):
+        org = self.orgs.get(org_id)
+        if org is None:
+            raise KeyError(org_id)
+        if (org.get("status") or "active") == "archived":
+            raise OrgArchived(org_id)
+        if self.get_mailbox_by_address(address) is not None:
+            raise MailboxConflict(address)
+        used = self.count_org_mailboxes(org_id)
+        quota = org.get("mailbox_quota")
+        if capacity != "platform":
+            if quota is None:
+                raise QuotaExceeded("self_service_closed", quota, used)
+            if used >= int(quota):
+                raise QuotaExceeded("quota_reached", quota, used)
+        mailbox_id = (
+            max(
+                (mailbox["id"] for boxes in self.org_mailboxes.values() for mailbox in boxes),
+                default=0,
+            )
+            + 1
+        )
+        self.org_mailboxes.setdefault(org_id, []).append(
+            {
+                "id": mailbox_id,
+                "org_id": org_id,
+                "address": address,
+                "display_name": display_name,
+                "state": "provisioning",
+                "created_at": datetime.now(timezone.utc),
+                "provisioned_at": None,
+                "suspended_at": None,
+                "last_error": None,
+                "credentials_encrypted": "",
+            }
+        )
+        self.log_access_event(
+            org_id, actor_user_id, "mailbox_reserved", None, {"address": address}
+        )
+        return mailbox_id
+
+    def set_mailbox_provisioned(self, mailbox_id, *, credentials_encrypted):
+        mailbox = self._find_mailbox(mailbox_id)
+        if mailbox is None or mailbox.get("state") not in ("provisioning", "failed"):
+            return None
+        mailbox.update(
+            {
+                "state": "active",
+                "credentials_encrypted": credentials_encrypted,
+                "provisioned_at": datetime.now(timezone.utc),
+                "suspended_at": None,
+                "last_error": None,
+            }
+        )
+        return dict(mailbox)
+
+    def set_mailbox_state(self, mailbox_id, state, *, last_error=None):
+        mailbox = self._find_mailbox(mailbox_id)
+        if mailbox is None:
+            return None
+        mailbox["state"] = state
+        if state == "suspended":
+            mailbox["suspended_at"] = mailbox.get("suspended_at") or datetime.now(timezone.utc)
+        elif state == "active":
+            mailbox["suspended_at"] = None
+        mailbox["last_error"] = last_error
+        return dict(mailbox)
+
+    def set_mailbox_credentials(self, mailbox_id, *, credentials_encrypted):
+        mailbox = self._find_mailbox(mailbox_id)
+        if mailbox is not None:
+            mailbox["credentials_encrypted"] = credentials_encrypted
+
+    def delete_mailbox(self, mailbox_id, *, actor_user_id=None):
+        for org_id, mailboxes in self.org_mailboxes.items():
+            for mailbox in list(mailboxes):
+                if mailbox["id"] == mailbox_id:
+                    mailboxes.remove(mailbox)
+                    self.log_access_event(
+                        org_id, actor_user_id, "mailbox_deleted", None,
+                        {"address": mailbox["address"]},
+                    )
+                    return {
+                        "id": mailbox_id,
+                        "org_id": org_id,
+                        "address": mailbox["address"],
+                        "display_name": mailbox.get("display_name", ""),
+                    }
+        return None
+
+    def set_org_mailbox_quota(self, org_id, quota, *, actor_user_id=None):
+        org = self.orgs.get(org_id)
+        if org is None:
+            raise KeyError(org_id)
+        org["mailbox_quota"] = quota
+        self.log_access_event(
+            org_id, actor_user_id, "mailbox_quota_updated", None, {"quota": quota}
+        )
+        return dict(org)
 
     # --- Comptes, rôles et invitations d'hôtel (migration 003) -------------
     def create_user_with_access(
@@ -643,6 +775,22 @@ class FakeRepo:
 
     def list_bot_content_rows(self, domain, start, end):
         return [dict(row) for row in self.bot_rows]
+
+
+def _mailbox_row(mailbox_id, org_id, address, display_name, state="active"):
+    """Ligne `mailboxes` d'essai (état actif par défaut, comme la migration 006)."""
+    return {
+        "id": mailbox_id,
+        "org_id": org_id,
+        "address": address,
+        "display_name": display_name,
+        "state": state,
+        "created_at": None,
+        "provisioned_at": None,
+        "suspended_at": None,
+        "last_error": None,
+        "credentials_encrypted": "",
+    }
 
 
 def _public_document(doc):
