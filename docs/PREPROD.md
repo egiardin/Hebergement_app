@@ -555,7 +555,7 @@ Une **suspension** coupe trois permissions (`authenticate`, `emailReceive`,
   **garde de propriété** (`stalwart_account_id`) et la **confirmation JMAP** sur
   l'**identifiant visé** s'appliquent à **chaque** écriture.
 
-### Recette de bout en bout du lot sur Stalwart 1.2.4 réel
+### Recette de conservation d'une boîte sur Stalwart 1.2.4 réel
 
 > **Distinction réel / simulé.** Les contrôles ci-dessous sont exécutés contre des
 > **services réels** — **PostgreSQL 16.16** et **Stalwart Mail Server 1.2.4**
@@ -564,24 +564,64 @@ Une **suspension** coupe trois permissions (`authenticate`, `emailReceive`,
 > figent les **règles**, pas le dialogue HTTP/JMAP réel. Aucun secret n'est
 > reproduit ici.
 
+La recette est **rejouable depuis le dépôt** :
+[scripts/recette/lot_conservation.py](../scripts/recette/lot_conservation.py).
+
+#### Prérequis
+
+- une **pile Compose isolée** déjà montée sur un **réseau dédié** : **PostgreSQL 16**
+  (conteneur **sain**) et **Stalwart Mail Server 1.2.4** — valeurs par défaut
+  `recette-postgres-1` et réseau `recette_default` ;
+- l'**image de recette** de l'API construite (`mon-hebergeur-ia-api:latest`) ;
+- sur l'hôte : `docker`, `git`, et **Python 3** avec `httpx`, `psycopg2`,
+  `cryptography` ;
+- le **commit antérieur au lot** extractible depuis le dépôt (défaut
+  `a90331ff…`, **avant** la migration 007).
+
+#### Commandes
+
+```bash
+# Depuis la racine du dépôt — la pile isolée (PostgreSQL 16 + Stalwart 1.2.4)
+# doit déjà tourner. Tous les points d'entrée sont paramétrables (RECETTE_*,
+# voir l'en-tête du script) ; les défauts visent la pile de recette locale.
+RECETTE_PG_CONTAINER=recette-postgres-1 \
+RECETTE_NETWORK=recette_default \
+python3 scripts/recette/lot_conservation.py
+```
+
+Le script **crée une base dédiée**, provisionne une **boîte témoin** avec le
+**code antérieur**, applique les **migrations du lot**, rejoue le
+**rapprochement**, puis **nettoie** ses conteneurs ; aucun secret n'est affiché.
+
 Le scénario rejoue la **montée en charge** du lot : une boîte créée avec la
-**version antérieure** (message **livré**, **brouillon** enregistré,
-**attribution** à un utilisateur), puis les **migrations** du lot, un
-`fixtures reconcile --dry-run`, le **rapprochement réel** et son **rejeu**.
+**version antérieure** (schéma **001→006** : message **livré** par SMTP entrant et
+identifié par un **`Message-ID` unique**, **brouillon** enregistré, **attribution**
+à un utilisateur), puis les **migrations du lot** (**007→008**) dans l'**ordre
+documenté**, un `fixtures reconcile --dry-run`, le **rapprochement réel** et son
+**rejeu**. L'**état réel** de la boîte est figé **avant** les migrations
+(identifiants stables, compte Stalwart, **dossier observé** du témoin, mot-clé
+`$draft`) : **aucune attente figée** (total de messages, témoin supposé dans
+`Junk`) n'est utilisée.
+
+#### Résultat observé (rejeu réel) — `13/13 contrôles réussis`
 
 | Contrôle (Stalwart 1.2.4 + PostgreSQL 16 réel) | Attendu | Observé |
 | --- | --- | --- |
-| Rapprochement réel puis rejeu : même boîte, message, brouillon, accès, secret initial | conservés | ✅ |
-| Livraison SMTP **entrante** avant / pendant / après suspension | livrée / **non remise** / livrée | ✅ |
-| Soumission SMTP **authentifiée** avant / pendant / après suspension | acceptée / **refusée** / acceptée | ✅ |
-| Connexion **IMAPS déjà ouverte** avant suspension, relue **sans** être recréée après | invalidée | ✅ (`Account access changed`) |
-| **Nouvelle** connexion (auth JMAP) pendant la suspension | refusée | ✅ |
-| Après réactivation : données **et** droits conservés, dont une restriction `emailSend` **imposée avant** | conservée | ✅ |
-| **Boîte voisine** pendant/après : envoi **et** réception | opérationnels | ✅ |
-| Quotas, concurrence (même adresse), dernière place, compte tiers, sans-preuve, assistance, isolation inter-organisations | conformes | ✅ |
-| Reprise après **réponse perdue** (création / suspension) | reprenable, pas de doublon | ✅ |
-| Échec PostgreSQL **injecté à la finalisation** (après confirmation Stalwart, **avant** le commit) sur une boîte **déjà interdite d'envoi**, puis relance | `502` reprenable puis `active` ; soumission SMTP **toujours refusée**, réception rétablie | ✅ |
-| `fixtures prepare` **rejoué** avec la boîte de capture **déjà présente** (2 rejeux) | même compte, même secret, message témoin conservé ; homonyme à secret différent ⇒ `409` | ✅ |
+| Boîte : même `id`/adresse, `active` après rapprochement | conservée | ✅ |
+| Boîte rattachée au **même compte Stalwart** | inchangé | ✅ |
+| **Secret initial** : ouvre la **même boîte** (session JMAP) | même compte | ✅ |
+| **Message témoin** (`Message-ID` unique) encore présent | présent | ✅ |
+| Contenu du témoin (sujet, aperçu) conservé | conservé | ✅ |
+| **Dossier** du témoin inchangé (comparé à l'observé **avant**) | même dossier | ✅ |
+| **Même brouillon** présent (id JMAP stable) | présent | ✅ |
+| Brouillon porte toujours l'état JMAP **`$draft`** | `$draft` | ✅ |
+| Rattachement conservé pour le **même utilisateur** | 1 | ✅ |
+| L'utilisateur ouvre la boîte via l'**API Pierre** (**sa propre session**) | 200 | ✅ |
+| `fixtures reconcile --dry-run` : **aucune écriture** | aucun changement | ✅ |
+| Rapprochement **réel** puis **rejeu** : même état | stable | ✅ |
+| La boîte témoin fait partie des **boîtes rapprochées** | incluse | ✅ |
+
+#### Autres comportements réels observés (autres recettes du lot)
 
 Pendant la suspension, le **message entrant n'est pas remis** (le MTA accuse
 `250` au `RCPT` mais la livraison est bloquée par `emailReceive`) : la preuve
