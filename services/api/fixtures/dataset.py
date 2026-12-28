@@ -273,6 +273,44 @@ def set_stalwart_account_id(cur, mailbox_id: int, account_id: str) -> None:
     )
 
 
+def stored_password(token: str | None) -> str | None:
+    """Mot de passe clair déjà chiffré pour une boîte, ou `None` si illisible.
+
+    La valeur `'<a-chiffrer>'` pose la ligne d'une boîte **neuve** (voir
+    `upsert_mailbox`) : elle ne porte aucun secret. Un jeton illisible (clé de
+    chiffrement tournée, valeur corrompue) rend `None`.
+    """
+    if not token or token == "<a-chiffrer>":
+        return None
+    try:
+        return settings.cipher().decrypt(token.encode("ascii")).decode("utf-8")
+    except Exception:
+        return None
+
+
+async def proven_account_id(cur, admin, *, mailbox_id: int, address: str) -> str | None:
+    """Identifiant Stalwart **prouvé** d'une boîte : enregistré, ou retrouvé par le secret.
+
+    Preuve de propriété : l'identifiant **déjà enregistré** (`stalwart_account_id`,
+    migration 007), ou, à défaut, une session JMAP ouverte avec le **secret prévu**
+    de la boîte (`StalwartAdmin.identify_account`). Un identifiant retrouvé par le
+    secret est **enregistré** (rapprochement rejouable). Une **adresse identique
+    seule ne suffit jamais** : sans preuve, on rend `None` — aucun compte tiers
+    n'est adopté ni supprimé.
+    """
+    record = mailbox_account(cur, mailbox_id) or ()
+    stored_account_id = record[0] if record else None
+    if stored_account_id is not None:
+        return stored_account_id
+    password = stored_password(record[1] if record else None)
+    if password is None:
+        return None
+    proven = await admin.identify_account(address, password)
+    if proven is not None:
+        set_stalwart_account_id(cur, mailbox_id, proven)
+    return proven
+
+
 def is_provisioned(cur, user_id: int) -> bool:
     """Le compte a-t-il **déjà** été provisionné (marqueur posé) ?
 
@@ -413,9 +451,34 @@ def clear_organizations(conn) -> int:
 # --- Provisionnement --------------------------------------------------------------
 
 
-async def _clear_stalwart(admin: StalwartAdmin, log) -> None:
+async def _proven_id_for_removal(conn, admin, address: str) -> str | None:
+    """Identifiant distant **prouvé** d'une adresse du jeu, ou `None` (rien de prouvé).
+
+    Pour une boîte du jeu, on réutilise la preuve partagée (`proven_account_id`) ;
+    pour la boîte de capture (hors table `mailboxes`), on ne reconnaît le compte que
+    si le **mot de passe de capture prévu** l'ouvre. Dans tous les cas, une adresse
+    identique seule ne prouve **rien** : le compte est laissé en l'état.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM mailboxes WHERE address = %s", (address,))
+        row = cur.fetchone()
+        if row is not None:
+            return await proven_account_id(cur, admin, mailbox_id=row[0], address=address)
+    return await admin.identify_account(address, settings.CAPTURE_PASSWORD)
+
+
+async def _clear_stalwart(conn, admin, log) -> None:
     for address in [*mailbox_addresses(), CAPTURE_ADDRESS]:
-        if await admin.remove_account(address):
+        account_id = await _proven_id_for_removal(conn, admin, address)
+        if account_id is None:
+            # Aucune preuve de propriété : on ne supprime **jamais** sur la seule
+            # égalité d'adresse — un compte tiers reste intact.
+            continue
+        try:
+            removed = await admin.remove_account(address, expected_id=account_id)
+        except AccountConflict:
+            continue
+        if removed:
             log(f"   Stalwart : compte {address} supprimé")
     # Les domaines doivent être vides avant d'être supprimés.
     for org in ORGANIZATIONS:
@@ -428,7 +491,7 @@ async def _clear_stalwart(admin: StalwartAdmin, log) -> None:
 async def prepare(conn, admin: StalwartAdmin, *, reset: bool = False, log=print) -> None:
     """Rend le jeu de données disponible et reproductible. Idempotent."""
     if reset:
-        await _clear_stalwart(admin, log)
+        await _clear_stalwart(conn, admin, log)
         removed = clear_organizations(conn)
         log(f"♻️  Réinitialisation : {removed} organisation(s) supprimée(s) en base")
 
@@ -449,11 +512,22 @@ async def prepare(conn, admin: StalwartAdmin, *, reset: bool = False, log=print)
                 log(f"🏨 {org.name} prête (id={org_id}) : {org.domain}")
                 for mailbox in org.mailboxes:
                     mailbox_id = upsert_mailbox(cur, org_id, mailbox)
-                    await admin.ensure_account(
+                    # Preuve de propriété **avant** toute écriture : l'identifiant
+                    # déjà enregistré, ou le compte reconnu par le **secret prévu**
+                    # (une adresse identique ne suffit pas) — jamais un compte tiers.
+                    expected_id = await proven_account_id(
+                        cur, admin, mailbox_id=mailbox_id, address=mailbox.address
+                    )
+                    account_id = await admin.ensure_account(
                         mailbox.address,
                         settings.MAILBOX_PASSWORD,
                         description=f"{mailbox.display_name} — {org.name}",
+                        reset_password=False,
+                        expected_id=expected_id,
                     )
+                    # L'identifiant **confirmé** est enregistré dès la création : la
+                    # boîte est gérable depuis la console sans `fixtures reconcile`.
+                    set_stalwart_account_id(cur, mailbox_id, account_id)
                     set_credentials(cur, mailbox_id, token)
                     log(f"📬 Boîte prête (id={mailbox_id}) : {mailbox.address}")
         conn.commit()

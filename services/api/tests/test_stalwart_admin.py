@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import copy
 import json
 
 import httpx
@@ -487,6 +488,149 @@ def test_reactivate_account_preserves_other_permissions():
         for name in SUSPENDED_PERMISSIONS:
             assert name not in disabled              # nos coupures levées
         assert fake.passwords[ADDRESS] == "secret"
+
+    asyncio.run(scenario())
+
+
+# --- Suspension / réactivation : Inherit, Merge, Replace et état de référence
+
+
+def test_suspend_patches_a_merge_block_by_path():
+    """Compte `Merge` : patch par **chemin** — mode et permissions étrangères intacts.
+
+    La suspension ne doit **jamais** réécrire le bloc entier d'un compte qui porte
+    déjà des permissions personnalisées (`Merge`/`Replace`) : elle ajoute ses trois
+    coupures par chemin, sans écraser le mode ni les autres réglages.
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.fields["a1"] = {
+            "permissions": {
+                "@type": "Merge",
+                "disabledPermissions": {"otherFeature": True},
+            }
+        }
+        async with admin_for(fake) as admin:
+            assert await admin.suspend_account(ADDRESS, expected_id="a1") is True
+        (obj_id, patch), = fake.updates
+        assert obj_id == "a1"
+        assert set(patch) == {
+            f"permissions/disabledPermissions/{name}" for name in SUSPENDED_PERMISSIONS
+        }
+        block = fake.fields["a1"]["permissions"]
+        assert block["@type"] == "Merge"                       # le mode n'est pas écrasé
+        assert block["disabledPermissions"]["otherFeature"] is True  # réglage préservé
+
+    asyncio.run(scenario())
+
+
+def test_suspend_and_reactivate_keep_a_replace_block():
+    """Compte `Replace` : coupure et levée par **chemin**, mode et réglages intacts.
+
+    Un compte `Replace` porte un bloc **complet** ; le remplacer par un bloc `Merge`
+    (l'ancien comportement) écrasait le mode et les autres permissions. On vérifie
+    ici que le cycle laisse le bloc `Replace` **identique**.
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.fields["a1"] = {
+            "permissions": {
+                "@type": "Replace",
+                "disabledPermissions": {"emailSend": True},
+                "enabledPermissions": {"quotaFeature": True},
+            }
+        }
+        before = copy.deepcopy(fake.fields["a1"]["permissions"])
+        stored: dict = {}
+        async with admin_for(fake) as admin:
+            await admin.suspend_account(
+                ADDRESS, expected_id="a1", on_reference=lambda snap: stored.setdefault("ref", snap)
+            )
+            block = fake.fields["a1"]["permissions"]
+            assert block["@type"] == "Replace"
+            assert block["enabledPermissions"] == {"quotaFeature": True}
+            assert set(block["disabledPermissions"]) == {"emailSend", *SUSPENDED_PERMISSIONS}
+            assert await admin.reactivate_account(
+                ADDRESS, "secret", expected_id="a1", reference=stored["ref"]
+            ) is True
+        # Permissions **identiques** avant et après le cycle.
+        assert fake.fields["a1"]["permissions"] == before
+        assert fake.passwords[ADDRESS] == "secret"
+
+    asyncio.run(scenario())
+
+
+def test_reactivate_keeps_a_permission_refused_before_suspend():
+    """`Merge` avec `emailSend` **déjà refusé** : il **reste** refusé après réactivation.
+
+    La réactivation ne lève **que** ce que la suspension a ajouté : une permission
+    déjà refusée avant la coupure est **préservée** telle quelle.
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})
+        fake.fields["a1"] = {
+            "permissions": {
+                "@type": "Merge",
+                "disabledPermissions": {"emailSend": True, "otherFeature": True},
+            }
+        }
+        before = copy.deepcopy(fake.fields["a1"]["permissions"])
+        stored: dict = {}
+        async with admin_for(fake) as admin:
+            await admin.suspend_account(
+                ADDRESS, expected_id="a1", on_reference=lambda snap: stored.setdefault("ref", snap)
+            )
+            await admin.reactivate_account(
+                ADDRESS, "secret", expected_id="a1", reference=stored["ref"]
+            )
+        after = fake.fields["a1"]["permissions"]
+        assert after == before
+        assert after["disabledPermissions"]["emailSend"] is True       # déjà refusé : reste refusé
+        assert after["disabledPermissions"]["otherFeature"] is True    # permission étrangère intacte
+        for name in ("authenticate", "emailReceive"):
+            assert name not in after["disabledPermissions"]            # nos coupures levées
+
+    asyncio.run(scenario())
+
+
+def test_suspend_lost_response_keeps_the_same_reference():
+    """Suspension **appliquée** mais réponse **perdue** : la relance garde la même référence.
+
+    La coupure a bien été écrite côté serveur, mais la confirmation (`updated`) est
+    perdue : l'opération est `uncertain` et l'appelant conserve un état **reprenable**.
+    Une relance qui **repasse** la référence déjà conservée garde **ce même** état —
+    elle ne relit pas un bloc déjà coupé, et la réactivation restaure correctement.
+    """
+    async def scenario():
+        fake = FakeStalwart({"a1": ADDRESS})  # compte en `Inherit`
+        stored: dict = {}
+        async with admin_for(fake) as admin:
+            fake.silent_update = True
+            with pytest.raises(JMAPError) as exc:
+                await admin.suspend_account(
+                    ADDRESS, expected_id="a1", on_reference=lambda snap: stored.setdefault("ref", snap)
+                )
+            assert exc.value.uncertain is True
+            first = stored["ref"]
+            assert first == {"@type": "Inherit"}  # référence d'**avant** la coupure
+            # La coupure a bien été appliquée malgré la réponse perdue.
+            assert fake.fields["a1"]["permissions"]["disabledPermissions"] == {
+                name: True for name in SUSPENDED_PERMISSIONS
+            }
+
+            fake.silent_update = False
+            await admin.suspend_account(
+                ADDRESS,
+                expected_id="a1",
+                reference=first,
+                on_reference=lambda snap: stored.setdefault("ref", snap),
+            )
+            assert stored["ref"] == first  # **même** état de référence après relance
+
+            await admin.reactivate_account(
+                ADDRESS, "secret", expected_id="a1", reference=first
+            )
+        assert fake.fields["a1"]["permissions"] == {"@type": "Inherit"}
 
     asyncio.run(scenario())
 

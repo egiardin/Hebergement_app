@@ -15,6 +15,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
+from app.services.stalwart_admin import AccountConflict
 from fixtures import assets, corpus, dataset, mailboxes, pilot, settings
 
 SESSION_URL = "http://jmap.test/jmap/session"
@@ -803,6 +804,9 @@ class FakeMailboxAdmin:
     def __init__(self) -> None:
         self.calls: list[tuple[str, bool]] = []
         self.identifications: list[tuple[str, str]] = []
+        # Preuve repassée à Stalwart pour chaque appel (identifiant déjà enregistré
+        # ou retrouvé par le secret) — `None` si aucune preuve.
+        self.expected_ids: list[str | None] = []
         # Comptes prouvés par le secret prévu : `address -> identifiant distant`.
         self.proofs: dict[str, str] = {}
 
@@ -814,6 +818,7 @@ class FakeMailboxAdmin:
         self, address, password, *, description=None, reset_password=True, expected_id=None
     ):
         self.calls.append((address, reset_password))
+        self.expected_ids.append(expected_id)
         return expected_id or f"id-{address}"
 
 
@@ -889,6 +894,234 @@ def test_mailboxes_provision_adds_without_granting(pilot_env):
     assert all("user_mailboxes" not in sql for sql, _ in cur.queries)
     assert all("UPDATE users" not in sql for sql, _ in cur.queries)
     assert connection.commits == 1
+
+
+def test_ensure_hotel_mailboxes_records_the_confirmed_account_id():
+    """L'identifiant distant **confirmé** est enregistré dès la création.
+
+    La boîte devient gérable depuis la console au provisionnement, **sans** passage
+    supplémentaire par `fixtures reconcile`.
+    """
+    # Par boîte : owner absent, identifiant, puis preuve/secret (aucun ici).
+    cur = RecordingCursor(rows=[None, (10,), None])
+    admin = FakeMailboxAdmin()
+    ids = asyncio.run(
+        mailboxes.ensure_hotel_mailboxes(
+            cur,
+            admin,
+            org_id=5,
+            domain="hotel-pilote.pierre-ai.fr",
+            mailboxes=_mailboxes("reservation", "hotel-pilote.pierre-ai.fr"),
+            password="secret",
+            token="jeton",
+            log=lambda *_: None,
+        )
+    )
+    assert ids == [10]
+    assert admin.expected_ids == [None]  # aucune preuve préalable : création
+    # L'identifiant rendu par Stalwart est enregistré pour la boîte créée.
+    stored = [
+        params
+        for sql, params in cur.queries
+        if sql.startswith("UPDATE mailboxes SET stalwart_account_id")
+    ]
+    assert stored == [("id-reservation@hotel-pilote.pierre-ai.fr", 10)]
+
+
+def test_ensure_hotel_mailboxes_replay_keeps_id_and_secret():
+    """Rejeu : la preuve déjà enregistrée est repassée telle quelle.
+
+    Même identifiant distant, même secret (jamais réinitialisé) : la boîte en
+    service n'est ni recréée ni écrasée.
+    """
+    existing_id = "id-reservation@hotel-pilote.pierre-ai.fr"
+    # Par boîte : owner absent, identifiant, puis l'identifiant déjà enregistré
+    # (preuve en base) accompagné de son identifiant chiffré.
+    cur = RecordingCursor(rows=[None, (10,), (existing_id, "jeton-deja-la")])
+    admin = FakeMailboxAdmin()
+    ids = asyncio.run(
+        mailboxes.ensure_hotel_mailboxes(
+            cur,
+            admin,
+            org_id=5,
+            domain="hotel-pilote.pierre-ai.fr",
+            mailboxes=_mailboxes("reservation", "hotel-pilote.pierre-ai.fr"),
+            password="secret",
+            token="jeton",
+            log=lambda *_: None,
+        )
+    )
+    assert ids == [10]
+    # La preuve enregistrée est repassée à Stalwart ; aucun mot de passe réécrit.
+    assert admin.expected_ids == [existing_id]
+    assert admin.calls == [("reservation@hotel-pilote.pierre-ai.fr", False)]
+    # Le secret n'est **pas** sondé (preuve déjà en main) et l'enregistrement de
+    # l'identifiant n'écrit **que s'il manque** (rejeu non destructif).
+    assert admin.identifications == []
+    assert all(
+        "IS NULL" in sql for sql, _ in cur.queries if sql.startswith("UPDATE mailboxes")
+    )
+
+
+class FreshMailboxCursor(RecordingCursor):
+    """Répond `(1,)` partout, sauf la preuve d'une boîte **neuve** (aucune en base)."""
+
+    def __init__(self) -> None:
+        super().__init__(row=(1,))
+        self._last = ""
+
+    def execute(self, sql, params=None):
+        self._last = " ".join(sql.split())
+        super().execute(sql, params)
+
+    def fetchone(self):
+        if self._last.startswith("SELECT stalwart_account_id, credentials_encrypted"):
+            return None
+        return self._row
+
+
+def test_prepare_records_the_confirmed_account_id(pilot_env):
+    """`fixtures prepare` enregistre l'identifiant **confirmé** de chaque boîte.
+
+    La boîte du jeu de démonstration est gérable depuis la console dès le
+    provisionnement, sans passage par `fixtures reconcile`.
+    """
+    cur = FreshMailboxCursor()
+    admin = FakeAdmin()
+    asyncio.run(dataset.prepare(FakeConnection(cur), admin, log=lambda *_: None))
+
+    stored = [
+        params
+        for sql, params in cur.queries
+        if sql.startswith("UPDATE mailboxes SET stalwart_account_id")
+    ]
+    assert [account_id for account_id, _ in stored] == [
+        "id-contact@hotel-a.localhost",
+        "id-reservations@hotel-a.localhost",
+        "id-direction@hotel-a.localhost",
+        "id-direction@hotel-b.localhost",
+    ]
+    # Le mot de passe d'une boîte n'est **jamais** réécrit (rejeu non destructif) ;
+    # seule la boîte de capture (hors table `mailboxes`) est créée sans preuve.
+    assert all(
+        reset is False
+        for address, _, reset in admin.calls
+        if address != dataset.CAPTURE_ADDRESS
+    )
+
+
+class FakeResetAdmin:
+    """Administration Stalwart factice pour la **réinitialisation** du jeu.
+
+    `remove_account` reproduit la **preuve de propriété** : sans `expected_id`
+    (ou avec un identifiant différent de celui du compte distant), elle lève
+    `AccountConflict` et **ne supprime rien**.
+    """
+
+    def __init__(self, *, accounts, proofs=None) -> None:
+        self.accounts: dict[str, str] = dict(accounts)
+        self.proofs: dict[str, str] = proofs or {}
+        self.removed: list[str] = []
+        self.conflicts: list[str] = []
+
+    async def identify_account(self, address, password):
+        return self.proofs.get(address)
+
+    async def remove_account(self, address, *, expected_id=None):
+        current = self.accounts.get(address)
+        if current is None:
+            return True
+        if expected_id is None or current != expected_id:
+            self.conflicts.append(address)
+            raise AccountConflict(address)
+        self.accounts.pop(address)
+        self.removed.append(address)
+        return True
+
+    async def remove_domain(self, name):
+        return False
+
+
+class KeyedCursor(RecordingCursor):
+    """Curseur qui répond **par clé** (adresse ou identifiant de boîte).
+
+    `_clear_stalwart` interroge les boîtes une à une : on veut des réponses
+    déterministes par adresse, pas une file de lignes dans l'ordre.
+    """
+
+    def __init__(self, by_address, by_id) -> None:
+        super().__init__(rows=[])
+        self.by_address = by_address  # adresse -> identifiant de boîte
+        self.by_id = by_id            # identifiant -> (stalwart_account_id, chiffré)
+        self._row = None
+
+    def execute(self, sql, params=None):
+        flat = " ".join(sql.split())
+        self.queries.append((flat, params))
+        if flat.startswith("SELECT id FROM mailboxes WHERE address"):
+            value = self.by_address.get(params[0])
+            self._row = (value,) if value is not None else None
+        elif flat.startswith("SELECT stalwart_account_id, credentials_encrypted"):
+            self._row = self.by_id.get(params[0])
+        else:
+            self._row = None
+
+    def fetchone(self):
+        return self._row
+
+
+def test_reset_removes_only_proven_accounts(pilot_env):
+    """`fixtures reset` : un compte n'est retiré que sur **preuve de propriété**.
+
+    Trois situations éprouvées sur le jeu de démonstration jetable :
+
+    * identifiant distant **déjà enregistré** ⇒ supprimé avec cette preuve ;
+    * identifiant retrouvé par le **secret prévu** ⇒ supprimé ;
+    * ni identifiant ni secret exploitable ⇒ **laissé en l'état** (un compte tiers
+      de même adresse n'est **jamais** supprimé sur la seule égalité d'adresse).
+    """
+    token = settings.cipher().encrypt(settings.MAILBOX_PASSWORD.encode("utf-8")).decode("ascii")
+    cur = KeyedCursor(
+        by_address={
+            "contact@hotel-a.localhost": 10,
+            "reservations@hotel-a.localhost": 11,
+            "direction@hotel-a.localhost": 12,
+            "direction@hotel-b.localhost": 13,
+        },
+        by_id={
+            10: ("id-contact", None),   # preuve déjà enregistrée
+            11: (None, token),          # preuve retrouvée par le secret prévu
+            12: (None, None),           # aucune preuve exploitable
+            13: (None, None),           # aucune preuve exploitable
+        },
+    )
+    admin = FakeResetAdmin(
+        accounts={
+            "contact@hotel-a.localhost": "id-contact",
+            "reservations@hotel-a.localhost": "id-resa",
+            "direction@hotel-a.localhost": "id-dir",
+            "direction@hotel-b.localhost": "id-hotel-b",
+            "boite@capture.localhost": "id-capture",
+        },
+        # La preuve par le secret n'ouvre que les comptes attendus.
+        proofs={
+            "reservations@hotel-a.localhost": "id-resa",
+            "boite@capture.localhost": "id-capture",
+        },
+    )
+
+    asyncio.run(dataset._clear_stalwart(FakeConnection(cur), admin, lambda *_: None))
+
+    assert admin.removed == [
+        "contact@hotel-a.localhost",
+        "reservations@hotel-a.localhost",
+        "boite@capture.localhost",
+    ]
+    # Comptes non prouvés : jamais supprimés, jamais adoptés (aucun conflit levé
+    # car on ne tente même pas la suppression).
+    assert "direction@hotel-a.localhost" in admin.accounts
+    assert "direction@hotel-b.localhost" in admin.accounts
+    assert admin.conflicts == []
 
 
 def test_reconcile_subcommand_parses_scope_and_dry_run():

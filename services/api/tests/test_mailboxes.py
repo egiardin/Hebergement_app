@@ -40,6 +40,11 @@ class FakeProvisioner:
         self.suspended: list[str] = []
         self.reactivated: list[str] = []
         self.removed: list[str] = []
+        # État de **référence** des permissions conservé par adresse, et dernière
+        # référence passée à la réactivation (pour vérifier qu'on ne réactive que
+        # ce que la suspension avait ajouté).
+        self.references: dict[str, dict] = {}
+        self.last_reactivate_reference: dict | None = None
         self.fail = False
         # Réponse **perdue** après une création **réellement exécutée** : le compte
         # distant existe, mais l'API ne reçoit pas la réponse.
@@ -88,18 +93,31 @@ class FakeProvisioner:
             return None
         return self.accounts[address] if self.created.get(address) == password else None
 
-    async def suspend_account(self, address, *, expected_id=None):
+    async def suspend_account(
+        self, address, *, expected_id=None, reference=None, on_reference=None
+    ):
         if self.fail:
             raise RuntimeError("Stalwart indisponible")
         self._owned(address, expected_id)
+        # État de **référence** figé avant la première écriture distante : le
+        # service le transmet via `on_reference` pour qu'il soit conservé en base.
+        if reference is None:
+            reference = {"@type": "Inherit"}
+            if on_reference is not None:
+                on_reference(reference)
+        self.references[address] = reference
         self.created.pop(address, None)
         self.suspended.append(address)
         return True
 
-    async def reactivate_account(self, address, password, *, expected_id=None):
+    async def reactivate_account(
+        self, address, password, *, expected_id=None, reference=None
+    ):
         if self.fail:
             raise RuntimeError("Stalwart indisponible")
         self._owned(address, expected_id)
+        self.last_reactivate_reference = reference
+        self.references.pop(address, None)
         self.created[address] = password
         self.reactivated.append(address)
         return True
@@ -527,10 +545,12 @@ def test_concurrent_reactivations_on_one_event_loop_do_not_deadlock(
     class SlowProvisioner(FakeProvisioner):
         """Comme Stalwart : la réactivation **suspend** (attend le réseau)."""
 
-        async def reactivate_account(self, address, password, *, expected_id=None):
+        async def reactivate_account(
+            self, address, password, *, expected_id=None, reference=None
+        ):
             await asyncio.sleep(0.05)
             return await super().reactivate_account(
-                address, password, expected_id=expected_id
+                address, password, expected_id=expected_id, reference=reference
             )
 
     slow = SlowProvisioner()

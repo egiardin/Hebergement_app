@@ -13,7 +13,8 @@ complet même en fonctionnement normal et doit être retiré en production.
 
 from __future__ import annotations
 
-from typing import Any
+import copy
+from typing import Any, Callable
 
 from .jmap_client import CORE, MAIL, JMAP_ID, JMAPClient, JMAPError
 
@@ -78,17 +79,41 @@ def _reject_refusals(
 
 
 def _permissions_type(permissions: Any) -> str | None:
-    """`@type` d'un bloc `permissions` Stalwart (`Inherit`, `Merge`…), ou `None`.
+    """`@type` d'un bloc `permissions` Stalwart (`Inherit`, `Merge`, `Replace`…), ou `None`.
 
-    Distingue un compte **sans** permission personnalisée (`Inherit` : écrire le
-    bloc entier est sûr) d'un compte qui en porte (`Merge` : on doit alors patcher
-    par **chemin** pour ne rien écraser).
+    Distingue un compte **sans** permission personnalisée (`Inherit` : écrire un
+    bloc `Merge` neuf est sûr, il n'y a rien à écraser) d'un compte qui porte déjà
+    un bloc `Merge` **ou** `Replace` (on doit alors patcher par **chemin** pour ne
+    ni écraser le mode ni les autres réglages du compte).
     """
     if isinstance(permissions, dict):
         value = permissions.get("@type")
         if isinstance(value, str):
             return value
     return None
+
+
+def _permissions_snapshot(permissions: Any) -> dict[str, Any]:
+    """État de **référence** d'un bloc `permissions` (copie sérialisable).
+
+    Rend le bloc **tel que lu** — `{"@type": "Inherit"}` quand le compte n'en
+    porte aucun. C'est cet état qui est **conservé avant la première écriture
+    distante** : la réactivation ne lève ensuite que les coupures **ajoutées**,
+    jamais une permission déjà refusée avant la suspension. Une relance après un
+    timeout ou une réponse ambiguë réutilise **ce même** état de référence.
+    """
+    if isinstance(permissions, dict):
+        return copy.deepcopy(permissions)
+    return {"@type": "Inherit"}
+
+
+def _disabled_names(permissions: Any) -> set[str]:
+    """Noms des permissions **explicitement refusées** (`disabledPermissions` vraie)."""
+    if isinstance(permissions, dict):
+        disabled = permissions.get("disabledPermissions")
+        if isinstance(disabled, dict):
+            return {name for name, value in disabled.items() if value}
+    return set()
 
 
 def _confirm_updated(result: dict[str, Any], target_id: str) -> None:
@@ -428,7 +453,14 @@ class StalwartAdmin(JMAPClient):
             update={strategy["id"]: {"route": route_expression}},
         )
 
-    async def suspend_account(self, address: str, *, expected_id: str | None = None) -> bool:
+    async def suspend_account(
+        self,
+        address: str,
+        *,
+        expected_id: str | None = None,
+        reference: Any = None,
+        on_reference: Callable[[dict], None] | None = None,
+    ) -> bool:
         """Coupe les **accès** d'un compte **sans le supprimer**.
 
         La coupure porte sur le champ `permissions` du compte : on **désactive**
@@ -439,22 +471,31 @@ class StalwartAdmin(JMAPClient):
         mot de passe n'est **pas** touché : changer seul le secret ne couperait ni
         une session déjà authentifiée ni la réception.
 
-        Deux écritures selon l'état des permissions :
+        Trois modes de bloc `permissions` sont traités **explicitement** :
 
-        * compte en `Inherit` (aucune permission personnalisée) ⇒ on écrit le bloc
-          **entier** `Merge` — c'est le **seul** moyen de le faire basculer (un
-          patch de chemin y est inopérant) et il n'y a rien à écraser ;
-        * compte déjà en `Merge` (permissions personnalisées) ⇒ on **patche par
-          chemin** (`permissions/disabledPermissions/<nom>`) : les autres
-          permissions du compte sont **préservées**.
+        * `Inherit` (aucune permission personnalisée) ⇒ on écrit un bloc `Merge`
+          **neuf** — un patch de chemin y est inopérant, et il n'y a **rien** à
+          écraser ;
+        * `Merge` **ou** `Replace` (permissions déjà personnalisées) ⇒ on **patche
+          par chemin** (`permissions/disabledPermissions/<nom>`) : le **mode**
+          (`@type`) et les **autres réglages** du compte ne sont **pas** écrasés.
 
         ``expected_id`` est la **preuve de propriété** : l'identifiant distant déjà
         enregistré. Un compte trouvé sans preuve (`expected_id` absent) ou dont
         l'identifiant diffère n'est **pas** le nôtre ⇒ `AccountConflict` (on ne
-        touche pas un compte tiers). La modification n'est retenue que si la
-        **confirmation JMAP** de l'identifiant visé est présente ; sinon
-        `JMAPError(uncertain=True)` — la coupure reste **reprenable**. Renvoie
-        `True` si un compte existait (et a été coupé).
+        touche pas un compte tiers).
+
+        ``reference`` est l'**état de référence** (bloc `permissions` d'**avant** la
+        coupure) **déjà conservé** par l'appelant : fourni, il est utilisé tel quel —
+        une **relance** après un timeout ou une réponse ambiguë **garde** donc ce
+        même état de référence au lieu de relire un bloc déjà coupé. Absent, le bloc
+        courant est lu maintenant et **remis au rappel** ``on_reference`` **avant la
+        première écriture distante**, à charge pour l'appelant de le **conserver**
+        durablement.
+
+        La modification n'est retenue que si la **confirmation JMAP** de
+        l'identifiant visé est présente ; sinon `JMAPError(uncertain=True)` — la
+        coupure reste **reprenable**. Renvoie `True` si un compte existait.
         """
         account = (await self.accounts()).get(address)
         if account is None:
@@ -462,13 +503,27 @@ class StalwartAdmin(JMAPClient):
         if expected_id is None or account.get("id") != expected_id:
             raise AccountConflict(address)
         account_id = account["id"]
+        permissions = account.get("permissions")
+        mode = _permissions_type(permissions)
 
-        if _permissions_type(account.get("permissions")) == "Merge":
+        if reference is None:
+            # Première écriture : on fige l'état de référence **avant** de parler au
+            # serveur, pour que la réactivation ne lève que nos propres coupures.
+            reference = _permissions_snapshot(permissions)
+            if on_reference is not None:
+                on_reference(reference)
+        else:
+            reference = _permissions_snapshot(reference)
+
+        if mode in ("Merge", "Replace"):
+            # Bloc personnalisé : patch par **chemin** — ni le mode ni les autres
+            # permissions (`enabledPermissions`, réglages) ne sont écrasés.
             update: dict[str, Any] = {
                 f"permissions/disabledPermissions/{name}": True
                 for name in SUSPENDED_PERMISSIONS
             }
         else:
+            # `Inherit` : le patch de chemin est inopérant, on bascule vers `Merge`.
             update = {
                 "permissions": {
                     "@type": "Merge",
@@ -483,25 +538,73 @@ class StalwartAdmin(JMAPClient):
         _confirm_updated(result, account_id)
         return True
 
+    @staticmethod
+    def _lift_cuts(permissions: Any, reference: Any) -> dict[str, Any] | None:
+        """Patch qui **lève uniquement** les coupures ajoutées par la suspension.
+
+        * avec un **état de référence** : la coupure a soit **créé** le bloc
+          (`Inherit` d'origine ⇒ retour à `Inherit` si le bloc courant est bien
+          celui posé par la coupure), soit **ajouté** des entrées à un bloc
+          `Merge`/`Replace` ⇒ on ne retire que les noms **absents** de la référence.
+          Une permission **déjà refusée** avant la suspension **reste** donc refusée ;
+        * sans référence (repli d'une suspension antérieure à l'enregistrement) : on
+          lève nos noms présents ; un bloc ne portant **que** nos coupures et aucune
+          permission activée revient à `Inherit`.
+
+        Renvoie `None` quand il n'y a **rien** à lever.
+        """
+        if _permissions_type(permissions) is None:
+            return None
+
+        if reference is not None:
+            snapshot = _permissions_snapshot(reference)
+            if _permissions_type(snapshot) in (None, "Inherit"):
+                if (
+                    _permissions_type(permissions) == "Merge"
+                    and _disabled_names(permissions) <= set(SUSPENDED_PERMISSIONS)
+                    and not (permissions or {}).get("enabledPermissions")
+                ):
+                    return {"permissions": {"@type": "Inherit"}}
+                added = list(SUSPENDED_PERMISSIONS)
+            else:
+                preserved = _disabled_names(snapshot)
+                added = [name for name in SUSPENDED_PERMISSIONS if name not in preserved]
+            if not added:
+                return None
+            return {f"permissions/disabledPermissions/{name}": None for name in added}
+
+        disabled = _disabled_names(permissions)
+        ours = [name for name in SUSPENDED_PERMISSIONS if name in disabled]
+        if not ours:
+            return None
+        if (
+            _permissions_type(permissions) == "Merge"
+            and disabled <= set(SUSPENDED_PERMISSIONS)
+            and not (permissions or {}).get("enabledPermissions")
+        ):
+            return {"permissions": {"@type": "Inherit"}}
+        return {f"permissions/disabledPermissions/{name}": None for name in ours}
+
     async def reactivate_account(
-        self, address: str, password: str, *, expected_id: str | None = None
+        self,
+        address: str,
+        password: str,
+        *,
+        expected_id: str | None = None,
+        reference: Any = None,
     ) -> bool:
         """Rend un compte suspendu de nouveau utilisable, **sans écraser** ses droits.
 
         On **lève** les coupures posées par la suspension puis on réaffirme le mot
-        de passe **prévu** côté Pierre :
-
-        * compte en `Merge` ne portant **que** nos coupures ⇒ retour à `Inherit`
-          (l'état d'origine) ;
-        * compte en `Merge` portant d'**autres** permissions ⇒ on lève **nos**
-          entrées par **chemin** (`permissions/disabledPermissions/<nom>` = `null`)
-          : les autres permissions du compte sont **préservées** ;
-        * compte sans `Merge` ⇒ aucune coupure à lever, seul le mot de passe est
-          réaffirmé.
+        de passe **prévu** côté Pierre. La levée ne porte que sur ce que la
+        suspension a **ajouté** (voir `_lift_cuts`) : une permission **déjà
+        refusée** avant la suspension **reste** refusée, et le **mode** du bloc
+        (`Inherit`/`Merge`/`Replace`) comme les autres réglages sont préservés.
 
         ``expected_id`` joue le même rôle de preuve de propriété que ci-dessus
-        (absent ou différent ⇒ `AccountConflict`). La levée de coupure et le mot de
-        passe n'agissent que si la **confirmation JMAP** de l'identifiant visé est
+        (absent ou différent ⇒ `AccountConflict`). ``reference`` est l'**état de
+        référence** conservé à la suspension. La levée de coupure et le mot de passe
+        n'agissent que si la **confirmation JMAP** de l'identifiant visé est
         présente ; sinon `JMAPError(uncertain=True)` — la réactivation reste
         **reprenable**. Renvoie `True` si un compte existait.
         """
@@ -511,26 +614,12 @@ class StalwartAdmin(JMAPClient):
         if expected_id is None or account.get("id") != expected_id:
             raise AccountConflict(address)
         account_id = account["id"]
-        permissions = account.get("permissions")
 
-        if _permissions_type(permissions) == "Merge":
-            disabled = dict(permissions.get("disabledPermissions") or {})
-            ours = [name for name in SUSPENDED_PERMISSIONS if name in disabled]
-            enabled = permissions.get("enabledPermissions") or {}
-            if ours:
-                if not enabled and set(disabled) <= set(SUSPENDED_PERMISSIONS):
-                    # Le bloc ne portait **que** nos coupures : on revient à
-                    # l'héritage d'origine, comme avant la suspension.
-                    update: dict[str, Any] = {"permissions": {"@type": "Inherit"}}
-                else:
-                    # Permissions personnalisées : on retire **nos** entrées par
-                    # chemin, en préservant toutes les autres.
-                    update = {
-                        f"permissions/disabledPermissions/{name}": None for name in ours
-                    }
-                result = await self._set(ACCOUNT, update={account_id: update})
-                _reject_refusals(result, update=account_id)
-                _confirm_updated(result, account_id)
+        update = self._lift_cuts(account.get("permissions"), reference)
+        if update is not None:
+            result = await self._set(ACCOUNT, update={account_id: update})
+            _reject_refusals(result, update=account_id)
+            _confirm_updated(result, account_id)
 
         # Mot de passe **prévu** par Pierre, réaffirmé : aucune donnée n'est touchée.
         await self.set_password(account_id, password)

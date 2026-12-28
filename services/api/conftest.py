@@ -274,6 +274,7 @@ class FakeRepo:
                 "last_error": None,
                 "stalwart_account_id": None,
                 "op_token": op_token,
+                "permissions_before_suspend": None,
                 "credentials_encrypted": credentials_encrypted,
             }
         )
@@ -371,6 +372,18 @@ class FakeRepo:
         elif state == "active":
             mailbox["suspended_at"] = None
         mailbox["last_error"] = last_error
+        return dict(mailbox)
+
+    def set_mailbox_permission_reference(self, mailbox_id, reference, *, op_token):
+        """Écrit (ou **efface**) l'état de référence des permissions (migration 008).
+
+        Miroir de `PgRepo.set_mailbox_permission_reference` : `reference` `None`
+        efface la colonne (réactivation). **Conditionné au jeton d'opération**.
+        """
+        mailbox = self._find_mailbox(mailbox_id)
+        if mailbox is None or mailbox.get("op_token") != op_token:
+            return None
+        mailbox["permissions_before_suspend"] = reference
         return dict(mailbox)
 
     def set_mailbox_credentials(
@@ -877,6 +890,7 @@ def _mailbox_row(mailbox_id, org_id, address, display_name, state="active"):
         "last_error": None,
         "stalwart_account_id": None,
         "op_token": "",
+        "permissions_before_suspend": None,
         "credentials_encrypted": "",
     }
 

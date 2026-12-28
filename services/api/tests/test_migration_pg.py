@@ -57,6 +57,9 @@ MIGRATION_006_PATH = os.path.join(
 MIGRATION_007_PATH = os.path.join(
     os.path.dirname(__file__), "..", "migrations", "007_mailbox_operations.sql"
 )
+MIGRATION_008_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "migrations", "008_mailbox_permission_reference.sql"
+)
 
 CLIENT_PERMISSIONS = {
     "dashboard.read",
@@ -155,6 +158,7 @@ def _apply_migration(conn) -> None:
     _apply_005(conn)
     _apply_006(conn)
     _apply_007(conn)
+    _apply_008(conn)
 
 
 def _apply_005(conn) -> None:
@@ -176,6 +180,14 @@ def _apply_006(conn) -> None:
 def _apply_007(conn) -> None:
     """Applique `007` (preuve de propriété + jeton d'opération + état `suspending`)."""
     with open(MIGRATION_007_PATH, encoding="utf-8") as handle:
+        sql = handle.read()
+    with conn.cursor() as cur:
+        cur.execute(sql)
+
+
+def _apply_008(conn) -> None:
+    """Applique `008` (état de référence des permissions avant suspension)."""
+    with open(MIGRATION_008_PATH, encoding="utf-8") as handle:
         sql = handle.read()
     with conn.cursor() as cur:
         cur.execute(sql)
@@ -1387,6 +1399,10 @@ class _StubProvisioner:
         self.suspended: list[str] = []
         self.reactivated: list[str] = []
         self.removed: list[str] = []
+        # État de **référence** des permissions conservé par adresse, et dernière
+        # référence passée à la réactivation.
+        self.references: dict[str, dict] = {}
+        self.last_reactivate_reference: dict | None = None
         self.fail_create = False
         self.fail_remove = False
         # Création **réellement exécutée** dont la réponse se perd : le compte
@@ -1435,14 +1451,26 @@ class _StubProvisioner:
             return None
         return self.accounts[address] if self.passwords.get(address) == password else None
 
-    async def suspend_account(self, address, *, expected_id=None):
+    async def suspend_account(
+        self, address, *, expected_id=None, reference=None, on_reference=None
+    ):
         self._owned(address, expected_id)
+        # État de **référence** figé avant la première écriture distante.
+        if reference is None:
+            reference = {"@type": "Inherit"}
+            if on_reference is not None:
+                on_reference(reference)
+        self.references[address] = reference
         self.passwords.pop(address, None)
         self.suspended.append(address)
         return True
 
-    async def reactivate_account(self, address, password, *, expected_id=None):
+    async def reactivate_account(
+        self, address, password, *, expected_id=None, reference=None
+    ):
         self._owned(address, expected_id)
+        self.last_reactivate_reference = reference
+        self.references.pop(address, None)
         self.passwords[address] = password
         self.reactivated.append(address)
         return True
@@ -1736,10 +1764,17 @@ def test_suspension_confirmation_and_resume(pg):
             super().__init__()
             self.fail_suspend = True
 
-        async def suspend_account(self, address, *, expected_id=None):
+        async def suspend_account(
+            self, address, *, expected_id=None, reference=None, on_reference=None
+        ):
             if self.fail_suspend:
                 raise RuntimeError("Stalwart indisponible")
-            return await super().suspend_account(address, expected_id=expected_id)
+            return await super().suspend_account(
+                address,
+                expected_id=expected_id,
+                reference=reference,
+                on_reference=on_reference,
+            )
 
     prov = FlakyProvisioner()
 
@@ -1755,6 +1790,71 @@ def test_suspension_confirmation_and_resume(pg):
     assert confirmed["state"] == "suspended"
     assert prov.suspended == ["contact@hotel-a.localhost"]
     assert _used(pg, 1) == 3
+
+
+def test_suspension_reference_is_kept_across_a_lost_response(pg):
+    """État de **référence** : figé en base **avant** la première écriture distante.
+
+    Une suspension dont l'écriture réussit mais dont la **réponse** se perd laisse
+    la référence conservée ; la relance repart de **cette même** référence (le
+    même bloc, jamais un nouveau) — la levée ne portera donc que sur nos coupures.
+    La réactivation efface la référence pour que la suspension suivante reparte
+    d'un état neuf.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+
+    class LostResponseProvisioner(_StubProvisioner):
+        """Écriture distante réussie dont la **réponse** se perd (une seule fois)."""
+
+        def __init__(self):
+            super().__init__()
+            self.lose = True
+            self.runs: list[dict | None] = []
+
+        async def suspend_account(
+            self, address, *, expected_id=None, reference=None, on_reference=None
+        ):
+            await super().suspend_account(
+                address,
+                expected_id=expected_id,
+                reference=reference,
+                on_reference=on_reference,
+            )
+            self.runs.append(reference)
+            if self.lose:
+                self.lose = False
+                # La coupure est **réellement** appliquée côté Stalwart ; seule la
+                # réponse attendue par Pierre s'est perdue.
+                raise RuntimeError("réponse perdue après écriture")
+            return True
+
+    prov = LostResponseProvisioner()
+
+    # 1) Première tentative : la réponse se perd, la boîte reste `suspending`.
+    with pytest.raises(mailbox_service.MailboxError) as exc:
+        asyncio.run(mailbox_service.suspend_mailbox(repo, prov, _PIERRE, 1))
+    assert exc.value.status == 502
+    assert repo.get_mailbox(1)["state"] == "suspending"
+    first_stored = repo.get_mailbox(1)["permissions_before_suspend"]
+    assert first_stored is not None  # figée **avant** l'écriture distante
+    # Premier appel : aucune référence en base, c'est le provisionneur qui la fige.
+    assert prov.runs[0] is None
+
+    # 2) Relance : le même état de référence est repassé tel quel.
+    confirmed = asyncio.run(mailbox_service.suspend_mailbox(repo, prov, _PIERRE, 1))
+    assert confirmed["state"] == "suspended"
+    assert prov.runs[1] == {"@type": "Inherit"}  # référence issue du premier passage
+    assert repo.get_mailbox(1)["permissions_before_suspend"] == first_stored
+
+    # 3) Réactivation : la coupure est levée et la référence **effacée**.
+    reactivated = asyncio.run(
+        mailbox_service.reactivate_mailbox(repo, prov, _cipher(), _PIERRE, 1)
+    )
+    assert reactivated["state"] == "active"
+    assert prov.last_reactivate_reference == {"@type": "Inherit"}
+    assert repo.get_mailbox(1)["permissions_before_suspend"] is None
 
 
 def test_lowered_quota_keeps_existing_mailboxes_and_allows_reactivation(pg):

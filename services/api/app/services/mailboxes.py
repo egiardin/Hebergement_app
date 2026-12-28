@@ -80,6 +80,7 @@ Erreurs
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from contextlib import asynccontextmanager
 
@@ -302,6 +303,22 @@ def _new_password() -> str:
 def _new_op_token() -> str:
     """Jeton **unique** d'opération (compare-and-set) — jamais exposé au client."""
     return secrets.token_urlsafe(24)
+
+
+def _stored_reference(raw: str | None) -> dict | None:
+    """État de **référence** des permissions conservé en base, ou `None`.
+
+    Lit le bloc `permissions` **sérialisé avant** la première écriture distante de
+    la suspension (migration 008). Une valeur absente ou illisible est traitée comme
+    « aucune référence » : la réactivation applique alors son repli documenté.
+    """
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 # Cadence d'attente du **verrou par boîte** et plafond d'attente. L'attente se fait
@@ -582,9 +599,25 @@ async def suspend_mailbox(repo, provisioner, actor: dict, mailbox_id: int, *, or
             return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
 
         # 2) Coupure des **accès** Stalwart, avec preuve de propriété.
+        #
+        #    **État de référence** : le bloc `permissions` **lu avant** la première
+        #    écriture distante est conservé en base pour que la réactivation ne lève
+        #    que les coupures **ajoutées**. Une relance (timeout, réponse ambiguë)
+        #    repasse la référence **déjà conservée** à Stalwart : elle garde **ce
+        #    même** état au lieu de relire un bloc déjà coupé.
+        reference = _stored_reference(claimed.get("permissions_before_suspend"))
+
+        def _remember(snapshot: dict) -> None:
+            repo.set_mailbox_permission_reference(
+                mailbox_id, json.dumps(snapshot), op_token=op_token
+            )
+
         try:
             await provisioner.suspend_account(
-                address, expected_id=claimed.get("stalwart_account_id")
+                address,
+                expected_id=claimed.get("stalwart_account_id"),
+                reference=reference,
+                on_reference=_remember,
             )
         except AccountConflict:
             repo.set_mailbox_state(
@@ -667,6 +700,9 @@ async def reactivate_mailbox(
         op_token = claimed["op_token"]
         address = claimed["address"]
         expected_id = claimed.get("stalwart_account_id")
+        # État de référence conservé à la suspension : la levée ne portera **que**
+        # sur les coupures ajoutées (une permission déjà refusée reste refusée).
+        reference = _stored_reference(claimed.get("permissions_before_suspend"))
 
         # **Même** identifiant chiffré prévu pour l'opération : la reprise comme la
         # réactivation réutilisent le secret conservé par Pierre (la suspension ne
@@ -686,7 +722,7 @@ async def reactivate_mailbox(
                 )
             else:
                 restored = await provisioner.reactivate_account(
-                    address, password, expected_id=expected_id
+                    address, password, expected_id=expected_id, reference=reference
                 )
                 if restored:
                     account_id = expected_id
@@ -731,6 +767,9 @@ async def reactivate_mailbox(
         )
         if written is None:
             return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
+        # La boîte redevient `active` : l'état de référence de la suspension passée
+        # est **effacé** pour que la suspension suivante reparte d'un état neuf.
+        repo.set_mailbox_permission_reference(mailbox_id, None, op_token=op_token)
         updated = repo.set_mailbox_state(mailbox_id, ACTIVE, op_token=op_token)
         if updated is None:
             return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)

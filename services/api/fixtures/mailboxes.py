@@ -40,22 +40,6 @@ def resolve_org_id(cur, domain: str) -> int:
     return row[0]
 
 
-def _stored_password(token: str | None) -> str | None:
-    """Mot de passe clair déjà chiffré pour une boîte, ou `None` si illisible.
-
-    La valeur `'<a-chiffrer>'` pose la ligne d'une boîte **neuve** (voir
-    `dataset.upsert_mailbox`) : elle ne porte aucun secret. Un jeton illisible (clé
-    de chiffrement tournée, valeur corrompue) rend `None` : le rapprochement
-    restera **ambigu** plutôt que d'écraser un compte.
-    """
-    if not token or token == "<a-chiffrer>":
-        return None
-    try:
-        return settings.cipher().decrypt(token.encode("ascii")).decode("utf-8")
-    except Exception:
-        return None
-
-
 async def _ensure_account_with_proof(
     cur,
     admin,
@@ -80,21 +64,17 @@ async def _ensure_account_with_proof(
     arrête l'opérateur (`SystemExit`) — il est **laissé en l'état**, à traiter.
     Aucun secret n'est réinitialisé (`reset_password=False`), aucun message,
     brouillon ou rattachement n'est touché.
-    """
-    record = dataset.mailbox_account(cur, mailbox_id) or ()
-    stored_account_id = record[0] if record else None
-    stored_token = record[1] if record else None
 
-    expected_id = stored_account_id
-    if expected_id is None:
-        stored_password = _stored_password(stored_token)
-        if stored_password is not None:
-            expected_id = await admin.identify_account(address, stored_password)
-            if expected_id is not None:
-                dataset.set_stalwart_account_id(cur, mailbox_id, expected_id)
+    L'identifiant **confirmé** à la création est **enregistré** aussitôt : la boîte
+    est gérable depuis la console dès le provisionnement, sans passage
+    supplémentaire par `fixtures reconcile`.
+    """
+    expected_id = await dataset.proven_account_id(
+        cur, admin, mailbox_id=mailbox_id, address=address
+    )
 
     try:
-        return await admin.ensure_account(
+        account_id = await admin.ensure_account(
             address,
             password,
             description=f"{display_name} — {domain}",
@@ -107,6 +87,8 @@ async def _ensure_account_with_proof(
             "n'est pas reconnue comme gérée par Pierre (adresse identique, preuve "
             "absente) : elle est laissée en l'état, à traiter manuellement."
         )
+    dataset.set_stalwart_account_id(cur, mailbox_id, account_id)
+    return account_id
 
 
 async def ensure_hotel_mailboxes(

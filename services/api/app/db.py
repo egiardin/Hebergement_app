@@ -84,7 +84,8 @@ def get_connection():
 # qui neutralise un **retour tardif** (voir `services/mailboxes.py`).
 _MAILBOX_VIEW = (
     "id, org_id, address, display_name, state, stalwart_account_id, "
-    "credentials_encrypted, op_token, created_at, provisioned_at, suspended_at, "
+    "credentials_encrypted, op_token, permissions_before_suspend, created_at, "
+    "provisioned_at, suspended_at, "
     "last_error"
 )
 
@@ -679,6 +680,31 @@ class PgRepo:
             RETURNING {_MAILBOX_VIEW}
             """,
             (state, state, state, last_error, mailbox_id, op_token),
+        )
+
+    def set_mailbox_permission_reference(
+        self, mailbox_id: int, reference: Optional[str], *, op_token: str
+    ) -> Optional[dict]:
+        """Écrit (ou **efface**) l'**état de référence** des permissions d'une boîte.
+
+        ``reference`` est le bloc `permissions` sérialisé **lu avant** la première
+        écriture distante de la suspension ; ``None`` l'**efface** (à la
+        réactivation, pour que la suspension suivante reparte d'un état neuf).
+
+        La valeur écrite est appliquée **au moment de l'appel** (pas de
+        `COALESCE`) : l'appelant ne rappelle cette méthode **que** lorsqu'il n'a pas
+        déjà de référence (suspension) — une **relance** repasse donc la référence
+        **déjà conservée** à Stalwart et **n'écrase pas** ici. **Conditionné au
+        jeton d'opération** (un retour tardif ne s'applique pas).
+        """
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET permissions_before_suspend = %s
+             WHERE id = %s AND op_token = %s
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (reference, mailbox_id, op_token),
         )
 
     def set_mailbox_credentials(

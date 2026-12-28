@@ -1,0 +1,25 @@
+-- 008 — Conserver l'**état de référence** des permissions d'une boîte avant suspension.
+--
+-- Une suspension coupe les **accès** Stalwart du compte (permissions
+-- `authenticate`, `emailReceive`, `emailSend`) **sans** changer le mode du bloc
+-- `permissions` (`Inherit`/`Merge`/`Replace`) ni les autres réglages. À la
+-- **réactivation**, Pierre ne doit lever **que** les coupures qu'il a lui-même
+-- ajoutées : une permission **déjà refusée** avant la suspension doit **rester**
+-- refusée.
+--
+-- Pour cela, l'état de référence — le bloc `permissions` **tel que lu juste avant
+-- la première écriture distante** — est conservé ici (`JSON` sérialisé). Il est
+-- écrit **avant** d'appeler Stalwart : une **relance** après un timeout ou une
+-- réponse ambiguë réutilise **ce même** état au lieu de relire un bloc déjà coupé.
+-- Il est effacé à la réactivation, pour que la **suspension suivante** reparte d'un
+-- état de référence neuf (jamais d'une valeur périmée).
+--
+-- `db/init.sql` (base gelée) n'est **pas** modifié. Migration **additive**,
+-- **idempotente** et **rejouable** (`ADD COLUMN IF NOT EXISTS`) : les boîtes
+-- existantes gardent la colonne à `NULL` (aucune référence connue) et continuent
+-- de fonctionner ; la réactivation y applique le repli documenté.
+--
+-- Application manuelle, une seule fois :
+--   psql -v ON_ERROR_STOP=1 --single-transaction -f 008_mailbox_permission_reference.sql
+
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS permissions_before_suspend TEXT;

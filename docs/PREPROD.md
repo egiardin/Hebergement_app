@@ -415,7 +415,7 @@ docker exec -i hebergeur_postgres sh -c \
 revenir toute la migration si une instruction échoue. Sur un **clone propre**, les
 deux migrations ont été **appliquées puis rejouées** sans erreur (§1).
 
-### Ordre des migrations (005 → 007)
+### Ordre des migrations (005 → 008)
 
 Les migrations livrées **après** 002/003 s'appliquent **dans l'ordre croissant**
 des préfixes, chacune **additive**, **idempotente** et **rejouable**
@@ -426,12 +426,13 @@ des préfixes, chacune **additive**, **idempotente** et **rejouable**
 | 3 | `005_platform_organizations.sql` | `organizations.status`/`archived_at`, `invitations.org_role`. |
 | 4 | `006_organization_mailboxes.sql` | `organizations.mailbox_quota` + `mailboxes.state` (`provisioning\|active\|suspended\|failed`) et dates. |
 | 5 | `007_mailbox_operations.sql` | `mailboxes.stalwart_account_id` (**preuve de propriété**), `op_token` (**jeton d'opération**), CHECK d'état **élargi** à `suspending`. |
+| 6 | `008_mailbox_permission_reference.sql` | `mailboxes.permissions_before_suspend` (**état de référence** du bloc `permissions` lu avant la première écriture distante, effacé à la réactivation). |
 
 Application (mêmes garanties que §4 : `ON_ERROR_STOP`, `--single-transaction`,
 lecture du SQL par l'entrée standard) :
 
 ```bash
-for m in 005_platform_organizations 006_organization_mailboxes 007_mailbox_operations; do
+for m in 005_platform_organizations 006_organization_mailboxes 007_mailbox_operations 008_mailbox_permission_reference; do
   docker exec -i hebergeur_postgres sh -c \
     'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
     < "services/api/migrations/$m.sql"
@@ -488,6 +489,82 @@ arrêt, réponse perdue) : la base conserve un état **explicite** et **reprenab
   libérés **qu'après** destruction **confirmée** (ou **absence fiable**) du
   compte distant ; sinon l'état est conservé (réponse **502**) et reste
   **reprenable**. Un **compte tiers préexistant n'est jamais détruit**.
+
+### Provisionnement — identifiant distant enregistré dès la création
+
+`fixtures pilot` et `fixtures mailboxes` partagent le **même** chemin de
+provisionnement (`app/services/mailboxes.py` + `fixtures/dataset.py`) : à la
+**création** d'une boîte, l'`id` Stalwart **confirmé** par la réponse JMAP est
+**immédiatement** enregistré dans `mailboxes.stalwart_account_id`. La **gestion
+console** d'une boîte ainsi créée dispose donc de la **preuve de propriété**
+**sans** attendre un `fixtures reconcile`.
+
+- **Rejeu** : relancer la création de la **même** boîte conserve le **même**
+  identifiant et le **même** secret (mot de passe de Pierre et de Stalwart
+  cohérents) ; messages, brouillons et rattachements sont **préservés** — aucun
+  compte n'est recréé.
+- **`fixtures reset`** : la remise à zéro du **jeu de démonstration jetable**
+  n'est plus bloquée par les boîtes provisionnées. La **suppression** d'un compte
+  distant exige toujours une **preuve de propriété** (secret enregistré qui
+  ouvre le compte, ou `stalwart_account_id` confirmé) : un compte **adopté** ou
+  **détruit** sur la **seule égalité d'adresse** est **refusé**
+  (`AccountConflict`, 409) et laissé intact.
+
+### Permissions Stalwart — préservées après suspension et réactivation
+
+Une **suspension** coupe trois permissions (`authenticate`, `emailReceive`,
+`emailSend`) **sans** changer le **mode** du bloc `permissions` (`Inherit`,
+`Merge`, `Replace`) ni les **autres** réglages du compte :
+
+- **État de référence** : juste **avant la première écriture distante**, le bloc
+  `permissions` **tel que lu** est persisté (`mailboxes.permissions_before_suspend`,
+  migration 008). Une **relance** après un **timeout** ou une **réponse ambiguë**
+  réutilise **ce même** état, au lieu de relire un bloc **déjà coupé** — la
+  référence ne dérive donc jamais.
+- **Modes traités** : un compte `Inherit` (« pas de permission personnalisée »)
+  reçoit un bloc `Merge` **neuf** (rien à écraser) ; un compte `Merge` **ou**
+  `Replace` est patché par **chemin**
+  (`permissions/disabledPermissions/<nom>`), ce qui **préserve** le mode et les
+  permissions existantes.
+- **Réactivation** : Pierre ne lève **que** les coupures qu'il a **lui-même**
+  ajoutées ; une permission **déjà refusée** avant la suspension **reste
+  refusée**. La référence est alors **effacée**, pour que la **suspension
+  suivante** reparte d'un état neuf.
+- **Gardes conservées** : le **verrou par boîte** (`pg_try_advisory_lock`), la
+  **garde de propriété** (`stalwart_account_id`) et la **confirmation JMAP** sur
+  l'**identifiant visé** s'appliquent à **chaque** écriture.
+
+### Recette de bout en bout du lot sur Stalwart 1.2.4 réel
+
+> **Distinction réel / simulé.** Les contrôles ci-dessous sont exécutés contre des
+> **services réels** — **PostgreSQL 16.16** et **Stalwart Mail Server 1.2.4**
+> (pile Compose **isolée**, ports dédiés). Les tests de
+> `services/api/tests/` (voir §4) restent des **simulations** en mémoire : ils
+> figent les **règles**, pas le dialogue HTTP/JMAP réel. Aucun secret n'est
+> reproduit ici.
+
+Le scénario rejoue la **montée en charge** du lot : une boîte créée avec la
+**version antérieure** (message **livré**, **brouillon** enregistré,
+**attribution** à un utilisateur), puis les **migrations** du lot, un
+`fixtures reconcile --dry-run`, le **rapprochement réel** et son **rejeu**.
+
+| Contrôle (Stalwart 1.2.4 + PostgreSQL 16 réel) | Attendu | Observé |
+| --- | --- | --- |
+| Rapprochement réel puis rejeu : même boîte, message, brouillon, accès, secret initial | conservés | ✅ |
+| Livraison SMTP **entrante** avant / pendant / après suspension | livrée / **non remise** / livrée | ✅ |
+| Soumission SMTP **authentifiée** avant / pendant / après suspension | acceptée / **refusée** / acceptée | ✅ |
+| Connexion **IMAPS déjà ouverte** avant suspension, relue **sans** être recréée après | invalidée | ✅ (`Account access changed`) |
+| **Nouvelle** connexion (auth JMAP) pendant la suspension | refusée | ✅ |
+| Après réactivation : données **et** droits conservés, dont une restriction `emailSend` **imposée avant** | conservée | ✅ |
+| **Boîte voisine** pendant/après : envoi **et** réception | opérationnels | ✅ |
+| Quotas, concurrence (même adresse), dernière place, compte tiers, sans-preuve, assistance, isolation inter-organisations | conformes | ✅ |
+| Reprise après **réponse perdue** (création / suspension) | reprenable, pas de doublon | ✅ |
+
+Pendant la suspension, le **message entrant n'est pas remis** (le MTA accuse
+`250` au `RCPT` mais la livraison est bloquée par `emailReceive`) : la preuve
+retenue est l'**absence du sujet** dans la boîte (`Email/query`), pas un code de
+refus — un rejet d'`authenticate` côté JMAP **ne validerait pas** à lui seul le
+cas de la connexion **déjà ouverte**.
 
 ### Tests (PostgreSQL 16 réel)
 
