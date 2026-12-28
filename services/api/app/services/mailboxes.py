@@ -38,10 +38,13 @@ possible) → ``suspended`` (suspension **confirmée**) ; ``failed``
 Concurrence et retours tardifs
 ------------------------------------------------------------------------------
 Chaque opération sur une boîte **existante** prend un **verrou par boîte**
-(`PgRepo.mailbox_guard`, verrou consultatif PostgreSQL) qui **sérialise** les
-mutations d'une même boîte **entre processus API** : le temps de l'appel Stalwart,
-une seconde mutation de la même boîte **attend** au lieu d'atteindre le serveur en
-parallèle. L'état est **relu sous le verrou** avant toute écriture.
+(`PgRepo.try_mailbox_guard`, verrou consultatif PostgreSQL) qui **sérialise** les
+mutations d'une même boîte : le temps de l'appel Stalwart, une seconde mutation de
+la même boîte **attend** au lieu d'atteindre le serveur en parallèle. L'attente se
+fait par **tentatives non bloquantes** rendant la main à la boucle d'événements,
+donc elle sérialise aussi bien deux requêtes d'un worker API **mono-processus** que
+deux **processus API** distincts — sans jamais figer l'API. L'état est **relu sous
+le verrou** avant toute écriture.
 
 En complément, chaque opération pose un **jeton d'opération**
 (`mailboxes.op_token`, migration 007) par **compare-and-set strict** : le jeton
@@ -76,7 +79,9 @@ Erreurs
 """
 from __future__ import annotations
 
+import asyncio
 import secrets
+from contextlib import asynccontextmanager
 
 from .. import access, validation
 from ..db import MailboxConflict, OrgArchived, QuotaExceeded
@@ -299,6 +304,45 @@ def _new_op_token() -> str:
     return secrets.token_urlsafe(24)
 
 
+# Cadence d'attente du **verrou par boîte** et plafond d'attente. L'attente se fait
+# par **tentatives non bloquantes** (`pg_try_advisory_lock`) entrecoupées d'un
+# `await asyncio.sleep` : la boucle d'événements reste libre et la requête en attente
+# ne peut donc pas figer le worker API.
+GUARD_POLL_SECONDS = 0.05
+GUARD_WAIT_SECONDS = 30.0
+
+
+@asynccontextmanager
+async def _mailbox_guard(repo, mailbox_id: int):
+    """**Sérialise** les mutations d'une boîte **sans jamais figer la boucle asyncio**.
+
+    Prend le verrou consultatif PostgreSQL par boîte (`PgRepo.try_mailbox_guard`)
+    pour toute la durée de l'opération — **appel Stalwart compris**. Un second
+    appelant de la **même** boîte **attend** la fin du premier avant de relire son
+    état (une réactivation déjà satisfaite devient alors une simple lecture).
+
+    L'attente se fait par **tentatives non bloquantes** rendant la main à la boucle
+    (`await asyncio.sleep`) : indispensable pour une API **mono-processus**, où un
+    `pg_advisory_lock` bloquant **interbloquerait** deux requêtes d'une même boîte.
+    Le verrou étant **côté PostgreSQL**, il sérialise aussi bien deux requêtes du
+    même worker que deux **processus API** distincts ; il est relâché dans tous les
+    cas à la fermeture de la connexion (fin de requête, arrêt brutal compris).
+
+    Le dépassement du plafond d'attente renvoie un **409** reprenable, jamais un
+    état incohérent.
+    """
+    waited = 0.0
+    while not repo.try_mailbox_guard(mailbox_id):
+        if waited >= GUARD_WAIT_SECONDS:
+            raise MailboxError(409, OPERATION_BUSY)
+        await asyncio.sleep(GUARD_POLL_SECONDS)
+        waited += GUARD_POLL_SECONDS
+    try:
+        yield
+    finally:
+        repo.release_mailbox_guard(mailbox_id)
+
+
 def _intended_password(cipher, stored: str | None) -> tuple[str, str]:
     """Mot de passe **prévu** pour une opération : réutilise l'existant, sinon en forge un.
 
@@ -485,7 +529,7 @@ async def create_mailbox(
 
     # Verrou par boîte : la création/réaffirmation du compte Stalwart ne peut pas
     # croiser une autre mutation de la même boîte (y compris d'un autre processus).
-    with repo.mailbox_guard(mailbox_id):
+    async with _mailbox_guard(repo, mailbox_id):
         return await _provision(
             repo, provisioner, cipher, actor, mailbox_id, op_token=op_token
         )
@@ -513,7 +557,7 @@ async def suspend_mailbox(repo, provisioner, actor: dict, mailbox_id: int, *, or
     Erreurs : 403, 404, 409 (compte non maîtrisé), 502 (coupure non confirmée).
     """
     _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
-    with repo.mailbox_guard(mailbox_id):
+    async with _mailbox_guard(repo, mailbox_id):
         # Relecture **sous verrou** : l'état a pu changer avant l'acquisition.
         mailbox = repo.get_mailbox(mailbox_id)
         if mailbox is None:
@@ -607,7 +651,7 @@ async def reactivate_mailbox(
     été abaissé sous l'usage courant. Erreurs : 403, 404, 409, 502.
     """
     _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
-    with repo.mailbox_guard(mailbox_id):
+    async with _mailbox_guard(repo, mailbox_id):
         mailbox = repo.get_mailbox(mailbox_id)
         if mailbox is None:
             raise MailboxError(404, "Boîte introuvable.")
@@ -717,7 +761,7 @@ async def delete_mailbox(
         raise MailboxError(422, "La suppression exige une confirmation explicite.")
     _scoped_mailbox(repo, actor, mailbox_id, org_id, write=True)
 
-    with repo.mailbox_guard(mailbox_id):
+    async with _mailbox_guard(repo, mailbox_id):
         mailbox = repo.get_mailbox(mailbox_id)
         if mailbox is None:
             raise MailboxError(404, "Boîte introuvable.")

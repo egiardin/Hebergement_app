@@ -4,7 +4,6 @@ Le routeur ne parle jamais directement à psycopg2 : il appelle les méthodes de
 `PgRepo`. Les tests injectent un faux dépôt via `app.dependency_overrides`.
 """
 import json
-from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Mapping, Optional
 
@@ -545,39 +544,44 @@ class PgRepo:
             )
             return mailbox_id
 
-    @contextmanager
-    def mailbox_guard(self, mailbox_id: int):
-        """**Sérialise** les mutations d'une même boîte entre processus API.
+    def try_mailbox_guard(self, mailbox_id: int) -> bool:
+        """**Tente** d'acquérir le verrou par boîte **sans attendre**.
 
-        Prend un verrou consultatif PostgreSQL (`pg_advisory_lock`, espace de
-        nommage `MAILBOX_LOCK_NAMESPACE`, clé = `mailbox_id`) pour la **durée de
-        l'opération** — y compris l'appel Stalwart : un second processus qui mute
-        la **même** boîte **attend** la fin de la première avant de relire son état.
-        Le verrou est **de session** : il survit aux `COMMIT` intermédiaires et est
-        de toute façon relâché à la fermeture de la connexion (fin de requête),
-        même en cas d'arrêt brutal du processus.
+        Utilise `pg_try_advisory_lock` (espace de nommage
+        `MAILBOX_LOCK_NAMESPACE`, clé = `mailbox_id`) : renvoie `True` si le verrou
+        est pris, `False` **immédiatement** s'il est déjà détenu par une autre
+        session. L'appelant (une route **async**) choisit alors d'**attendre en
+        rendant la main** à la boucle d'événements, au lieu de la figer : un
+        `pg_advisory_lock` bloquant interbloquerait un worker API
+        **mono-processus** (deux requêtes sur la même boucle d'événements).
 
-        Le verrou ne remplace **pas** le compare-and-set du jeton d'opération : il
+        Le verrou est **de session** : il sérialise aussi les mutations venues de
+        **processus API distincts** (la clé vit dans PostgreSQL) et est relâché par
+        `release_mailbox_guard`, ou de toute façon à la fermeture de la connexion
+        (fin de requête, y compris en cas d'arrêt brutal du processus). Il ne
+        remplace **pas** le compare-and-set du jeton d'opération : le verrou
         empêche deux mutations **simultanées** d'atteindre Stalwart, le jeton
         neutralisant en plus un **retour tardif**.
         """
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT pg_advisory_lock(%s, %s)",
+                "SELECT pg_try_advisory_lock(%s, %s)",
                 (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
             )
+            row = cur.fetchone()
+        return bool(row[0]) if row else False
+
+    def release_mailbox_guard(self, mailbox_id: int) -> None:
+        """Relâche le verrou par boîte (sans effet s'il n'est pas détenu)."""
         try:
-            yield
-        finally:
-            try:
-                with self.conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT pg_advisory_unlock(%s, %s)",
-                        (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
-                    )
-            except Exception:
-                # Connexion déjà invalidée : le verrou sera libéré à sa fermeture.
-                pass
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_unlock(%s, %s)",
+                    (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
+                )
+        except Exception:
+            # Connexion déjà invalidée : le verrou tombera avec la session.
+            pass
 
     def claim_mailbox_operation(
         self,

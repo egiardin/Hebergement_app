@@ -7,7 +7,6 @@ permissions sans base PostgreSQL ni Docker.
 import os
 import sys
 import threading
-from contextlib import contextmanager
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -302,18 +301,24 @@ class FakeRepo:
             mailbox["credentials_encrypted"] = credentials_encrypted
         return dict(mailbox)
 
-    @contextmanager
-    def mailbox_guard(self, mailbox_id):
-        """**Sérialise** les mutations d'une même boîte (équivalent du verrou SQL).
+    def try_mailbox_guard(self, mailbox_id):
+        """**Tente** d'acquérir le verrou par boîte (miroir de `pg_try_advisory_lock`).
 
-        Miroir en mémoire du verrou consultatif `PgRepo.mailbox_guard` : un
-        `threading.Lock` **par boîte** fait **attendre** une seconde mutation de la
-        même boîte au lieu de la laisser croiser la première. Les mutations de
-        boîtes **différentes** restent indépendantes.
+        Miroir en mémoire du verrou consultatif `PgRepo.try_mailbox_guard` : un
+        `threading.Lock` **par boîte**, pris **sans attendre** (`blocking=False`).
+        L'appelant qui échoue **rend la main** et réessaie — jamais de blocage de la
+        boucle d'événements, donc deux requêtes d'un worker **mono-processus** ne
+        s'interbloquent pas. Les mutations de boîtes **différentes** restent
+        indépendantes.
         """
         lock = self._mailbox_locks.setdefault(int(mailbox_id), threading.Lock())
-        with lock:
-            yield
+        return lock.acquire(blocking=False)
+
+    def release_mailbox_guard(self, mailbox_id):
+        """Relâche le verrou par boîte (miroir de `pg_advisory_unlock`)."""
+        lock = self._mailbox_locks.get(int(mailbox_id))
+        if lock is not None and lock.locked():
+            lock.release()
 
     def list_mailboxes_missing_account(self, org_id=None):
         """Boîtes **sans preuve de rattachement** (`stalwart_account_id` vide)."""

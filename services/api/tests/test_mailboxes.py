@@ -504,6 +504,59 @@ def test_concurrent_delete_and_reactivation_stay_consistent(
         assert address in provisioner.accounts
 
 
+def test_concurrent_reactivations_on_one_event_loop_do_not_deadlock(
+    mail_client, admin_user, fake_repo
+):
+    """Deux réactivations concurrentes sur **une seule** boucle d'événements.
+
+    Un worker API **mono-processus** sert toutes les requêtes sur la **même**
+    boucle : le verrou par boîte ne doit donc **jamais** bloquer le thread. Avec un
+    verrou bloquant, la seconde requête figerait la boucle pendant que la première
+    attend Stalwart — les deux s'interbloqueraient (panne totale du worker). On
+    exige ici que les deux aboutissent : l'une réactive, l'autre **relit** un état
+    déjà `active`.
+    """
+    cipher = Fernet(FERNET_KEY)
+    address = "contact@hotel-a.localhost"
+    password = "secret-conserve-par-pierre"
+    row = fake_repo._find_mailbox(1)
+    row["state"] = "suspended"
+    row["stalwart_account_id"] = "id-contact"
+    row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+
+    class SlowProvisioner(FakeProvisioner):
+        """Comme Stalwart : la réactivation **suspend** (attend le réseau)."""
+
+        async def reactivate_account(self, address, password, *, expected_id=None):
+            await asyncio.sleep(0.05)
+            return await super().reactivate_account(
+                address, password, expected_id=expected_id
+            )
+
+    slow = SlowProvisioner()
+    slow.accounts[address] = "id-contact"
+
+    done: dict = {}
+
+    async def two_concurrent():
+        done["results"] = await asyncio.gather(
+            service.reactivate_mailbox(fake_repo, slow, cipher, admin_user, 1),
+            service.reactivate_mailbox(fake_repo, slow, cipher, admin_user, 1),
+        )
+
+    # Un verrou bloquant figerait la boucle : le fil ne rendrait jamais la main.
+    # On borne donc l'attente (`join`) pour **échouer** au lieu de suspendre la suite.
+    worker = threading.Thread(target=lambda: asyncio.run(two_concurrent()), daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), "boucle d'événements figée : verrou bloquant (interblocage)"
+    assert [r["state"] for r in done["results"]] == ["active", "active"]
+    assert fake_repo.get_mailbox(1)["state"] == "active"
+    stored = cipher.decrypt(fake_repo.get_mailbox(1)["credentials_encrypted"].encode()).decode()
+    assert stored == password
+    assert slow.created[address] == password
+
+
 def test_reactivation_allowed_even_below_usage(mail_client, admin_user, fake_repo):
     mail_client.post("/api/admin/organizations/1/mailboxes/1/suspend", headers=_header(admin_user))
     _set_quota(fake_repo, 1, 0)  # quota abaissé sous l'usage
