@@ -587,13 +587,26 @@ courant) et le **répertoire temporaire**. **Aucune base n'est `DROP`pée** au
 démarrage.
 
 Un **contrôle préalable** vérifie qu'aucune de ces ressources n'est **déjà
-occupée** : dans ce cas le script **s'arrête sans rien modifier**. Le **nettoyage**
+occupée** : dans ce cas le script **s'arrête sans rien modifier**. Le nettoyage
 (y compris après un **échec à mi-parcours**) ne retire **que** les ressources que
-**cette** exécution a **effectivement créées** ; un contrôle préalable en échec ne
-déclenche **aucune** suppression. Ce comportement est **vérifié** par des
-**témoins jetables** (base, conteneur et répertoire aux **noms exacts** de
-l'exécution) : après une **collision** simulée et un **échec de démarrage**, les
-témoins restent **intacts**.
+**cette** exécution a **effectivement créées** — et **jamais** une ressource
+**préexistante**, même si l'échec survient **avant** la création des témoins.
+Chaque ressource est **enregistrée dès que sa création est confirmée** : la base
+et le répertoire le sont **avant** leur initialisation, et un conteneur d'API
+**avant** son contrôle de santé (création et démarrage **séparés**, l'
+**identifiant Docker** renvoyé servant au nettoyage). La **présence** d'un
+conteneur ou d'un répertoire ne vaut donc **jamais** preuve d'appartenance.
+
+Ce comportement est **vérifié** par des **scénarios simulés** : chaque **témoin**
+porte un **nom propre à l'exécution**, est **enregistré dès sa création** et
+n'est retiré **que** par le registre qui l'a créé. Sont contrôlés : la
+**collision** (base, conteneur, répertoire aux **noms de l'exécution**) qui
+laisse les témoins **intacts** et **ne déclenche aucune suppression** ; une
+**collision précoce** qui laisse **intacts** des conteneurs et répertoires
+témoins **préexistants** ; le **nettoyage sélectif** (seules les ressources
+**enregistrées** partent) ; et un conteneur **réellement créé** dont le
+**contrôle de santé échoue**, **retiré par le chemin normal** (registre de
+l'exécution) sans ajout manuel au registre.
 
 #### Commandes
 
@@ -624,6 +637,34 @@ documenté**, un `fixtures reconcile --dry-run`, le **rapprochement réel** et s
 `$draft`) : **aucune attente figée** (total de messages, témoin supposé dans
 `Junk`) n'est utilisée.
 
+#### Codes de sortie
+
+Le script rend un **code non nul** dès que la recette est **interrompue** ou
+**incomplète** :
+
+| Situation | Code | Bilan affiché |
+| --- | --- | --- |
+| Collision (ressource préexistante au nom de l'exécution) | `1` | `Stalwart réel : non exécuté` + `recette interrompue` |
+| Exception / échec d'étape **après** les simulations, **avant** les contrôles Stalwart | `1` | simulations vertes + `Stalwart réel : non exécuté` |
+| Contrôle **simulé** en échec | `1` | contrôle listé en échec |
+| Contrôle **Stalwart réel** en échec, ou **aucun** contrôle réel (`0/0`) | `1` | `non exécuté` |
+| Simulations **et** contrôles réels **tous verts** | `0` | `20/20` + `14/14` |
+
+Des **simulations vertes ne suffisent pas** à valider un rejeu réel : un résultat
+Stalwart à **`0/0`** est affiché « **non exécuté** » et rend un code non nul.
+L'échec est **propagé après le nettoyage** des ressources de l'exécution.
+
+**Échec préalable — observé.** Base `recette_conservation_fail1` rendue
+**préexistante** avant l'exécution : les **témoins** de collision échouent dès
+leur création, le script **s'arrête**, **`EXIT=1`**, la base préexistante reste
+**intacte** ; bilan « Scénarios simulés `0/0` / Stalwart réel : **non exécuté** /
+recette interrompue ».
+
+**Échec après simulations — observé.** Commit antérieur **inexistant**
+(`RECETTE_PREV_SHA=0000…`) : simulations **`16/16`**, puis « étape "extraction du
+code antérieur" échouée (code `128`) », **`EXIT=1`**, bilan « Stalwart réel :
+**non exécuté** » ; la base créée par l'exécution est **nettoyée**.
+
 #### Résultat observé (rejeu réel)
 
 **Stalwart réel — `14/14` contrôles réussis** (conservation de la boîte témoin) :
@@ -645,18 +686,28 @@ documenté**, un `fixtures reconcile --dry-run`, le **rapprochement réel** et s
 | Rapprochement **réel** puis **rejeu** : même état | stable | ✅ |
 | La boîte témoin fait partie des **boîtes rapprochées** | incluse | ✅ |
 
-**Scénarios simulés — `11/11` contrôles réussis** (panne, collision, secret
-remplacé, retrait des secrets) — **distincts** des résultats Stalwart réels :
+**Scénarios simulés — `20/20` contrôles réussis** (panne, collision, nettoyage
+sélectif, secret remplacé, retrait des secrets, code de sortie) — **distincts**
+des résultats Stalwart réels :
 
 | Scénario simulé | Attendu | Observé |
 | --- | --- | --- |
 | Collision base/conteneur/répertoire : arrêt **sans modification** | arrêt | ✅ |
 | Les témoins restent **intacts** après le contrôle en échec | intacts | ✅ |
 | Un contrôle préalable en échec **ne déclenche aucune suppression** | aucune | ✅ |
-| Échec en démarrage : **seules** les ressources créées sont retirées | sélectif | ✅ |
+| Nettoyage **sélectif** : seules les ressources **enregistrées** sont retirées | sélectif | ✅ |
+| Collision **précoce** : conteneurs et répertoires témoins **préexistants** intacts | intacts | ✅ |
+| Conteneur **réellement créé** dont la **santé échoue** : nettoyé par le **chemin normal** | nettoyé | ✅ |
 | Échec volontaire : nom d'étape et **code de sortie** conservés | lisibles | ✅ |
 | Secret **factice** (URL, `stdout`, `stderr`) **absent** de l'erreur et de la trace | retiré | ✅ |
 | Diagnostic lisible masquant la valeur sensible (`***`) | masqué | ✅ |
+| **Sortie longue** : nom d'étape et code de sortie conservés | lisibles | ✅ |
+| Secret **à cheval** sur la troncature : **aucun fragment** dans le diagnostic ni la trace | retiré | ✅ |
+| Échec au contrôle préalable (simulations vertes seules) : **code non nul** | non nul | ✅ |
+| Recette **interrompue** après simulations vertes : **code non nul** | non nul | ✅ |
+| Contrôle **Stalwart réel** en échec : **code non nul** | non nul | ✅ |
+| Simulations vertes **et** contrôles réels verts : **code nul** | nul | ✅ |
+| Résultat Stalwart à **`0/0`** affiché « **non exécuté** » | non exécuté | ✅ |
 | Boîte jetable : le **secret initial** ouvre le compte | ouvre | ✅ |
 | Simulation : le secret du compte est **remplacé** | remplacé | ✅ |
 | Le **nouveau** secret ouvre le **même** compte | même compte | ✅ |

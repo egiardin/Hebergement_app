@@ -30,9 +30,18 @@ exécution a effectivement créées ; un contrôle préalable en échec ne décl
 arguments bruts : en cas d'échec il ne conserve que le **nom de l'étape**, le
 **code de sortie** et un **diagnostic lisible**, d'où toute valeur sensible
 (mots de passe, clé de chiffrement, secrets présents dans les URL, `stdout` ou
-`stderr`) est **retirée**. Un scénario **simulé** vérifie qu'un **échec
-volontaire** portant un **secret factice** ne le laisse fuiter ni dans la
-sortie ni dans la trace d'exception.
+`stderr`) est **retirée**. `stdout` et `stderr` sont **concaténés** puis
+**assainis dans leur intégralité** *avant* d'être tronqués : un secret à cheval
+sur la limite de troncature est masqué **en entier**, jamais coupé en un
+fragment qui échapperait au retrait. Un scénario **simulé** vérifie qu'un
+**échec volontaire** portant un **secret factice** ne le laisse fuiter ni dans
+la sortie ni dans la trace d'exception.
+
+**Code de sortie.** Une **collision**, une **exception**, un **contrôle en
+échec** ou une recette **réelle incomplète** (aucun contrôle Stalwart, ou un
+contrôle en échec) rendent un **code non nul** : des **simulations vertes** ne
+suffisent **pas** à valider un rejeu réel. Un résultat Stalwart à **0/0** est
+affiché comme **« non exécuté »**. L'échec est **propagé après le nettoyage**.
 
 La pile (PostgreSQL + Stalwart) est **supposée lancée** : le script crée une
 **base dédiée** et deux conteneurs d'API éphémères (code antérieur / code
@@ -346,7 +355,10 @@ def sh(args: list[str], *, check: bool = True, stdin: str | None = None,
     except subprocess.TimeoutExpired:
         raise StepFailure(label, -1, f"délai dépassé après {timeout} s") from None
     if check and proc.returncode != 0:
-        diagnostic = (proc.stdout or "") + (proc.stderr or "")
+        # **Assainir d'abord**, tronquer ensuite : un secret à cheval sur la
+        # limite de troncature est masqué **en entier**, jamais coupé en un
+        # fragment qui échapperait au retrait.
+        diagnostic = redact((proc.stdout or "") + (proc.stderr or ""))
         raise StepFailure(label, proc.returncode, diagnostic[-1200:])
     return proc
 
@@ -443,15 +455,25 @@ def wait_api(port: str, name: str) -> None:
     raise StepFailure("démarrage de l'API", -1, f"{name} (port {port}) indisponible")
 
 
-def run_api_container(name: str, port: str, app_dir: Path | None, fixtures_dir: Path | None) -> None:
-    mounts = ["-v", f"{WORKDIR}:/recette:ro"]
-    mounts += ["-v", f"{WORKDIR / 'documents'}:/data/documents"]
+def run_api_container(name: str, port: str, app_dir: Path | None, fixtures_dir: Path | None,
+                      *, wait=wait_api) -> str:
+    """Crée puis démarre un conteneur d'API, et renvoie son **ID Docker**.
+
+    La **création** et le **démarrage** sont séparés : le conteneur est
+    **enregistré dès que sa création est confirmée** (donc *avant* le contrôle de
+    santé), de sorte qu'un contrôle de santé en échec le fait retirer par le
+    **chemin normal** (registre de l'exécution), sans ajout manuel au registre.
+    """
+    mounts: list[str] = []
+    if WORKDIR.exists():  # montages seulement si le répertoire de recette existe
+        mounts += ["-v", f"{WORKDIR}:/recette:ro",
+                   "-v", f"{WORKDIR / 'documents'}:/data/documents"]
     if app_dir is not None:
         mounts += ["-v", f"{app_dir}:/app/app:ro"]
     if fixtures_dir is not None:
         mounts += ["-v", f"{fixtures_dir}:/app/fixtures:ro"]
-    sh([
-        "docker", "run", "-d", "--name", name, "--network", CFG["network"],
+    created = sh([
+        "docker", "create", "--name", name, "--network", CFG["network"],
         "-p", f"{port}:8000", *mounts,
         "-e", f"DATABASE_URL=postgresql://{CFG['pg_user']}:{CFG['pg_password']}@postgres:5432/{CFG['db']}",
         "-e", f"JWT_SECRET={CFG['jwt_secret']}",
@@ -465,21 +487,24 @@ def run_api_container(name: str, port: str, app_dir: Path | None, fixtures_dir: 
         "-e", "DOCUMENTS_DIR=/data/documents",
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         CFG["image"],
-    ], step="démarrage de l'API")
-    wait_api(port, name)
-    CREATED["containers"].add(name)
+    ], step="création de l'API")
+    container_id = created.stdout.strip()
+    CREATED["containers"].add(container_id)  # enregistré **avant** le contrôle de santé
+    sh(["docker", "start", container_id], step="démarrage de l'API")
+    wait(port, name)
+    return container_id
 
 
-def remove_container(name: str) -> None:
-    if name in CREATED["containers"]:
-        sh(["docker", "rm", "-f", name], check=False, step="arrêt conteneur")
-        CREATED["containers"].discard(name)
+def remove_container(container_id: str) -> None:
+    if container_id in CREATED["containers"]:
+        sh(["docker", "rm", "-f", container_id], check=False, step="arrêt conteneur")
+        CREATED["containers"].discard(container_id)
 
 
 # --- Propriété des ressources : nettoyage sélectif ---------------------------------
 
 def new_ownership() -> dict:
-    return {"databases": set(), "containers": set(), "workdir": None}
+    return {"databases": set(), "containers": set(), "dirs": set(), "workdir": None}
 
 
 CREATED = new_ownership()
@@ -488,18 +513,21 @@ CREATED = new_ownership()
 def cleanup(*, keep: bool = False) -> None:
     """Retire **uniquement** les ressources que cette exécution a créées.
 
-    Sans `keep`, supprime les conteneurs, le répertoire temporaire et la base
-    **créés par cette exécution** — jamais une ressource préexistante. Un contrôle
-    préalable en échec laisse donc l'état inchangé : rien n'a été enregistré.
+    Sans `keep`, supprime les conteneurs, les répertoires et la base **créés par
+    cette exécution** — jamais une ressource préexistante. Un contrôle préalable
+    en échec laisse donc l'état inchangé : rien n'a été enregistré.
     """
     if keep:
         return
-    for name in sorted(CREATED["containers"], reverse=True):
-        sh(["docker", "rm", "-f", name], check=False, step="nettoyage")
+    for cid in sorted(CREATED["containers"], reverse=True):
+        sh(["docker", "rm", "-f", cid], check=False, step="nettoyage")
     CREATED["containers"].clear()
     if CREATED["workdir"] is not None:
         shutil.rmtree(CREATED["workdir"], ignore_errors=True)
         CREATED["workdir"] = None
+    for path in sorted(CREATED["dirs"], key=str, reverse=True):
+        shutil.rmtree(path, ignore_errors=True)
+    CREATED["dirs"].clear()
     for name in sorted(CREATED["databases"], reverse=True):
         psql_db("postgres", ["-q", "-c", f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'],
                 check=False, step="nettoyage")
@@ -554,41 +582,49 @@ def preflight() -> None:
 
 def prepare_workdir() -> None:
     WORKDIR.mkdir(parents=True)
+    CREATED["workdir"] = WORKDIR  # enregistré **dès la création**, avant l'initialisation
     (WORKDIR / "documents").mkdir()
     PROBE_PATH.write_text(PROBE_SOURCE)
-    CREATED["workdir"] = WORKDIR
 
 
 def prove_guards() -> None:
-    """Scénarios **simulés** : collision et échec de démarrage laissent les témoins intacts.
+    """Scénarios **simulés** : collisions et nettoyage **sélectif**.
 
-    On crée des **témoins jetables** aux noms **exacts** de l'exécution, on
-    déclenche le contrôle préalable (collision) et le nettoyage, puis on vérifie
-    qu'aucun témoin n'a été touché. Tous les témoins sont retirés ensuite.
+    Chaque témoin porte un **nom propre à l'exécution** et est **enregistré dès
+    sa création confirmée** dans un registre **local** au scénario. Le nettoyage
+    ne retire **que** ce registre : une ressource **préexistante** (collision)
+    reste **intacte**, y compris si l'échec survient **avant** la création des
+    témoins. Le nettoyage de l'exécution (`cleanup`) n'enlève, lui, que les
+    ressources qu'**elle** a enregistrées.
     """
-    step("Scénarios simulés — collision et nettoyage sélectif")
-    sentinel_db = CFG["db"]
-    sentinel_ct = CFG["prelot_name"]
-    sentinel_dir = WORKDIR
-    owned_ct = f"{CFG['current_name']}-owned"
-    foreign_ct = f"{CFG['current_name']}-foreign"
-    owned_dir = Path(tempfile.gettempdir()) / f"recette-owned-{RUN_ID}"
-    foreign_dir = Path(tempfile.gettempdir()) / f"recette-foreign-{RUN_ID}"
-    db_ready = ct_ready = dir_ready = False
+    step("Scénarios simulés — collisions et nettoyage sélectif")
+    guards = new_ownership()  # registre **local** : ce que *ce scénario* a créé
+
+    def remember(kind: str, value) -> None:
+        guards[kind].add(value)
+
+    # Témoins de collision : **noms de l'exécution** (pour déclencher le contrôle
+    # préalable) — ils simulent des ressources préexistantes.
+    sentinel_db, sentinel_ct, sentinel_dir = CFG["db"], CFG["prelot_name"], WORKDIR
+    # Témoins auxiliaires : **noms propres** au scénario.
+    owned_ct = f"recette-guards-owned-{RUN_ID}"
+    foreign_ct = f"recette-guards-foreign-{RUN_ID}"
+    owned_dir = Path(tempfile.gettempdir()) / f"recette-guards-owned-{RUN_ID}"
+    foreign_dir = Path(tempfile.gettempdir()) / f"recette-guards-foreign-{RUN_ID}"
     try:
-        # Témoins jetables, créés **hors** de l'exécution (donc jamais « à nous »).
+        # Témoins de collision, enregistrés **dès leur création confirmée**.
         psql_db("postgres", ["-v", "ON_ERROR_STOP=1", "-q",
                              "-c", f'CREATE DATABASE "{sentinel_db}" OWNER "{CFG["pg_user"]}"'],
                 step="témoin base")
-        db_ready = True
+        remember("databases", sentinel_db)
         psql_db(sentinel_db, ["-v", "ON_ERROR_STOP=1", "-q", "-c", "CREATE TABLE temoin(id int)"],
                 step="témoin base")
         sh(["docker", "create", "--name", sentinel_ct, CFG["image"], "/bin/true"],
            step="témoin conteneur")
-        ct_ready = True
+        remember("containers", sentinel_ct)
         sentinel_dir.mkdir(parents=True)
+        remember("dirs", sentinel_dir)
         (sentinel_dir / "temoin.txt").write_text("intact")
-        dir_ready = True
 
         # (1) Contrôle préalable en échec : arrêt, témoins non modifiés.
         blocked = False
@@ -601,42 +637,83 @@ def prove_guards() -> None:
         check(_sentinels_intact(sentinel_db, sentinel_ct, sentinel_dir),
               "les témoins restent intacts après le contrôle en échec", section="sim")
 
-        # (2) Nettoyage appelé alors que rien n'a été créé : aucune suppression.
+        # (2) Nettoyage appelé alors que l'exécution n'a rien créé : aucune
+        #     suppression (ni des témoins, ni d'une ressource préexistante).
         cleanup(keep=False)
         check(_sentinels_intact(sentinel_db, sentinel_ct, sentinel_dir),
               "un contrôle préalable en échec ne déclenche aucune suppression", section="sim")
 
-        # (3) Échec au démarrage : le nettoyage ne retire QUE ce qui a été créé.
+        # (3) Nettoyage sélectif : seules les ressources **enregistrées** partent.
         sh(["docker", "create", "--name", owned_ct, CFG["image"], "/bin/true"],
            step="témoin owned")
+        remember("containers", owned_ct)
         sh(["docker", "create", "--name", foreign_ct, CFG["image"], "/bin/true"],
            step="témoin foreign")
+        remember("containers", foreign_ct)  # créé par le scénario → retiré par lui seul
         owned_dir.mkdir(parents=True)
+        remember("dirs", owned_dir)
         (owned_dir / "ours.txt").write_text("x")
         foreign_dir.mkdir(parents=True)
+        remember("dirs", foreign_dir)
         (foreign_dir / "foreign.txt").write_text("x")
+        # Seules `owned_*` sont enregistrées **côté exécution** : `foreign_*`
+        # simule une ressource qui n'appartient pas à l'exécution.
         CREATED["containers"].add(owned_ct)
-        CREATED["workdir"] = owned_dir
+        CREATED["dirs"].add(owned_dir)
         cleanup(keep=False)
         check(not container_exists(owned_ct) and container_exists(foreign_ct)
               and not owned_dir.exists() and foreign_dir.exists(),
-              "échec en démarrage : seules les ressources créées sont retirées",
+              "nettoyage sélectif : seules les ressources créées sont retirées",
+              section="sim")
+
+        # (4) Régression — collision **précoce** : les témoins **préexistants**
+        #     (conteneur et répertoire) ne sont jamais retirés par le nettoyage.
+        pre_ct = f"recette-guards-preexisting-{RUN_ID}"
+        pre_dir = Path(tempfile.gettempdir()) / f"recette-guards-preexisting-{RUN_ID}"
+        sh(["docker", "create", "--name", pre_ct, CFG["image"], "/bin/true"],
+           step="témoin préexistant")
+        remember("containers", pre_ct)
+        pre_dir.mkdir(parents=True)
+        remember("dirs", pre_dir)
+        early_blocked = False
+        try:
+            preflight()
+        except Collision:
+            early_blocked = True
+        cleanup(keep=False)
+        check(early_blocked and container_exists(pre_ct) and pre_dir.exists(),
+              "collision précoce : conteneurs et répertoires témoins préexistants intacts",
+              section="sim")
+
+        # (5) Régression — un conteneur **réellement créé** dont le contrôle de
+        #     santé échoue est retiré par le **chemin normal** (registre de
+        #     l'exécution), sans ajout manuel au registre dans ce scénario.
+        ghost = f"recette-guards-ghost-{RUN_ID}"
+
+        def failing_health(port, name):
+            raise StepFailure("démarrage de l'API", -1, f"{name} (santé simulée en échec)")
+
+        health_failed = False
+        try:
+            run_api_container(ghost, "18009", None, None, wait=failing_health)
+        except StepFailure:
+            health_failed = True
+        cleanup(keep=False)  # chemin normal : seules les ressources enregistrées partent
+        check(health_failed and not container_exists(ghost),
+              "conteneur créé dont la santé échoue : nettoyé par le chemin normal",
               section="sim")
     finally:
-        if ct_ready:
-            sh(["docker", "rm", "-f", sentinel_ct], check=False, step="retrait témoin")
-        if db_ready:
-            psql_db("postgres", ["-q", "-c", f'DROP DATABASE IF EXISTS "{sentinel_db}" WITH (FORCE)'],
+        # On ne retire **que** ce que le scénario a enregistré : jamais une
+        # ressource préexistante dont la création n'a pas été confirmée.
+        for cid in sorted(guards["containers"], reverse=True):
+            sh(["docker", "rm", "-f", cid], check=False, step="retrait témoin")
+        for name in sorted(guards["databases"], reverse=True):
+            psql_db("postgres", ["-q", "-c", f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'],
                     check=False, step="retrait témoin")
-        if dir_ready:
-            shutil.rmtree(sentinel_dir, ignore_errors=True)
-        for name in (owned_ct, foreign_ct):
-            if container_exists(name):
-                sh(["docker", "rm", "-f", name], check=False, step="retrait témoin")
-        shutil.rmtree(owned_dir, ignore_errors=True)
-        shutil.rmtree(foreign_dir, ignore_errors=True)
-        CREATED["containers"].clear()
-        CREATED["workdir"] = None
+        for path in sorted(guards["dirs"], key=str, reverse=True):
+            shutil.rmtree(path, ignore_errors=True)
+        if guards["workdir"] is not None:
+            shutil.rmtree(guards["workdir"], ignore_errors=True)
 
 
 def prove_redaction() -> None:
@@ -666,6 +743,31 @@ def prove_redaction() -> None:
           section="sim")
     check(fake not in redact(leaked) and "***" in redact(leaked),
           "le diagnostic lisible masque la valeur sensible par ***", section="sim")
+
+    # Longue sortie : un secret factice **à cheval** sur la limite de troncature.
+    # Assainir d'abord fait disparaître le secret **en entier** — la troncature
+    # ne peut donc pas laisser survivre un fragment qui échapperait au retrait.
+    long_fake = "faux-" + uuid.uuid4().hex          # mot de passe factice
+    register_secret(long_fake)
+    after = "y" * 1190                              # repousse le secret avant la limite
+    leaky = long_fake + after                       # secret au début, ~1227 caractères
+    window = max(0, len(leaky) - 1200)              # début de la fenêtre tronquée (1200)
+    surviving = leaky[window:len(long_fake)]        # fragment du secret qui survivait avant
+    long_caught: StepFailure | None = None
+    try:
+        sh(["sh", "-c", f"printf '%s' '{leaky}' 1>&2; exit 5"], step="étape longue")
+    except StepFailure as exc:
+        long_caught = exc
+    long_trace = "" if long_caught is None else f"{long_caught}\n{long_caught.diagnostic}"
+    check(long_caught is not None and long_caught.code == 5
+          and long_caught.step_name == "étape longue",
+          "sortie longue : le nom de l'étape et le code de sortie sont conservés",
+          f"étape={long_caught.step_name if long_caught else None} "
+          f"code={long_caught.code if long_caught else None}", section="sim")
+    check(bool(surviving) and surviving in leaky[-1200:] and surviving not in long_trace
+          and long_fake not in long_trace,
+          "un secret à cheval sur la troncature ne laisse aucun fragment (diagnostic et trace)",
+          f"fragment retiré={len(surviving)} caractères", section="sim")
 
 
 def _sentinels_intact(db: str, ct: str, path: Path) -> bool:
@@ -701,7 +803,7 @@ def create_database() -> None:
     psql_db("postgres", ["-v", "ON_ERROR_STOP=1", "-q",
                          "-c", f'CREATE DATABASE "{CFG["db"]}" OWNER "{CFG["pg_user"]}"'],
             step="création de la base")
-    CREATED["databases"].add(CFG["db"])
+    CREATED["databases"].add(CFG["db"])  # enregistré **dès la création**, avant l'initialisation
     psql((REPO / "db" / "init.sql").read_text())
     migrations = sorted((REPO / "services" / "api" / "migrations").glob("0*.sql"))
     applied = []
@@ -967,27 +1069,93 @@ def run_reconciliation(state: dict, current_container: str) -> None:
     (WORKDIR / "reconcile.json").write_text(json.dumps(outputs, ensure_ascii=False, indent=2))
 
 
-def print_summaries() -> int:
+def real_summary(real_ok: int, real_n: int) -> tuple[str, str]:
+    """Bilan Stalwart réel : « non exécuté » quand aucun contrôle n'a tourné (0/0)."""
+    label = "Stalwart réel (conservation de la boîte témoin)"
+    if real_n == 0:
+        return label, "non exécuté"
+    return label, f"{real_ok}/{real_n}"
+
+
+def exit_status(run_failed: bool) -> int:
+    """Code de sortie : **non nul** dès que la recette est interrompue ou incomplète.
+
+    Une collision, une exception (`run_failed`), un contrôle en échec ou une
+    recette **réelle incomplète** (aucun contrôle Stalwart, ou un contrôle en
+    échec) donnent un code non nul : des **simulations vertes ne suffisent pas**
+    à valider un rejeu réel.
+    """
+    real_checks = [ok for section, ok, _, _ in RESULTS if section == "real"]
+    any_failed = any(not ok for _, ok, _, _ in RESULTS)
+    if run_failed or any_failed or not real_checks or not all(real_checks):
+        return 1
+    return 0
+
+
+def print_summaries(*, run_failed: bool = False) -> int:
     step("Résultats")
     sim_ok = sum(1 for section, ok, _, _ in RESULTS if section == "sim" and ok)
     sim_n = sum(1 for section, _, _, _ in RESULTS if section == "sim")
     real_ok = sum(1 for section, ok, _, _ in RESULTS if section == "real" and ok)
     real_n = sum(1 for section, _, _, _ in RESULTS if section == "real")
+    label, value = real_summary(real_ok, real_n)
     out(f"  Scénarios simulés (panne / collision / secret remplacé) : {sim_ok}/{sim_n}")
-    out(f"  Stalwart réel (conservation de la boîte témoin)        : {real_ok}/{real_n}")
-    failed = [label for _, ok, label, _ in RESULTS if not ok]
+    out(f"  {label:<52}: {value}")
+    failed = [name for _, ok, name, _ in RESULTS if not ok]
     if failed:
         out("  ✗ contrôles en échec :")
-        for label in failed:
-            out(f"      - {label}")
-        return 1
-    return 0
+        for name in failed:
+            out(f"      - {name}")
+    if run_failed:
+        out("  ✗ recette interrompue : le rejeu réel n'est pas validé")
+    elif real_n == 0:
+        out("  ✗ aucun contrôle Stalwart réel : des simulations vertes ne valident pas le rejeu")
+    return exit_status(run_failed)
+
+
+def prove_exit_codes() -> None:
+    """Scénarios **simulés** : code de sortie non nul et bilan « non exécuté ».
+
+    On vérifie la logique de sortie de `main()` : un échec (collision,
+    exception) rend un code **non nul**, des **simulations vertes seules** ne
+    suffisent pas (aucun contrôle Stalwart ⇒ **code non nul**, bilan affiché
+    « **non exécuté** »), et l'ensemble vert (simulé + réel) rend un code nul.
+    """
+    step("Scénarios simulés — code de sortie et bilan")
+    saved = list(RESULTS)
+    try:
+        RESULTS.clear()
+        RESULTS.append(("sim", True, "simulation verte", ""))
+        green_only = exit_status(run_failed=False)          # attendu : non nul
+        RESULTS.append(("real", True, "contrôle réel vert", ""))
+        full_green = exit_status(run_failed=False)          # attendu : nul
+        RESULTS.clear()
+        RESULTS.append(("sim", True, "simulation verte", ""))
+        interrupted = exit_status(run_failed=True)          # attendu : non nul
+        RESULTS.append(("real", False, "contrôle réel en échec", ""))
+        real_failed = exit_status(run_failed=False)         # attendu : non nul
+    finally:
+        RESULTS[:] = saved
+    label, value = real_summary(0, 0)
+    check(green_only != 0,
+          "échec au contrôle préalable (simulations vertes seules) : code non nul",
+          section="sim")
+    check(interrupted != 0,
+          "recette interrompue après simulations vertes : code non nul", section="sim")
+    check(real_failed != 0,
+          "contrôle Stalwart réel en échec : code non nul", section="sim")
+    check(full_green == 0,
+          "simulations vertes et contrôles réels verts : code nul", section="sim")
+    check(value == "non exécuté",
+          "un résultat Stalwart à 0/0 est affiché comme « non exécuté »",
+          f"{label} = {value}", section="sim")
 
 
 def run(args: argparse.Namespace) -> None:
     check_stack()
     prove_guards()
     prove_redaction()
+    prove_exit_codes()
 
     prelot_container, current_container = CFG["prelot_name"], CFG["current_name"]
     preflight()
@@ -997,9 +1165,9 @@ def run(args: argparse.Namespace) -> None:
     app_dir, fixtures_dir = extract_previous_version()
 
     step("Provisionnement avec la version antérieure")
-    run_api_container(prelot_container, CFG["prelot_port"], app_dir, fixtures_dir)
+    prelot_id = run_api_container(prelot_container, CFG["prelot_port"], app_dir, fixtures_dir)
     state, initial_secret = seal_previous_state(prelot_container)
-    remove_container(prelot_container)
+    remove_container(prelot_id)
 
     apply_lot_migrations()
     run_api_container(current_container, CFG["current_port"],
@@ -1025,15 +1193,20 @@ def main() -> int:
     if ":" in CFG["recovery_admin"]:
         register_secret(CFG["recovery_admin"].split(":", 1)[1])
 
+    # L'échec est **mémorisé** puis **propagé après le nettoyage** : collision,
+    # exception ou contrôle en échec ⇒ code non nul.
+    failed = False
     try:
         run(args)
     except (Collision, StepFailure) as exc:
         out(f"✗ {exc}")
+        failed = True
     except Exception as exc:  # diagnostic lisible, sans valeur sensible
         out(f"✗ échec inattendu ({type(exc).__name__}) : {redact(exc)}")
+        failed = True
     finally:
         cleanup(keep=args.keep)
-    return print_summaries()
+    return print_summaries(run_failed=failed)
 
 
 if __name__ == "__main__":
