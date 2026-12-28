@@ -578,6 +578,23 @@ La recette est **rejouable depuis le dépôt** :
 - le **commit antérieur au lot** extractible depuis le dépôt (défaut
   `a90331ff…`, **avant** la migration 007).
 
+#### Ressources propres à l'exécution et nettoyage
+
+Chaque exécution tire un **identifiant unique** (`RECETTE_RUN_ID`, sinon un
+`uuid` court). Toutes les ressources sont alors **propres à l'exécution** : la
+**base** (`recette_conservation_<id>`), les **conteneurs** d'API (pré-lot et
+courant) et le **répertoire temporaire**. **Aucune base n'est `DROP`pée** au
+démarrage.
+
+Un **contrôle préalable** vérifie qu'aucune de ces ressources n'est **déjà
+occupée** : dans ce cas le script **s'arrête sans rien modifier**. Le **nettoyage**
+(y compris après un **échec à mi-parcours**) ne retire **que** les ressources que
+**cette** exécution a **effectivement créées** ; un contrôle préalable en échec ne
+déclenche **aucune** suppression. Ce comportement est **vérifié** par des
+**témoins jetables** (base, conteneur et répertoire aux **noms exacts** de
+l'exécution) : après une **collision** simulée et un **échec de démarrage**, les
+témoins restent **intacts**.
+
 #### Commandes
 
 ```bash
@@ -586,6 +603,10 @@ La recette est **rejouable depuis le dépôt** :
 # voir l'en-tête du script) ; les défauts visent la pile de recette locale.
 RECETTE_PG_CONTAINER=recette-postgres-1 \
 RECETTE_NETWORK=recette_default \
+python3 scripts/recette/lot_conservation.py
+
+# Rejeu avec un identifiant d'exécution imposé (noms de base/conteneurs/dossier).
+RECETTE_RUN_ID=essai1 RECETTE_NETWORK=recette_default \
 python3 scripts/recette/lot_conservation.py
 ```
 
@@ -603,13 +624,16 @@ documenté**, un `fixtures reconcile --dry-run`, le **rapprochement réel** et s
 `$draft`) : **aucune attente figée** (total de messages, témoin supposé dans
 `Junk`) n'est utilisée.
 
-#### Résultat observé (rejeu réel) — `13/13 contrôles réussis`
+#### Résultat observé (rejeu réel)
+
+**Stalwart réel — `14/14` contrôles réussis** (conservation de la boîte témoin) :
 
 | Contrôle (Stalwart 1.2.4 + PostgreSQL 16 réel) | Attendu | Observé |
 | --- | --- | --- |
 | Boîte : même `id`/adresse, `active` après rapprochement | conservée | ✅ |
 | Boîte rattachée au **même compte Stalwart** | inchangé | ✅ |
-| **Secret initial** : ouvre la **même boîte** (session JMAP) | même compte | ✅ |
+| **Secret d'avant migration** : ouvre toujours le **même compte** (session JMAP) | même compte | ✅ |
+| Secret enregistré en base **identique** à celui d'avant migration | inchangé | ✅ |
 | **Message témoin** (`Message-ID` unique) encore présent | présent | ✅ |
 | Contenu du témoin (sujet, aperçu) conservé | conservé | ✅ |
 | **Dossier** du témoin inchangé (comparé à l'observé **avant**) | même dossier | ✅ |
@@ -620,6 +644,23 @@ documenté**, un `fixtures reconcile --dry-run`, le **rapprochement réel** et s
 | `fixtures reconcile --dry-run` : **aucune écriture** | aucun changement | ✅ |
 | Rapprochement **réel** puis **rejeu** : même état | stable | ✅ |
 | La boîte témoin fait partie des **boîtes rapprochées** | incluse | ✅ |
+
+**Scénarios simulés — `11/11` contrôles réussis** (panne, collision, secret
+remplacé, retrait des secrets) — **distincts** des résultats Stalwart réels :
+
+| Scénario simulé | Attendu | Observé |
+| --- | --- | --- |
+| Collision base/conteneur/répertoire : arrêt **sans modification** | arrêt | ✅ |
+| Les témoins restent **intacts** après le contrôle en échec | intacts | ✅ |
+| Un contrôle préalable en échec **ne déclenche aucune suppression** | aucune | ✅ |
+| Échec en démarrage : **seules** les ressources créées sont retirées | sélectif | ✅ |
+| Échec volontaire : nom d'étape et **code de sortie** conservés | lisibles | ✅ |
+| Secret **factice** (URL, `stdout`, `stderr`) **absent** de l'erreur et de la trace | retiré | ✅ |
+| Diagnostic lisible masquant la valeur sensible (`***`) | masqué | ✅ |
+| Boîte jetable : le **secret initial** ouvre le compte | ouvre | ✅ |
+| Simulation : le secret du compte est **remplacé** | remplacé | ✅ |
+| Le **nouveau** secret ouvre le **même** compte | même compte | ✅ |
+| Le **secret initial** n'ouvre plus → la recette **échouerait** (détection correcte) | détecté | ✅ |
 
 #### Autres comportements réels observés (autres recettes du lot)
 
