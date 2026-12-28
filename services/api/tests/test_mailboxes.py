@@ -11,6 +11,7 @@ place) et des accès directs Stalwart est vérifié séparément sur PostgreSQL 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
 import pytest
@@ -410,6 +411,102 @@ def test_reactivation_reuses_the_secret_kept_by_pierre(mail_client, admin_user, 
     assert stored == password
 
 
+def test_reactivation_finalization_failure_keeps_the_reference_and_the_pre_existing_refusal(
+    mail_client, admin_user, fake_repo, provisioner
+):
+    """Panne **injectée** entre la confirmation Stalwart et la validation PostgreSQL.
+
+    La finalisation est **une seule** transaction : si elle échoue, **rien** n'est
+    validé — la boîte reste ``suspended`` et la référence de permissions reste
+    **intacte**. Après relance, la boîte redevient ``active`` en repassant
+    **exactement** la même référence à Stalwart : la levée ne lève **que** les
+    coupures ajoutées par la suspension, donc le refus ``emailSend`` **préexistant**
+    (présent dans la référence) est conservé.
+    """
+    cipher = Fernet(FERNET_KEY)
+    address = "contact@hotel-a.localhost"
+    password = "secret-conserve-par-pierre"
+    # Refus **préexistant** : `emailSend` était déjà coupé avant la suspension.
+    reference = {
+        "@type": "Merge",
+        "disabledPermissions": {"emailSend": True, "otherFeature": True},
+    }
+    row = fake_repo._find_mailbox(1)
+    row["state"] = "suspended"
+    row["stalwart_account_id"] = "id-contact"
+    row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    row["permissions_before_suspend"] = json.dumps(reference)
+    provisioner.accounts[address] = "id-contact"
+
+    # Panne injectée : la transaction de finalisation échoue **une** fois, **après**
+    # la confirmation Stalwart (l'appel distant a bien eu lieu) et **avant** toute
+    # écriture PostgreSQL.
+    original = fake_repo.finalize_mailbox_reactivation
+    calls = {"n": 0}
+
+    def failing(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("panne injectée : échec avant le commit PostgreSQL")
+        return original(*args, **kwargs)
+
+    fake_repo.finalize_mailbox_reactivation = failing
+
+    failed = mail_client.post(
+        "/api/admin/organizations/1/mailboxes/1/reactivate", headers=_header(admin_user)
+    )
+    assert failed.status_code == 502
+    # Rien n'a été validé : état inchangé, référence **intacte** (relance possible).
+    assert fake_repo.get_mailbox(1)["state"] == "suspended"
+    assert fake_repo.get_mailbox(1)["permissions_before_suspend"] == json.dumps(reference)
+    # La confirmation Stalwart avait bien eu lieu, avec la référence d'origine.
+    assert provisioner.last_reactivate_reference == reference
+
+    # Relance : la transaction aboutit ; la boîte redevient `active`.
+    reloaded = mail_client.post(
+        "/api/admin/organizations/1/mailboxes/1/reactivate", headers=_header(admin_user)
+    )
+    assert reloaded.status_code == 200
+    assert reloaded.json()["state"] == "active"
+    # La **même** référence (portant le refus `emailSend` préexistant) est repassée
+    # à Stalwart : la levée ne lève que nos coupures — `emailSend` reste refusé.
+    assert provisioner.last_reactivate_reference == reference
+    assert provisioner.last_reactivate_reference["disabledPermissions"]["emailSend"] is True
+    assert fake_repo.get_mailbox(1)["permissions_before_suspend"] is None
+
+
+def test_reactivation_without_a_reliable_reference_is_refused_and_signalled(
+    mail_client, admin_user, fake_repo, provisioner
+):
+    """Boîte suspendue **sans** référence fiable : réactivation **refusée** et **signalée**.
+
+    On ne peut pas distinguer nos coupures d'un refus **préexistant** : on refuse la
+    levée automatique plutôt que de risquer de lever un refus d'origine indéterminée.
+    La boîte reste bloquée, l'état et la référence sont **inchangés**, et le cas est
+    **journalisé** (journal d'audit).
+    """
+    cipher = Fernet(FERNET_KEY)
+    address = "contact@hotel-a.localhost"
+    row = fake_repo._find_mailbox(1)
+    row["state"] = "suspended"
+    row["stalwart_account_id"] = "id-contact"
+    row["credentials_encrypted"] = cipher.encrypt(b"peu-importe").decode()
+    row["permissions_before_suspend"] = None  # ancienne boîte : référence absente
+    provisioner.accounts[address] = "id-contact"
+
+    resp = mail_client.post(
+        "/api/admin/organizations/1/mailboxes/1/reactivate", headers=_header(admin_user)
+    )
+    assert resp.status_code == 409
+    # Aucune levée, aucune écriture distante : la boîte reste telle quelle.
+    assert fake_repo.get_mailbox(1)["state"] == "suspended"
+    assert fake_repo.get_mailbox(1)["permissions_before_suspend"] is None
+    assert provisioner.reactivated == []
+    # Le cas est **signalé** dans le journal d'audit.
+    actions = [event["action"] for event in fake_repo.access_events]
+    assert "mailbox_reactivation_refused_no_reference" in actions
+
+
 # --- Concurrence : sérialisation des mutations d'une même boîte ------------
 
 def _run_concurrently(attempts):
@@ -453,6 +550,8 @@ def test_two_concurrent_reactivations_leave_an_accessible_box(
     row["state"] = "suspended"
     row["stalwart_account_id"] = "id-contact"
     row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    # Une boîte **suspendue** porte toujours son état de référence (migration 008).
+    row["permissions_before_suspend"] = json.dumps({"@type": "Inherit"})
     provisioner.accounts[address] = "id-contact"
     provisioner.created[address] = password
 
@@ -487,6 +586,7 @@ def test_concurrent_delete_and_reactivation_stay_consistent(
     row["state"] = "suspended"
     row["stalwart_account_id"] = "id-contact"
     row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    row["permissions_before_suspend"] = json.dumps({"@type": "Inherit"})
     provisioner.accounts[address] = "id-contact"
 
     def delete():
@@ -541,6 +641,7 @@ def test_concurrent_reactivations_on_one_event_loop_do_not_deadlock(
     row["state"] = "suspended"
     row["stalwart_account_id"] = "id-contact"
     row["credentials_encrypted"] = cipher.encrypt(password.encode()).decode()
+    row["permissions_before_suspend"] = json.dumps({"@type": "Inherit"})
 
     class SlowProvisioner(FakeProvisioner):
         """Comme Stalwart : la réactivation **suspend** (attend le réseau)."""

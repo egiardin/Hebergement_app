@@ -488,6 +488,29 @@ async def _clear_stalwart(conn, admin, log) -> None:
         log("   Stalwart : domaine capture.localhost supprimé")
 
 
+async def ensure_capture_mailbox(admin, *, log=print) -> str:
+    """Garantit la boîte de **capture** (hors table `mailboxes`), **rejouable**.
+
+    Sa preuve de propriété **ne peut pas** venir de la base : sur un **rejeu**, on
+    ouvre une session JMAP avec le **secret de capture configuré**
+    (`settings.CAPTURE_PASSWORD`). S'il ouvre le compte distant, son identifiant est
+    la preuve et le compte est **réutilisé** tel quel — **secret et messages
+    préservés**. Un compte **absent** est créé. Un compte **homonyme** ouvert par un
+    **autre** secret n'est **pas** prouvé : `ensure_account` lève `AccountConflict`
+    et le compte trouvé reste **intact**.
+    """
+    capture_id = await admin.identify_account(CAPTURE_ADDRESS, settings.CAPTURE_PASSWORD)
+    account_id = await admin.ensure_account(
+        CAPTURE_ADDRESS,
+        settings.CAPTURE_PASSWORD,
+        description=CAPTURE_DESCRIPTION,
+        reset_password=False,
+        expected_id=capture_id,
+    )
+    log(f"🧪 Destinataire de capture prêt : {CAPTURE_ADDRESS}")
+    return account_id
+
+
 async def prepare(conn, admin: StalwartAdmin, *, reset: bool = False, log=print) -> None:
     """Rend le jeu de données disponible et reproductible. Idempotent."""
     if reset:
@@ -535,7 +558,6 @@ async def prepare(conn, admin: StalwartAdmin, *, reset: bool = False, log=print)
         conn.rollback()
         raise
 
-    await admin.ensure_account(
-        CAPTURE_ADDRESS, settings.CAPTURE_PASSWORD, description=CAPTURE_DESCRIPTION
-    )
-    log(f"🧪 Destinataire de capture prêt : {CAPTURE_ADDRESS}")
+    # Boîte de **capture** : hors table `mailboxes`, sa preuve vient du **secret de
+    # capture configuré** (voir `ensure_capture_mailbox`), jamais de la base.
+    await ensure_capture_mailbox(admin, log=log)

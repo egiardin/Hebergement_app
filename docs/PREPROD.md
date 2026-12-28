@@ -509,6 +509,14 @@ console** d'une boîte ainsi créée dispose donc de la **preuve de propriété*
   ouvre le compte, ou `stalwart_account_id` confirmé) : un compte **adopté** ou
   **détruit** sur la **seule égalité d'adresse** est **refusé**
   (`AccountConflict`, 409) et laissé intact.
+- **Boîte de capture rejouable** (`fixtures prepare`) : la boîte de capture
+  (`boite@capture.localhost`) reste **hors** de la table `mailboxes` ; sa
+  **preuve d'identité** vient du **secret de capture configuré**
+  (`settings.CAPTURE_PASSWORD`) — une **session JMAP** est ouverte avec ce secret
+  et l'`id` obtenu est comparé au compte visé. Un rejeu **réutilise** le compte
+  **confirmé** (`reset_password=False` : secret et messages **préservés**),
+  **crée** le compte s'il est **absent**, et **remonte `AccountConflict` (409)**
+  si un **homonyme** porte un **autre** secret (compte distant **laissé intact**).
 
 ### Permissions Stalwart — préservées après suspension et réactivation
 
@@ -530,6 +538,19 @@ Une **suspension** coupe trois permissions (`authenticate`, `emailReceive`,
   ajoutées ; une permission **déjà refusée** avant la suspension **reste
   refusée**. La référence est alors **effacée**, pour que la **suspension
   suivante** reparte d'un état neuf.
+- **Finalisation atomique** : après la **confirmation Stalwart** de
+  l'**identifiant visé**, le passage à `active`, l'**effacement** de la
+  référence et les **mises à jour locales nécessaires** (identifiants,
+  `stalwart_account_id` confirmé) sont validés dans **une seule transaction
+  PostgreSQL**, **sous le même `op_token`** (`PgRepo.finalize_mailbox_reactivation`,
+  `WHERE id=%s AND op_token=%s`). Si la transaction **échoue**, l'état reste
+  **reprenable** et la référence **intacte** (`502`) : une relance rétablit la
+  boîte sans **lever** un refus `emailSend` **préexistant**.
+- **Référence manquante** : une boîte héritée en `suspending`/`suspended`
+  **sans** référence fiable ne déduit **pas** que Pierre a posé tous les refus
+  présents ; la réactivation est **refusée** (`409`
+  `REACTIVATION_REFERENCE_MISSING`, **journalisée**) et la boîte **laissée
+  intacte** — les restrictions d'origine **indéterminée** sont **conservées**.
 - **Gardes conservées** : le **verrou par boîte** (`pg_try_advisory_lock`), la
   **garde de propriété** (`stalwart_account_id`) et la **confirmation JMAP** sur
   l'**identifiant visé** s'appliquent à **chaque** écriture.
@@ -559,12 +580,23 @@ Le scénario rejoue la **montée en charge** du lot : une boîte créée avec la
 | **Boîte voisine** pendant/après : envoi **et** réception | opérationnels | ✅ |
 | Quotas, concurrence (même adresse), dernière place, compte tiers, sans-preuve, assistance, isolation inter-organisations | conformes | ✅ |
 | Reprise après **réponse perdue** (création / suspension) | reprenable, pas de doublon | ✅ |
+| Échec PostgreSQL **injecté à la finalisation** (après confirmation Stalwart, **avant** le commit) sur une boîte **déjà interdite d'envoi**, puis relance | `502` reprenable puis `active` ; soumission SMTP **toujours refusée**, réception rétablie | ✅ |
+| `fixtures prepare` **rejoué** avec la boîte de capture **déjà présente** (2 rejeux) | même compte, même secret, message témoin conservé ; homonyme à secret différent ⇒ `409` | ✅ |
 
 Pendant la suspension, le **message entrant n'est pas remis** (le MTA accuse
 `250` au `RCPT` mais la livraison est bloquée par `emailReceive`) : la preuve
 retenue est l'**absence du sujet** dans la boîte (`Email/query`), pas un code de
 refus — un rejet d'`authenticate` côté JMAP **ne validerait pas** à lui seul le
 cas de la connexion **déjà ouverte**.
+
+L'**échec PostgreSQL** de finalisation est injecté **au point exact** — après le
+retour de Stalwart, **avant** le `COMMIT` — par un **déclencheur**
+`BEFORE UPDATE ON mailboxes` levé sur la **transition** vers `active`, piloté par
+une table `recette_fault` (interrupteur). Il est ensuite **retiré** pour rejouer
+la relance. Les **pannes injectées** (ce déclencheur, le `monkeypatch` de
+`finalize_mailbox_reactivation` dans `test_migration_pg.py`) sont donc
+**distinguées** des **comportements réellement observés** sur Stalwart (refus de
+soumission SMTP, rétablissement de la réception).
 
 ### Tests (PostgreSQL 16 réel)
 

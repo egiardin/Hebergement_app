@@ -1001,13 +1001,91 @@ def test_prepare_records_the_confirmed_account_id(pilot_env):
         "id-direction@hotel-a.localhost",
         "id-direction@hotel-b.localhost",
     ]
-    # Le mot de passe d'une boîte n'est **jamais** réécrit (rejeu non destructif) ;
-    # seule la boîte de capture (hors table `mailboxes`) est créée sans preuve.
-    assert all(
-        reset is False
-        for address, _, reset in admin.calls
-        if address != dataset.CAPTURE_ADDRESS
+    # Le mot de passe d'une boîte n'est **jamais** réécrit (rejeu non destructif) —
+    # boîtes du jeu **comme** boîte de capture (hors table `mailboxes`).
+    assert all(reset is False for _, _, reset in admin.calls)
+
+
+class CaptureAdmin:
+    """Stalwart factice qui **prouve** l'identité d'un compte par son secret.
+
+    Reproduit `StalwartAdmin` : `identify_account` n'ouvre un compte que si le
+    **secret fourni** est celui du compte distant ; `ensure_account` ne touche un
+    compte **présent** que si `expected_id` correspond — sinon `AccountConflict`
+    (le compte restant **intact**). Un compte **absent** est créé avec le secret.
+    """
+
+    def __init__(self, *, accounts=None, passwords=None) -> None:
+        self.accounts: dict[str, str] = dict(accounts or {})
+        self.passwords: dict[str, str] = dict(passwords or {})
+        self.created: list[str] = []
+        self.reused: list[tuple[str, bool]] = []
+        self.conflicts: list[str] = []
+
+    async def identify_account(self, address, password):
+        if self.accounts.get(address) is not None and self.passwords.get(address) == password:
+            return self.accounts[address]
+        return None
+
+    async def ensure_account(
+        self, address, password, *, description=None, reset_password=True, expected_id=None
+    ):
+        current = self.accounts.get(address)
+        if current is not None:
+            if expected_id is None or current != expected_id:
+                self.conflicts.append(address)
+                raise AccountConflict(address)
+            self.reused.append((address, reset_password))
+            return current
+        self.accounts[address] = f"id-{address}"
+        self.passwords[address] = password
+        self.created.append(address)
+        return self.accounts[address]
+
+
+def test_capture_mailbox_is_created_then_reused_across_replays():
+    """Capture : créée à la première passe, **réutilisée à l'identique** en rejeu.
+
+    Le **même** compte, le **même** secret et (donc) les messages sont conservés :
+    `identify_account` ouvre le compte avec le **secret configuré**, son identifiant
+    sert de preuve, et `ensure_account` ne réinitialise **jamais** le secret d'un
+    compte en service.
+    """
+    admin = CaptureAdmin()
+    pwd = settings.CAPTURE_PASSWORD
+
+    created = asyncio.run(dataset.ensure_capture_mailbox(admin, log=lambda *_: None))
+    assert created == f"id-{dataset.CAPTURE_ADDRESS}"
+    assert admin.created == [dataset.CAPTURE_ADDRESS]
+    assert admin.passwords[dataset.CAPTURE_ADDRESS] == pwd
+
+    # **Deux** rejeux : aucun conflit, aucune recréation, secret intact.
+    for _ in range(2):
+        again = asyncio.run(dataset.ensure_capture_mailbox(admin, log=lambda *_: None))
+        assert again == created
+    assert admin.created == [dataset.CAPTURE_ADDRESS]         # une seule création
+    assert admin.conflicts == []
+    assert admin.passwords[dataset.CAPTURE_ADDRESS] == pwd
+    assert all(reset is False for _, reset in admin.reused)   # secret jamais réécrit
+
+
+def test_capture_mailbox_homonym_with_another_secret_is_signalled_and_kept():
+    """Compte **homonyme** (même adresse, **autre** secret) : conflit, compte **intact**.
+
+    Le secret de capture ne l'ouvre pas ⇒ aucune preuve ⇒ `ensure_account` lève
+    `AccountConflict` et **ne modifie ni** le secret **ni** l'identifiant du compte
+    trouvé.
+    """
+    admin = CaptureAdmin(
+        accounts={dataset.CAPTURE_ADDRESS: "id-tiers"},
+        passwords={dataset.CAPTURE_ADDRESS: "un-autre-secret"},
     )
+    with pytest.raises(AccountConflict):
+        asyncio.run(dataset.ensure_capture_mailbox(admin, log=lambda *_: None))
+    assert admin.conflicts == [dataset.CAPTURE_ADDRESS]
+    assert admin.accounts[dataset.CAPTURE_ADDRESS] == "id-tiers"       # intact
+    assert admin.passwords[dataset.CAPTURE_ADDRESS] == "un-autre-secret"
+    assert admin.created == []
 
 
 class FakeResetAdmin:

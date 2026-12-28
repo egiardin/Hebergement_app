@@ -25,6 +25,7 @@ Si aucun serveur n'est joignable, le module est **ignoré** (suite verte hors
 infrastructure).
 """
 import asyncio
+import json
 import os
 import threading
 import uuid
@@ -1855,6 +1856,68 @@ def test_suspension_reference_is_kept_across_a_lost_response(pg):
     assert reactivated["state"] == "active"
     assert prov.last_reactivate_reference == {"@type": "Inherit"}
     assert repo.get_mailbox(1)["permissions_before_suspend"] is None
+
+
+def test_reactivation_finalization_failure_keeps_the_reference_and_the_refusal(pg, monkeypatch):
+    """Finalisation atomique : un échec **après** la confirmation Stalwart et **avant**
+    la validation PostgreSQL garde l'état **reprenable** et la référence **intacte**.
+
+    Le refus `emailSend` **préexistant** (présent dans la référence d'avant suspension)
+    ne doit **jamais** être levé : la relance repart de **cette même** référence et la
+    boîte redevient `active` **sans** rendre l'envoi — la levée ne porte que sur nos
+    coupures.
+    """
+    _seed(pg)
+    _apply_migration(pg)
+    repo = PgRepo(pg)
+    prov = _StubProvisioner()
+
+    # Boîte **suspendue** par Pierre, avec un refus `emailSend` **préexistant** figé
+    # dans la référence et la **preuve de propriété** (identifiant distant attendu).
+    reference = {"@type": "Merge", "disabledPermissions": {"emailSend": True}}
+    prov.seed("contact@hotel-a.localhost", account_id="id-contact")
+    with pg.cursor() as cur:
+        cur.execute(
+            "UPDATE mailboxes SET state = 'suspended', stalwart_account_id = %s,"
+            " permissions_before_suspend = %s WHERE id = 1",
+            ("id-contact", json.dumps(reference)),
+        )
+
+    # Panne **injectée** : la transaction PostgreSQL de finalisation échoue **une**
+    # fois, **après** le retour de Stalwart (la confirmation JMAP est reçue).
+    original = PgRepo.finalize_mailbox_reactivation
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("panne PostgreSQL injectée après la confirmation Stalwart")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PgRepo, "finalize_mailbox_reactivation", flaky)
+
+    # 1) Tentative : Stalwart a confirmé, mais la base n'a **rien** validé (502).
+    with pytest.raises(mailbox_service.MailboxError) as exc:
+        asyncio.run(mailbox_service.reactivate_mailbox(repo, prov, _cipher(), _PIERRE, 1))
+    assert exc.value.status == 502
+    assert prov.reactivated == ["contact@hotel-a.localhost"]  # écriture distante confirmée
+    row = repo.get_mailbox(1)
+    assert row["state"] == "suspended"                       # état reprenable
+    assert row["permissions_before_suspend"] == json.dumps(reference)  # référence intacte
+
+    # 2) Relance : la boîte redevient `active`, le refus **préexistant** est conservé.
+    reactivated = asyncio.run(
+        mailbox_service.reactivate_mailbox(repo, prov, _cipher(), _PIERRE, 1)
+    )
+    assert reactivated["state"] == "active"
+    assert prov.last_reactivate_reference == reference
+    assert prov.last_reactivate_reference["disabledPermissions"]["emailSend"] is True
+    assert repo.get_mailbox(1)["permissions_before_suspend"] is None
+
+    with pg.cursor() as cur:
+        cur.execute("SELECT action FROM access_audit WHERE org_id = 1 ORDER BY id")
+        actions = [rec[0] for rec in cur.fetchall()]
+    assert actions.count("mailbox_reactivated") == 1  # seule la relance réussie journalise
 
 
 def test_lowered_quota_keeps_existing_mailboxes_and_allows_reactivation(pg):

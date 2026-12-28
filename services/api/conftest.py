@@ -397,6 +397,28 @@ class FakeRepo:
             mailbox["stalwart_account_id"] = stalwart_account_id
         return dict(mailbox)
 
+    def finalize_mailbox_reactivation(
+        self, mailbox_id, *, credentials_encrypted, op_token, stalwart_account_id=None
+    ):
+        """**Finalise** une réactivation en **une** mise à jour (miroir de `PgRepo`).
+
+        Comme `PgRepo.finalize_mailbox_reactivation` : identifiants réécrits,
+        référence des permissions **effacée** et passage à `active` — **tout ou
+        rien**, conditionné au jeton d'opération. Renvoie `None` si le jeton ne
+        correspond plus (retour tardif neutralisé).
+        """
+        mailbox = self._find_mailbox(mailbox_id)
+        if mailbox is None or mailbox.get("op_token") != op_token:
+            return None
+        mailbox["credentials_encrypted"] = credentials_encrypted
+        if stalwart_account_id is not None:
+            mailbox["stalwart_account_id"] = stalwart_account_id
+        mailbox["permissions_before_suspend"] = None
+        mailbox["state"] = "active"
+        mailbox["suspended_at"] = None
+        mailbox["last_error"] = None
+        return dict(mailbox)
+
     def delete_mailbox(self, mailbox_id, *, op_token, actor_user_id=None):
         for org_id, mailboxes in self.org_mailboxes.items():
             for mailbox in list(mailboxes):

@@ -81,12 +81,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 from contextlib import asynccontextmanager
 
 from .. import access, validation
 from ..db import MailboxConflict, OrgArchived, QuotaExceeded
 from .stalwart_admin import AccountConflict
+
+logger = logging.getLogger(__name__)
 
 # États d'une boîte (contrainte CHECK des migrations 006/007).
 PROVISIONING = "provisioning"
@@ -137,6 +140,17 @@ DELETE_IMPACT = (
 # main entre la lecture et la pose du jeton (compare-and-set).
 OPERATION_BUSY = (
     "La boîte a changé depuis le début de l'opération ; recharge et réessaie."
+)
+
+# Message d'un **refus de réactivation** faute de référence de permissions fiable.
+# Une suspension **antérieure** à l'enregistrement de l'état de référence (migration
+# 008) ne permet pas de distinguer nos coupures d'un refus **déjà** posé avant la
+# suspension : on refuse la levée automatique plutôt que de risquer de lever un refus
+# préexistant (l'origine des restrictions présentes est **indéterminable**).
+REACTIVATION_REFERENCE_MISSING = (
+    "Référence des permissions absente pour cette boîte suspendue : la réactivation "
+    "automatique est refusée pour ne pas lever une restriction préexistante. "
+    "La boîte reste bloquée ; une intervention manuelle est requise."
 )
 
 
@@ -671,9 +685,22 @@ async def reactivate_mailbox(
     modification : un compte Stalwart non maîtrisé donne un **409** sans être
     touché. Si la base ne porte pas encore d'identifiant mais que le **secret
     prévu** ouvre un compte (création dont la réponse s'est perdue), le compte est
-    **reconnu** par cette preuve et rattaché. La confirmation (identifiants + état)
-    est rattachée au jeton d'opération : un **retour tardif** ne peut pas écraser
-    un état plus récent.
+    **reconnu** par cette preuve et rattaché.
+
+    **Finalisation atomique** : après la confirmation Stalwart, la boîte passe à
+    ``active`` **et** l'état de référence des permissions est **effacé** dans **une
+    seule** transaction PostgreSQL sous le **même jeton d'opération**
+    (`PgRepo.finalize_mailbox_reactivation`). Une interruption de l'API entre les
+    deux écritures ne peut donc plus laisser une boîte **mi-finalisée** : si la
+    transaction échoue, **rien** n'est validé, la **référence reste intacte** et
+    l'état reste **reprenable** par une relance.
+
+    **Référence manquante** : une boîte suspendue **sans** référence fiable (suspendue
+    avant l'enregistrement, migration 008) voit sa réactivation **refusée** en **409**
+    (cas **signalé**) : on ne peut pas distinguer nos coupures d'un refus
+    **préexistant**, donc aucune restriction d'origine indéterminée n'est levée et la
+    boîte reste bloquée, en attente d'une intervention. Un **retour tardif** ne peut
+    pas écraser un état plus récent (jeton d'opération).
 
     Toute la mutation est prise sous le **verrou par boîte** : deux réactivations
     concurrentes (même depuis deux processus API) n'atteignent pas Stalwart en
@@ -703,6 +730,24 @@ async def reactivate_mailbox(
         # État de référence conservé à la suspension : la levée ne portera **que**
         # sur les coupures ajoutées (une permission déjà refusée reste refusée).
         reference = _stored_reference(claimed.get("permissions_before_suspend"))
+
+        # Boîte **suspendue sans référence fiable** : on ne peut pas distinguer nos
+        # coupures d'un refus **préexistant**. On **signale** et on **s'arrête** —
+        # aucune restriction d'origine indéterminée n'est levée, la boîte reste
+        # bloquée telle quelle (intervention requise). L'état et la référence sont
+        # **inchangés** : le cas reste signalé et reprenable.
+        if state in (SUSPENDING, SUSPENDED) and reference is None:
+            logger.warning(
+                "Réactivation %s refusée : référence de permissions absente.", address
+            )
+            _log(
+                repo,
+                actor,
+                claimed.get("org_id"),
+                "mailbox_reactivation_refused_no_reference",
+                address,
+            )
+            raise MailboxError(409, REACTIVATION_REFERENCE_MISSING)
 
         # **Même** identifiant chiffré prévu pour l'opération : la reprise comme la
         # réactivation réutilisent le secret conservé par Pierre (la suspension ne
@@ -758,19 +803,22 @@ async def reactivate_mailbox(
             repo.set_mailbox_state(mailbox_id, state, op_token=op_token, last_error=str(exc)[:300])
             raise MailboxError(502, "La réactivation a échoué ; réessaie.")
 
-        # Confirmation rattachée au jeton : identifiants (secret prévu) puis état `active`.
-        written = repo.set_mailbox_credentials(
-            mailbox_id,
-            credentials_encrypted=credentials_encrypted,
-            op_token=op_token,
-            stalwart_account_id=account_id,
-        )
-        if written is None:
-            return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
-        # La boîte redevient `active` : l'état de référence de la suspension passée
-        # est **effacé** pour que la suspension suivante reparte d'un état neuf.
-        repo.set_mailbox_permission_reference(mailbox_id, None, op_token=op_token)
-        updated = repo.set_mailbox_state(mailbox_id, ACTIVE, op_token=op_token)
+        # Finalisation **atomique** sous le même jeton : identifiants (secret prévu),
+        # effacement de la référence **et** passage à `active` dans **une seule**
+        # transaction. Si elle échoue, **rien** n'est validé — la référence reste
+        # intacte et l'état reste reprenable (relance possible).
+        try:
+            updated = repo.finalize_mailbox_reactivation(
+                mailbox_id,
+                credentials_encrypted=credentials_encrypted,
+                op_token=op_token,
+                stalwart_account_id=account_id,
+            )
+        except Exception as exc:
+            logger.warning("Réactivation %s : finalisation PostgreSQL échouée.", address)
+            raise MailboxError(
+                502, "La réactivation n'a pas pu être validée ; réessaie."
+            ) from exc
         if updated is None:
             return mailbox_json(repo.get_mailbox(mailbox_id) or claimed)
         _log(repo, actor, updated.get("org_id"), "mailbox_reactivated", updated["address"])

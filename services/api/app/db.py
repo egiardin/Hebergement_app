@@ -732,6 +732,49 @@ class PgRepo:
             (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
         )
 
+    def finalize_mailbox_reactivation(
+        self,
+        mailbox_id: int,
+        *,
+        credentials_encrypted: str,
+        op_token: str,
+        stalwart_account_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """**Finalise** une réactivation : `active` + référence effacée, **une** transaction.
+
+        Groupe dans **une seule** transaction PostgreSQL les écritures de fin de
+        réactivation : identifiants chiffrés, preuve de propriété
+        (`stalwart_account_id`, en `COALESCE` : `None` ne l'écrase pas), **effacement
+        de la référence** (`permissions_before_suspend = NULL`) et passage à
+        `active` (`suspended_at = NULL`). Une interruption de l'API entre
+        l'effacement de la référence et le passage à `active` ne peut donc plus
+        laisser une boîte **mi-finalisée** : soit la transaction s'applique
+        entièrement, soit **rien** — l'état reste **reprenable** et la **référence**
+        reste **intacte**.
+
+        **Conditionnée au jeton d'opération** : un **retour tardif** (une autre
+        opération a pris la main) n'a aucun effet et renvoie `None`.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                f"""
+                UPDATE mailboxes
+                   SET state = 'active',
+                       credentials_encrypted = %s,
+                       stalwart_account_id = COALESCE(%s, stalwart_account_id),
+                       permissions_before_suspend = NULL,
+                       suspended_at = NULL,
+                       last_error = NULL
+                 WHERE id = %s AND op_token = %s
+                RETURNING {_MAILBOX_VIEW}
+                """,
+                (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
     def delete_mailbox(
         self,
         mailbox_id: int,
