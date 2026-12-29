@@ -61,6 +61,9 @@ MIGRATION_007_PATH = os.path.join(
 MIGRATION_008_PATH = os.path.join(
     os.path.dirname(__file__), "..", "migrations", "008_mailbox_permission_reference.sql"
 )
+MIGRATION_009_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "migrations", "009_workspace_invitations.sql"
+)
 
 CLIENT_PERMISSIONS = {
     "dashboard.read",
@@ -160,6 +163,7 @@ def _apply_migration(conn) -> None:
     _apply_006(conn)
     _apply_007(conn)
     _apply_008(conn)
+    _apply_009(conn)
 
 
 def _apply_005(conn) -> None:
@@ -189,6 +193,14 @@ def _apply_007(conn) -> None:
 def _apply_008(conn) -> None:
     """Applique `008` (état de référence des permissions avant suspension)."""
     with open(MIGRATION_008_PATH, encoding="utf-8") as handle:
+        sql = handle.read()
+    with conn.cursor() as cur:
+        cur.execute(sql)
+
+
+def _apply_009(conn) -> None:
+    """Applique `009` (invitations Workspace : type, login, durée, échéance d'accès)."""
+    with open(MIGRATION_009_PATH, encoding="utf-8") as handle:
         sql = handle.read()
     with conn.cursor() as cur:
         cur.execute(sql)

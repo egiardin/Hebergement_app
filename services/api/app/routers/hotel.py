@@ -28,8 +28,9 @@ from ..deps import (
     get_repo,
     hotel_scope,
     require_hotel_manage,
+    stalwart_provisioner,
 )
-from ..services import mailboxes, organizations
+from ..services import invitations, mailboxes, organizations
 
 router = APIRouter()
 
@@ -37,10 +38,38 @@ INVITATION_PENDING = "pending"
 
 
 class InvitationCreate(BaseModel):
-    email: str
+    """Corps d'invitation « Gérer mon hôtel ».
+
+    `kind` **absent** = parcours **historique** (adresse = login = destination,
+    sans échéance) : il reste accepté tel quel pour ne rien casser. Un `kind`
+    **explicite** (`staff`/`external`) active les parcours typés : pour un
+    **salarié**, `email` est son **adresse personnelle** et le login est dérivé ;
+    pour un **externe**, `email` sert de destination **et** de login et une
+    **durée positive** est exigée.
+    """
+
+    kind: str | None = None
+    email: str = ""
+    first_name: str = ""
+    last_name: str = ""
     full_name: str = ""
+    login_local_part: str = ""
     permissions: list[str] = Field(default_factory=list)
     mailbox_ids: list[int] = Field(default_factory=list)
+    duration_days: int = 0
+    duration_months: int = 0
+    create_mailbox: bool = False
+    mailbox_local_part: str = ""
+
+
+class InvitationPreview(BaseModel):
+    """Aperçu avant envoi : adresse qui recevra le mail et login de connexion."""
+
+    kind: str = invitations.KIND_EXTERNAL
+    email: str = ""
+    first_name: str = ""
+    last_name: str = ""
+    login_local_part: str = ""
 
 
 class AccessUpdate(BaseModel):
@@ -120,12 +149,28 @@ def _invitation_state(invitation: dict, now: datetime) -> str:
 
 
 def _invitation_json(invitation: dict, now: datetime) -> dict:
+    """Vue publique d'une invitation.
+
+    `email` est le **login du compte** ; `delivery_email` est l'adresse qui
+    **reçoit** l'e-mail (l'adresse personnelle d'un salarié ; repli sur le login
+    pour un externe, où destination et login coïncident). `duration_days` et
+    `duration_months` portent la durée d'accès d'un externe (elle **commence à
+    l'activation**).
+    """
+    kind = invitation.get("kind") or invitations.KIND_EXTERNAL
+    login = invitation.get("login") or invitation["email"]
+    delivery_email = invitation.get("delivery_email") or invitation["email"]
     return {
         "id": invitation["id"],
+        "kind": kind,
         "email": invitation["email"],
+        "login": login,
+        "delivery_email": delivery_email,
         "full_name": invitation.get("full_name") or "",
         "permissions": list(invitation.get("permissions") or []),
         "mailbox_ids": list(invitation.get("mailbox_ids") or []),
+        "duration_days": invitation.get("duration_days") or 0,
+        "duration_months": invitation.get("duration_months") or 0,
         "state": _invitation_state(invitation, now),
         "expires_at": invitation.get("expires_at"),
         "created_at": invitation.get("created_at"),
@@ -144,6 +189,9 @@ def _member_json(member: dict) -> dict:
         "status": member.get("status") or access.STATUS_ACTIVE,
         "permissions": list(member.get("permissions") or []),
         "mailbox_ids": sorted(member.get("mailbox_ids") or []),
+        # Échéance d'accès d'un **collaborateur externe** (`null` = sans terme) :
+        # elle borne la connexion et les requêtes des sessions ouvertes.
+        "access_expires_at": member.get("access_expires_at"),
     }
 
 
@@ -179,47 +227,136 @@ def overview(
 
 
 # --- Invitations -----------------------------------------------------------
+def _invitation_error(call):
+    """Traduit une erreur métier du service `invitations` en réponse HTTP."""
+    try:
+        return call()
+    except invitations.InvitationError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+def _account_conflict(repo: PgRepo, scope: int, address: str) -> None:
+    """Refuse d'inviter une adresse qui porte déjà un compte (login du compte)."""
+    existing = repo.get_user_by_email(address)
+    if existing is None:
+        return
+    detail = (
+        "Cette adresse a déjà un compte Pierre : attribue-lui des droits au lieu de l'inviter."
+        if existing.get("org_id") == scope
+        else "Cette adresse est déjà rattachée à un autre hôtel."
+    )
+    raise HTTPException(status_code=409, detail=detail)
+
+
 @router.post("/invitations", status_code=201)
-def create_invitation(
+async def create_invitation(
     body: InvitationCreate,
     org_id: int | None = None,
     actor: dict = Depends(require_hotel_manage),
     repo: PgRepo = Depends(get_repo),
 ):
+    """Crée une invitation : **salarié** de l'hôtel ou **collaborateur externe**.
+
+    `kind` **absent** garde le parcours **historique** (adresse = login =
+    destination, sans échéance). Un `kind` **explicite** active les parcours
+    typés décrits dans `InvitationCreate`. Le **domaine** d'un salarié est résolu
+    côté serveur (`resolve_login`) ; l'invitation part vers l'adresse fournie
+    (personnelle pour un salarié, l'adresse elle-même pour un externe).
+    """
     scope = hotel_scope(actor, org_id)
     org = _ensure_invitable(repo, scope)
-
-    email = validation.normalize_email(body.email)
-    error = validation.email_error(email)
-    if error:
-        raise HTTPException(status_code=422, detail=error)
-
-    existing = repo.get_user_by_email(email)
-    if existing is not None:
-        detail = (
-            "Cette adresse a déjà un compte Pierre : attribue-lui des droits au lieu de l'inviter."
-            if existing.get("org_id") == scope
-            else "Cette adresse est déjà rattachée à un autre hôtel."
-        )
-        raise HTTPException(status_code=409, detail=detail)
-
     now = datetime.now(timezone.utc)
+
+    kind = None
+    if body.kind is not None:
+        kind = _invitation_error(lambda: invitations.normalize_kind(body.kind))
+
+    if kind == invitations.KIND_STAFF:
+        first = (body.first_name or "").strip()
+        last = (body.last_name or "").strip()
+        if not first or not last:
+            raise HTTPException(422, "Renseigne le prénom et le nom du salarié.")
+        delivery_email = validation.normalize_email(body.email)
+        if validation.email_error(delivery_email):
+            raise HTTPException(422, "Saisis une adresse personnelle valide.")
+        # Domaine autorisé **résolu côté serveur** : le formulaire ne fournit que
+        # la partie avant le @. Un login explicitement pris est refusé (409) avec
+        # une variante libre ; un login dérivé du nom est suffixé automatiquement.
+        login = _invitation_error(
+            lambda: invitations.resolve_login(
+                repo,
+                scope,
+                org["domain"],
+                desired_local=body.login_local_part,
+                first_name=first,
+                last_name=last,
+            )
+        )
+        full_name = f"{first} {last}"
+    else:
+        # Collaborateur externe (ou parcours historique) : l'adresse est le login.
+        login = validation.normalize_email(body.email)
+        if validation.email_error(login):
+            raise HTTPException(422, "Saisis une adresse e-mail valide.")
+        delivery_email = None
+        full_name = (body.full_name or "").strip()
+        if kind == invitations.KIND_EXTERNAL:
+            duration_problem = invitations.duration_error(
+                body.duration_days, body.duration_months
+            )
+            if duration_problem:
+                raise HTTPException(422, duration_problem)
+
+    _account_conflict(repo, scope, login)
+
     permissions = _delegated(actor, body.permissions)
     mailbox_ids = _grantable_mailboxes(repo, scope, body.mailbox_ids)
-    full_name = (body.full_name or "").strip()
+
+    # Boîte de l'hôtel demandée pour un **salarié** : provisionnée (Stalwart +
+    # quota) **avant** l'envoi. Un quota plein ou un échec Stalwart refuse toute
+    # l'opération : aucune invitation, aucun e-mail. Stalwart n'est résolu **qu'ici**
+    # (une invitation sans boîte n'exige pas que la messagerie soit configurée).
+    created_mailbox_id = None
+    mailbox_local_part = None
+    if kind == invitations.KIND_STAFF and body.create_mailbox:
+        local_part = login.split("@", 1)[0]
+
+        async def _provision(local_part=local_part):
+            async with stalwart_provisioner() as provisioner:
+                return await mailboxes.create_mailbox(
+                    repo,
+                    provisioner,
+                    get_mail_cipher(),
+                    actor,
+                    scope,
+                    local_part=local_part,
+                    display_name=full_name,
+                )
+
+        mailbox = await _mailbox_service_async(_provision)
+        created_mailbox_id = mailbox["id"]
+        mailbox_local_part = local_part
+        mailbox_ids = sorted(set([*mailbox_ids, created_mailbox_id]))
 
     token, token_hash = mailer.issue_token()
     expires_at = mailer.invitation_expiry()
     try:
         created = repo.create_invitation(
             org_id=scope,
-            email=email,
+            email=login,
             token_hash=token_hash,
             permissions=permissions,
             mailbox_ids=mailbox_ids,
             expires_at=expires_at,
             invited_by=actor["id"],
             full_name=full_name,
+            kind=kind or invitations.KIND_EXTERNAL,
+            login=login if kind == invitations.KIND_STAFF else None,
+            delivery_email=delivery_email if kind == invitations.KIND_STAFF else None,
+            duration_days=body.duration_days if kind == invitations.KIND_EXTERNAL else 0,
+            duration_months=body.duration_months if kind == invitations.KIND_EXTERNAL else 0,
+            mailbox_local_part=mailbox_local_part,
+            created_mailbox_id=created_mailbox_id,
         )
     except InvitationConflict:
         # Une invitation **réellement en attente** existe déjà (l'ancienne
@@ -236,9 +373,18 @@ def create_invitation(
             detail="Cet hôtel est archivé : réactive-le avant d'inviter.",
         )
 
+    # Le salarié reçoit le message sur son **adresse personnelle** ; l'externe,
+    # sur l'adresse qui sert aussi de login.
+    recipient = delivery_email or login
     url = mailer.invitation_url(token)
-    subject, message = mailer.invitation_email(org["name"], url, expires_at)
-    delivery = mailer.deliver(repo, email, subject, message)
+    subject, message = mailer.invitation_email(
+        org["name"],
+        url,
+        expires_at,
+        login=login if kind == invitations.KIND_STAFF else None,
+        kind=kind or invitations.KIND_EXTERNAL,
+    )
+    delivery = mailer.deliver(repo, recipient, subject, message)
     repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
 
     # Aligné sur la console Pierre : la réponse ne porte **aucun lien ni jeton**
@@ -247,6 +393,61 @@ def create_invitation(
     return {
         **_invitation_json(created, now),
         "delivery": delivery.as_dict(),
+    }
+
+
+@router.post("/invitations/preview")
+def preview_invitation(
+    body: InvitationPreview,
+    org_id: int | None = None,
+    actor: dict = Depends(require_hotel_manage),
+    repo: PgRepo = Depends(get_repo),
+):
+    """Aperçu **avant envoi** : adresse qui recevra le mail et login de connexion.
+
+    N'écrit rien. Pour un **salarié**, le login est dérivé du nom (domaine résolu
+    côté serveur) et `adjusted` signale qu'un homonyme a été évité ; pour un
+    **externe**, destination et login coïncident.
+    """
+    scope = hotel_scope(actor, org_id)
+    org = _org(repo, scope)
+    kind = _invitation_error(lambda: invitations.normalize_kind(body.kind))
+
+    if kind == invitations.KIND_STAFF:
+        first = (body.first_name or "").strip()
+        last = (body.last_name or "").strip()
+        if not first or not last:
+            raise HTTPException(422, "Renseigne le prénom et le nom pour proposer un login.")
+        recipient = validation.normalize_email(body.email)
+        if validation.email_error(recipient):
+            raise HTTPException(422, "Saisis une adresse personnelle valide.")
+        suggestion = _invitation_error(
+            lambda: invitations.suggest_login(
+                repo,
+                scope,
+                org["domain"],
+                desired_local=body.login_local_part,
+                first_name=first,
+                last_name=last,
+            )
+        )
+        return {
+            "kind": kind,
+            "recipient": recipient,
+            "login": suggestion["login"],
+            "login_local_part": suggestion["local_part"],
+            "adjusted": suggestion["adjusted"],
+        }
+
+    address = validation.normalize_email(body.email)
+    if validation.email_error(address):
+        raise HTTPException(422, "Saisis une adresse e-mail valide.")
+    return {
+        "kind": kind,
+        "recipient": address,
+        "login": address,
+        "login_local_part": address.split("@", 1)[0],
+        "adjusted": False,
     }
 
 
@@ -289,8 +490,17 @@ def resend_invitation(
         )
 
     url = mailer.invitation_url(token)
-    subject, message = mailer.invitation_email(org["name"], url, expires_at)
-    delivery = mailer.deliver(repo, invitation["email"], subject, message)
+    subject, message = mailer.invitation_email(
+        org["name"],
+        url,
+        expires_at,
+        login=invitation.get("login") if (invitation.get("kind") == invitations.KIND_STAFF) else None,
+        kind=invitation.get("kind") or invitations.KIND_EXTERNAL,
+    )
+    # Une relance repart vers la **bonne adresse** (personnelle pour un salarié,
+    # le login lui-même pour un externe) sans créer de doublon.
+    recipient = invitation.get("delivery_email") or invitation["email"]
+    delivery = mailer.deliver(repo, recipient, subject, message)
     repo.mark_invitation_delivery(invitation_id, delivery.status, delivery.error)
     repo.log_access_event(
         scope, actor["id"], "invitation_resent", None, {"invitation_id": invitation_id}

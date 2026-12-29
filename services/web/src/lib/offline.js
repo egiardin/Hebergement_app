@@ -15,6 +15,12 @@
  * Bornes : **30 jours** et **200 Mo**, avec purge des usages les plus anciens
  * (LRU). Le mode « appareil partagé » bascule le cache **en mémoire seulement** :
  * rien ne subsiste après la fermeture de l'onglet.
+ *
+ * **Échéance d'accès** : un collaborateur externe porte une date de fin ; une
+ * fois atteinte, le cache local **cesse de servir** la moindre donnée (lectures,
+ * file d'actions), **même onglet déjà ouvert** — la copie locale ne prolonge
+ * jamais un accès terminé. Le serveur reste la référence (il refuse alors les
+ * requêtes, y compris celles d'une session ouverte).
  */
 
 const DB_NAME = "pierre.workspace.offline";
@@ -27,14 +33,31 @@ export const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /** Taille maximale du cache local : 200 Mo (purge LRU au-delà). */
 export const MAX_BYTES = 200 * 1024 * 1024;
 
-/** Contexte de session : qui, quelle organisation, quels réglages. */
-let session = { userId: null, orgId: null, enabled: false, shared: false };
+/** Contexte de session : qui, quelle organisation, quels réglages, quelle fin. */
+let session = { userId: null, orgId: null, enabled: false, shared: false, expiresAt: null };
 
 /** Repli **en mémoire** (appareil partagé, ou IndexedDB indisponible). */
 const memory = { cache: new Map(), queue: new Map(), seq: 0 };
 
-/** Le cache n'est écrit que si le mode est activé et l'utilisateur identifié. */
+/** Échéance d'accès (ms) lue de la session ; `null` = accès sans terme. */
+function expiresAtMs(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = typeof value === "number" ? value : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Vrai quand l'échéance d'accès de la session est atteinte. Le cache cesse alors
+ * de servir la moindre donnée : la copie locale ne prolonge pas un accès fini.
+ */
+export function accessExpired() {
+  return session.expiresAt !== null && Date.now() >= session.expiresAt;
+}
+
+/** Le cache n'est écrit (ni lu) que si le mode est activé, l'utilisateur
+ * identifié et son accès **non expiré**. */
 function active() {
+  if (accessExpired()) return false;
   return session.enabled && session.userId !== null && session.userId !== undefined;
 }
 
@@ -53,6 +76,7 @@ export function setSession({ user, enabled, shared }) {
     orgId: user?.org_id ?? null,
     enabled: Boolean(enabled),
     shared: Boolean(shared),
+    expiresAt: expiresAtMs(user?.access_expires_at),
   };
 }
 
@@ -302,6 +326,7 @@ async function readAllQueue() {
 
 /** Actions en attente pour la session courante, dans l'ordre d'ajout. */
 export async function listQueued() {
+  if (accessExpired()) return [];
   const all = await readAllQueue();
   return all.filter((entry) => entry.userId === session.userId);
 }
@@ -346,6 +371,8 @@ export async function purgeUser(userId) {
 
 /** Occupation du cache pour la session courante : `{ count, bytes }`. */
 export async function cacheStats() {
+  // Accès expiré : rien n'est servi ni compté (la copie locale est neutralisée).
+  if (accessExpired()) return { count: 0, bytes: 0 };
   const records = (await allRecords()).filter((r) => r.userId === session.userId);
   return {
     count: records.length,

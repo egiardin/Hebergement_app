@@ -69,13 +69,37 @@ def invitation_url(token: str) -> str:
     return f"{invite_base_url()}/invitation/{token}"
 
 
-def invitation_email(org_name: str, url: str, expires_at: datetime) -> tuple[str, str]:
+def invitation_email(
+    org_name: str,
+    url: str,
+    expires_at: datetime,
+    *,
+    login: str | None = None,
+    kind: str = "external",
+) -> tuple[str, str]:
+    """Message d'invitation.
+
+    Pour un **salarié** (`kind="staff"`), le message part vers son **adresse
+    personnelle** et **rappelle le login professionnel** avec lequel il se
+    connectera (distinct de l'adresse de réception). Pour un **externe**, son
+    adresse est à la fois la destination et le login : aucune mention séparée.
+    """
     subject = f"Ton accès à {org_name} sur Pierre"
     expires = expires_at.astimezone(timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
+    if kind == "staff" and login:
+        intro = (
+            f"Un accès à l'espace Pierre de {org_name} t'a été réservé.\n"
+            f"Ton login professionnel sera : {login}\n\n"
+            f"Ouvre ce lien pour choisir ton mot de passe : {url}\n"
+        )
+    else:
+        intro = (
+            f"Un accès à l'espace Pierre de {org_name} t'a été réservé.\n"
+            f"Ouvre ce lien pour choisir ton mot de passe : {url}\n"
+        )
     body = (
         f"Bonjour,\n\n"
-        f"Un accès à l'espace Pierre de {org_name} t'a été réservé.\n"
-        f"Ouvre ce lien pour choisir ton mot de passe : {url}\n\n"
+        f"{intro}\n"
         f"Ce lien est personnel, valable une seule fois, et expire le {expires}.\n"
         f"S'il n'est pas pour toi, ignore ce message : aucun compte n'est créé "
         f"tant que le formulaire n'est pas validé.\n"

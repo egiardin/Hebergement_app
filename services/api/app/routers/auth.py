@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from .. import access
 from ..db import PgRepo
-from ..deps import get_current_user, get_repo
+from ..deps import access_expired, get_current_user, get_repo
 from ..security import create_access_token, verify_password
 
 router = APIRouter()
@@ -57,6 +57,10 @@ def public_user(user: dict) -> dict:
         "hotel_admin": bool(user.get("hotel_admin")),
         "platform_admin": bool(user.get("platform_admin")),
         "impersonating": bool(user.get("impersonating")),
+        # Échéance d'accès d'un **collaborateur externe** (`null` = sans terme) :
+        # le client s'en sert pour ne **pas** servir de données hors connexion
+        # après l'échéance, même session ouverte (le serveur reste la référence).
+        "access_expires_at": user.get("access_expires_at"),
     }
 
 
@@ -72,6 +76,14 @@ def login(body: LoginRequest, repo: PgRepo = Depends(get_repo)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Ce compte a été désactivé.",
+        )
+    # Collaborateur externe à l'échéance : la connexion est refusée (compte,
+    # boîtes et historique conservés). Le même contrôle protège les sessions
+    # déjà ouvertes (voir `deps.get_current_user`).
+    if access_expired(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Ton accès a expiré. Contacte ton hôtel.",
         )
 
     token = create_access_token(user)

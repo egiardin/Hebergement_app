@@ -8,6 +8,8 @@ effet immédiatement, y compris pour une session déjà ouverte.
 """
 import httpx
 from cryptography.fernet import Fernet
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -22,6 +24,21 @@ bearer_scheme = HTTPBearer(auto_error=False)
 PASSWORD_FIELDS = {"password_hash"}
 # Champs internes ajoutés à la session : jamais renvoyés par l'API.
 INTERNAL_FIELDS = {"impersonating", "permissions", "hotel_admin", "platform_admin"}
+
+
+def access_expired(user) -> bool:
+    """Le compte a une **échéance d'accès** franchie (collaborateur externe).
+
+    `access_expires_at` nul = accès sans terme (salariés, admins, historiques).
+    Une échéance passée refuse la connexion **et** toute requête d'une session
+    déjà ouverte : le contrôle s'appuie sur l'état lu en base à chaque requête.
+    """
+    expires_at = (user or {}).get("access_expires_at")
+    if expires_at is None:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= datetime.now(timezone.utc)
 
 
 def get_repo():
@@ -80,6 +97,14 @@ def get_current_user(
 
     if (user.get("status") or access.STATUS_ACTIVE) != access.STATUS_ACTIVE:
         raise HTTPException(status_code=401, detail="Ce compte a été désactivé.")
+
+    # Échéance d'accès (collaborateur externe) : refusée **même pour une session
+    # déjà ouverte**, l'état étant relu en base à chaque requête. Le compte, ses
+    # boîtes et son historique restent conservés.
+    if access_expired(user):
+        raise HTTPException(
+            status_code=401, detail="Ton accès a expiré. Contacte ton hôtel."
+        )
 
     impersonating = bool(payload.get("impersonating"))
     # Une session d'assistance est un jeton de l'admin Pierre borné à un hôtel :
@@ -208,13 +233,15 @@ def get_mail_cipher() -> Fernet:
         )
 
 
-async def get_provisioner():
-    """Fournit un client d'**administration Stalwart** (provisionnement des boîtes).
+@asynccontextmanager
+async def stalwart_provisioner():
+    """Client d'**administration Stalwart** (provisionnement des boîtes), utilisable
+    directement (hors injection FastAPI) par les routes qui ne créent une boîte
+    *que* dans certains cas — l'accès à Stalwart est alors résolu **à la demande**.
 
-    Le client parle à l'API de gestion avec le compte administrateur de
-    l'environnement. Sans compte configuré, la gestion des boîtes est refusée en
-    **503** (aucun secret n'est écrit en dur). Le client HTTP est fermé en fin de
-    requête.
+    Sans compte administrateur configuré, la gestion des boîtes est refusée en
+    **503** (aucun secret n'est écrit en dur). Le client HTTP est fermé à la
+    sortie du contexte.
     """
     user, separator, password = (STALWART_RECOVERY_ADMIN or "").partition(":")
     if not user or not separator or not password:
@@ -226,3 +253,15 @@ async def get_provisioner():
         timeout=httpx.Timeout(30.0, connect=5.0), trust_env=False
     ) as http:
         yield StalwartAdmin(http, user, password, STALWART_ADMIN_URL)
+
+
+async def get_provisioner():
+    """Fournit un client d'**administration Stalwart** (provisionnement des boîtes).
+
+    Le client parle à l'API de gestion avec le compte administrateur de
+    l'environnement. Sans compte configuré, la gestion des boîtes est refusée en
+    **503** (aucun secret n'est écrit en dur). Le client HTTP est fermé en fin de
+    requête.
+    """
+    async with stalwart_provisioner() as provisioner:
+        yield provisioner
