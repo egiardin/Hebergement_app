@@ -1,4 +1,12 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { ApiError, api, readToken, setUnauthorizedHandler, writeToken } from "../lib/api.js";
 import { forgetLocalDrafts } from "../lib/drafts.js";
@@ -21,8 +29,23 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [ready, setReady] = useState(false);
+  // Jeton de la session **affichée dans cet onglet**. Le jeton partagé du poste
+  // (`localStorage`) peut avoir été remplacé par une **autre** session : un autre
+  // onglet du même profil, un autre compte, ou une reconnexion avec un nouveau
+  // jeton. Le minuteur d'échéance et le gestionnaire de 401 ne doivent alors
+  // fermer que **cette** session, sans effacer le jeton ni les données locales de
+  // l'autre — sinon l'onglet A, en expirant, éteindrait l'onglet B.
+  const sessionTokenRef = useRef(null);
 
   const dropSession = useCallback(() => {
+    const mine = sessionTokenRef.current;
+    // Une autre session a pris la relève : le jeton partagé ne nous appartient
+    // plus. On ferme l'onglet (la conversation à l'écran disparaît) **sans**
+    // écraser le jeton de l'autre session ni purger les données qu'elle utilise.
+    if (mine && readToken() !== mine) {
+      setUser(null);
+      return;
+    }
     // Rien ne doit survivre à une session révoquée : cache hors connexion et
     // états de synchronisation de la personne sont effacés du poste.
     setUser((current) => {
@@ -32,6 +55,7 @@ export function AuthProvider({ children }) {
       return null;
     });
     writeToken(null);
+    sessionTokenRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -82,6 +106,8 @@ export function AuthProvider({ children }) {
         active = false;
       };
     }
+    // La session de cet onglet est celle du jeton lu au démarrage.
+    sessionTokenRef.current = token;
     api
       .get("/auth/me")
       .then((profile) => {
@@ -101,6 +127,8 @@ export function AuthProvider({ children }) {
   const login = useCallback(async (email, password) => {
     const result = await api.post("/auth/login", { email, password });
     writeToken(result.access_token);
+    // La session affichée dans cet onglet est désormais portée par ce jeton.
+    sessionTokenRef.current = result.access_token;
     setUser(result.user);
     return result.user;
   }, []);

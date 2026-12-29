@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen } from "@testing-library/react";
 
 /**
  * Test — Section 5 : révocation **pendant que la session est ouverte**.
@@ -32,12 +32,17 @@ vi.mock("../lib/sync.js", () => ({ forgetSyncStates: vi.fn() }));
 vi.mock("../lib/drafts.js", () => ({ forgetLocalDrafts: vi.fn() }));
 
 import { forgetLocalDrafts } from "../lib/drafts.js";
+import { purgeUser } from "../lib/offline.js";
 import { AuthProvider, useAuth } from "./AuthProvider.jsx";
 
 beforeEach(() => {
   // Une session ouverte au départ de chaque test ; la connexion la remplace.
   session.token = "jeton-ouvert";
 });
+
+// Un seul arbre monté à la fois : sinon les `<p>deconnecte</p>` des tests
+// précédents s'accumulent et une requête par texte devient ambiguë.
+afterEach(cleanup);
 
 function Probe() {
   const { user } = useAuth();
@@ -158,5 +163,120 @@ describe("AuthProvider — l'échéance d'accès ferme la session en local", () 
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("AuthProvider — l'échéance d'un onglet n'éteint pas une autre session du poste", () => {
+  // Régression : l'onglet A (accès externe) laisse expirer sa session alors qu'un
+  // autre onglet B du même navigateur s'est connecté entre-temps. Le minuteur de A
+  // ne doit pas effacer le jeton partagé, désormais celui de B (sinon B est
+  // déconnecté à tort), ni purger les données locales que B utilise.
+  it("ferme l'onglet expiré sans effacer le jeton d'un autre compte connecté", async () => {
+    vi.useFakeTimers();
+    try {
+      forgetLocalDrafts.mockClear();
+      purgeUser.mockClear();
+      const soon = new Date(Date.now() + 60_000).toISOString();
+      apiMock.get.mockResolvedValue({
+        id: 7,
+        email: "presta@agence.fr",
+        access_expires_at: soon,
+      });
+
+      render(
+        <AuthProvider>
+          <Probe />
+        </AuthProvider>
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("connecte:presta@agence.fr")).toBeTruthy();
+
+      // Un autre onglet se connecte : le jeton partagé change de propriétaire.
+      session.token = "jeton-onglet-b";
+
+      // L'échéance de A est franchie.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+
+      // A se ferme (la conversation à l'écran disparaît)…
+      expect(screen.queryByText("connecte:presta@agence.fr")).toBeNull();
+      // …sans effacer le jeton de B ni ses données locales.
+      expect(session.token).toBe("jeton-onglet-b");
+      expect(purgeUser).not.toHaveBeenCalled();
+      expect(forgetLocalDrafts).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ne purge pas les données partagées quand le même compte se reconnecte avec un nouveau jeton", async () => {
+    vi.useFakeTimers();
+    try {
+      forgetLocalDrafts.mockClear();
+      purgeUser.mockClear();
+      const soon = new Date(Date.now() + 60_000).toISOString();
+      apiMock.get.mockResolvedValue({
+        id: 7,
+        email: "presta@agence.fr",
+        access_expires_at: soon,
+      });
+
+      render(
+        <AuthProvider>
+          <Probe />
+        </AuthProvider>
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("connecte:presta@agence.fr")).toBeTruthy();
+
+      // Reconnexion **du même compte** (id 7) avec un **nouveau** jeton : le
+      // jeton de l'ancienne session n'est plus celui du poste.
+      session.token = "jeton-reconnecte";
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+
+      expect(screen.queryByText("connecte:presta@agence.fr")).toBeNull();
+      // La nouvelle session garde son jeton et ses données locales intactes.
+      expect(session.token).toBe("jeton-reconnecte");
+      expect(purgeUser).not.toHaveBeenCalled();
+      expect(forgetLocalDrafts).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("la déconnexion manuelle de la session courante efface bien le jeton et purge", async () => {
+    forgetLocalDrafts.mockClear();
+    purgeUser.mockClear();
+    apiMock.get.mockResolvedValue({ id: 9, email: "chef@hotel-a.localhost" });
+    const expose = {};
+    function SessionProbe() {
+      const { user, logout } = useAuth();
+      expose.logout = logout;
+      return <p>{user ? `connecte:${user.email}` : "deconnecte"}</p>;
+    }
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>
+    );
+    expect(await screen.findByText("connecte:chef@hotel-a.localhost")).toBeTruthy();
+
+    // Déconnexion volontaire : la session courante est bien effacée.
+    await act(async () => {
+      expose.logout();
+    });
+    expect(await screen.findByText("deconnecte")).toBeTruthy();
+    expect(session.token).toBeNull();
+    expect(purgeUser).toHaveBeenCalledWith(9);
+    expect(forgetLocalDrafts).toHaveBeenCalledWith(9);
   });
 });
