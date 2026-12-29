@@ -22,6 +22,7 @@ vi.mock("../lib/api.js", () => ({
   writeToken: (token) => {
     session.token = token;
   },
+  setSessionToken: vi.fn(),
   setUnauthorizedHandler: (handler) => {
     handlers.unauthorized = handler;
   },
@@ -278,5 +279,40 @@ describe("AuthProvider — l'échéance d'un onglet n'éteint pas une autre sess
     expect(session.token).toBeNull();
     expect(purgeUser).toHaveBeenCalledWith(9);
     expect(forgetLocalDrafts).toHaveBeenCalledWith(9);
+  });
+});
+
+describe("AuthProvider — le remplacement de session verrouille l'onglet avant l'échéance", () => {
+  // Un autre onglet du même profil écrit un nouveau jeton (autre compte, ou
+  // reconnexion avec un nouveau jeton). L'événement `storage` n'est reçu que par
+  // les **autres** onglets : l'onglet affiché se verrouille immédiatement
+  // (conversations masquées, retour à la connexion), **sans** attendre l'échéance,
+  // **sans** requête ni 401, et **sans** toucher au jeton ni aux données de l'autre.
+  it("ferme l'onglet dès que le jeton partagé change de titulaire", async () => {
+    forgetLocalDrafts.mockClear();
+    purgeUser.mockClear();
+    // Compte **sans échéance** : la fermeture ne peut venir que du remplacement.
+    apiMock.get.mockResolvedValue({ id: 4, email: "chef@hotel-a.localhost" });
+
+    render(
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>
+    );
+    expect(await screen.findByText("connecte:chef@hotel-a.localhost")).toBeTruthy();
+
+    // Un autre onglet se connecte : le jeton partagé change de propriétaire et
+    // l'onglet courant en est averti (événement `storage`).
+    session.token = "jeton-onglet-b";
+    await act(async () => {
+      window.dispatchEvent(new Event("storage"));
+    });
+
+    // L'onglet se verrouille sans attendre l'échéance…
+    expect(screen.queryByText("connecte:chef@hotel-a.localhost")).toBeNull();
+    // …en préservant le jeton et les données locales de l'autre session.
+    expect(session.token).toBe("jeton-onglet-b");
+    expect(purgeUser).not.toHaveBeenCalled();
+    expect(forgetLocalDrafts).not.toHaveBeenCalled();
   });
 });

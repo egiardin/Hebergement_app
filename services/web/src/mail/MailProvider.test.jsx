@@ -41,7 +41,7 @@ vi.mock("../lib/api.js", () => {
     uploadFile: vi.fn(),
     downloadBlob: vi.fn(),
   };
-  return { api, ApiError, readToken: () => "jeton", uploadFile: api.uploadFile, downloadBlob: api.downloadBlob };
+  return { api, ApiError, currentToken: () => "jeton", uploadFile: api.uploadFile, downloadBlob: api.downloadBlob };
 });
 
 vi.mock("../auth/AuthProvider.jsx", () => ({

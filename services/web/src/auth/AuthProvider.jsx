@@ -8,7 +8,14 @@ import {
   useState,
 } from "react";
 
-import { ApiError, api, readToken, setUnauthorizedHandler, writeToken } from "../lib/api.js";
+import {
+  ApiError,
+  api,
+  readToken,
+  setSessionToken,
+  setUnauthorizedHandler,
+  writeToken,
+} from "../lib/api.js";
 import { forgetLocalDrafts } from "../lib/drafts.js";
 import { purgeUser } from "../lib/offline.js";
 import { forgetSyncStates } from "../lib/sync.js";
@@ -42,6 +49,8 @@ export function AuthProvider({ children }) {
     // Une autre session a pris la relève : le jeton partagé ne nous appartient
     // plus. On ferme l'onglet (la conversation à l'écran disparaît) **sans**
     // écraser le jeton de l'autre session ni purger les données qu'elle utilise.
+    // On garde aussi le jeton de session lié côté transport : les requêtes de cet
+    // onglet restent **bloquées** au lieu de partir sous l'identité de l'autre.
     if (mine && readToken() !== mine) {
       setUser(null);
       return;
@@ -56,11 +65,39 @@ export function AuthProvider({ children }) {
     });
     writeToken(null);
     sessionTokenRef.current = null;
+    setSessionToken(null);
   }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(dropSession);
     return () => setUnauthorizedHandler(null);
+  }, [dropSession]);
+
+  // Détection **immédiate** du remplacement de la session du poste, **avant** toute
+  // échéance : un autre onglet (ou une reconnexion avec un nouveau jeton) écrit dans
+  // `localStorage`. L'événement `storage` n'est reçu que par les **autres** onglets,
+  // ce qui verrouille l'onglet affiché (conversations masquées, retour à la
+  // connexion) dès le remplacement, sans requête ni 401 ; le jeton et les données
+  // de l'autre session sont préservés. La reprise d'un onglet en arrière-plan (dont
+  // les minuteries sont ralenties) revérifie la session avant la moindre requête.
+  useEffect(() => {
+    const checkReplaced = () => {
+      const mine = sessionTokenRef.current;
+      if (mine && readToken() !== mine) dropSession();
+    };
+    const onStorage = () => checkReplaced();
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      checkReplaced();
+    };
+    window.addEventListener("storage", onStorage);
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
+    };
   }, [dropSession]);
 
   // Échéance d'accès **locale** : un collaborateur externe est déconnecté à sa
@@ -106,8 +143,10 @@ export function AuthProvider({ children }) {
         active = false;
       };
     }
-    // La session de cet onglet est celle du jeton lu au démarrage.
+    // La session de cet onglet est celle du jeton lu au démarrage : on la lie au
+    // transport pour que les requêtes ne partent jamais sous une autre identité.
     sessionTokenRef.current = token;
+    setSessionToken(token);
     api
       .get("/auth/me")
       .then((profile) => {
@@ -129,6 +168,7 @@ export function AuthProvider({ children }) {
     writeToken(result.access_token);
     // La session affichée dans cet onglet est désormais portée par ce jeton.
     sessionTokenRef.current = result.access_token;
+    setSessionToken(result.access_token);
     setUser(result.user);
     return result.user;
   }, []);

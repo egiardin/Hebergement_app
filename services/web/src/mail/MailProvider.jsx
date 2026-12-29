@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, readToken, uploadFile } from "../lib/api.js";
+import { api, currentToken, uploadFile } from "../lib/api.js";
 import { fetchMessageSource } from "../lib/attachments.js";
 import {
   parseRecipients,
@@ -1077,11 +1077,15 @@ export function MailProvider({ children }) {
     let stopped = false;
     (async () => {
       try {
-        const token = readToken();
+        // Jeton de la **session de l'onglet** : si elle a été remplacée, on
+        // n'ouvre pas le flux sous une autre identité (les requêtes restent liées
+        // à la session qui les a déclenchées).
+        const token = currentToken();
+        if (!token) return;
         const response = await fetch(
           `/api/mail/sync/events?mailbox_id=${activeMailboxId}`,
           {
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            headers: { Authorization: `Bearer ${token}` },
             signal: controller.signal,
           }
         );
