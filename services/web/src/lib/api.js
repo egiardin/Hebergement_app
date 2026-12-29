@@ -1,7 +1,7 @@
 /**
  * Client HTTP unique vers l'API Pierre (`/api`).
  *
- * - Injecte le jeton JWT conservé par `AuthProvider`.
+ * - Injecte le jeton JWT de la **session de l'onglet** (voir `setSessionToken`).
  * - Normalise les erreurs : le contrat garantit `{ "detail": "message" }`.
  * - Centralise l'encodage JSON et multipart.
  */
@@ -39,6 +39,32 @@ export function writeToken(token) {
   }
 }
 
+/**
+ * Jeton de la **session de cet onglet**, lié par `AuthProvider` à la connexion
+ * (ou au démarrage). Le jeton partagé du poste (`localStorage`) peut être remplacé
+ * par une **autre** session : un autre onglet, un autre compte, ou une reconnexion
+ * avec un nouveau jeton. Les requêtes authentifiées partent alors avec **ce**
+ * jeton — jamais celui d'une autre session — et sont **bloquées** dès que le
+ * remplacement est détecté : un onglet ne s'authentifie jamais sous l'identité
+ * d'un autre, et ne le déconnecte jamais.
+ */
+let sessionToken = null;
+
+/** Lie les requêtes de cet onglet à la session portée par `token`. */
+export function setSessionToken(token) {
+  sessionToken = token || null;
+}
+
+/**
+ * Jeton à poser sur une requête authentifiée de cet onglet : le jeton de session,
+ * tant qu'il est **toujours** le titulaire du jeton partagé ; `null` si la session
+ * a été remplacée, ou s'il n'y a pas de session (requête non authentifiée).
+ */
+export function currentToken() {
+  if (!sessionToken) return null;
+  return readToken() === sessionToken ? sessionToken : null;
+}
+
 export class ApiError extends Error {
   constructor(status, detail) {
     super(detail || `Erreur ${status}`);
@@ -46,6 +72,31 @@ export class ApiError extends Error {
     this.status = status;
     this.detail = detail;
   }
+}
+
+/**
+ * Erreur levée quand la session de l'onglet a été **remplacée** par une autre
+ * session du poste : la requête est refusée **avant tout envoi** (aucun jeton de
+ * l'autre session n'est utilisé) et le gestionnaire de 401 **n'est pas** déclenché
+ * — l'autre session n'est jamais concernée.
+ */
+export class SessionReplacedError extends ApiError {
+  constructor() {
+    super(401, "Cette session a été remplacée par une autre session du poste.");
+    this.name = "SessionReplacedError";
+    this.replaced = true;
+  }
+}
+
+/**
+ * Jeton d'authentification de la requête, ou exception si la session de l'onglet a
+ * été remplacée entre-temps : une requête ne doit **jamais** partir sous l'identité
+ * d'une autre session.
+ */
+function authToken() {
+  const token = currentToken();
+  if (sessionToken && token === null) throw new SessionReplacedError();
+  return token;
 }
 
 /**
@@ -113,10 +164,24 @@ async function parse(response) {
 
 export async function request(
   path,
-  { method = "GET", body, form, headers = {}, signal, timeout = REQUEST_TIMEOUT_MS } = {}
+  {
+    method = "GET",
+    body,
+    form,
+    headers = {},
+    signal,
+    timeout = REQUEST_TIMEOUT_MS,
+    anonymous = false,
+  } = {}
 ) {
   const finalHeaders = { ...headers };
-  const token = readToken();
+  // Requête **anonyme** (ex. connexion depuis un onglet verrouillé) : aucun jeton,
+  // aucune identité de session — donc jamais bloquée par le remplacement d'une
+  // session, et jamais rattachée à la session courante (un échec de connexion ne
+  // peut pas fermer la session d'un autre onglet).
+  // Sinon, jeton de la **session de l'onglet** : jamais celui d'une autre session,
+  // et requête bloquée si la nôtre a été remplacée (`SessionReplacedError`).
+  const token = anonymous ? null : authToken();
   if (token) finalHeaders.Authorization = `Bearer ${token}`;
 
   let payload;
@@ -143,7 +208,11 @@ export async function request(
   }
   const data = await parse(response);
   if (!response.ok) {
-    signalUnauthorized(response.status);
+    // Un 401 ne ferme la session que s'il provient de la **session encore active**
+    // qui a lancé la requête. Un jeton remplacé (ou une requête anonyme) remonte à
+    // son appelant **sans** toucher la session courante — ni son jeton, ni ses
+    // données : une réponse tardive ne déconnecte jamais la nouvelle session.
+    if (token && currentToken() === token) signalUnauthorized(response.status);
     const detail = data && typeof data === "object" ? data.detail : null;
     throw new ApiError(response.status, typeof detail === "string" ? detail : null);
   }
@@ -175,9 +244,17 @@ export function uploadFile(path, form, { onProgress, signal } = {}) {
       reject(new DOMException("Dépôt annulé.", "AbortError"));
       return;
     }
+    let token;
+    try {
+      // Même règle que `request` : jeton de la session de l'onglet, ou refus si
+      // elle a été remplacée (aucun dépôt sous l'identité d'une autre session).
+      token = authToken();
+    } catch (error) {
+      reject(error);
+      return;
+    }
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api${path}`);
-    const token = readToken();
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
 
     const abort = () => xhr.abort();
@@ -242,7 +319,7 @@ function filenameFromHeader(header) {
  */
 export async function downloadBlob(path, { signal, timeout = REQUEST_TIMEOUT_MS } = {}) {
   const headers = {};
-  const token = readToken();
+  const token = authToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   const watch = withTimeout(signal, timeout);
   let response;
@@ -254,7 +331,10 @@ export async function downloadBlob(path, { signal, timeout = REQUEST_TIMEOUT_MS 
     watch.cleanup();
   }
   if (!response.ok) {
-    signalUnauthorized(response.status);
+    // Même règle que `request` : seul un 401 de la session encore active ferme la
+    // session — un téléchargement tardif d'une session remplacée ne déconnecte pas
+    // la session courante.
+    if (token && currentToken() === token) signalUnauthorized(response.status);
     let detail = null;
     try {
       const data = await response.json();

@@ -22,7 +22,7 @@ from .. import access, mailer, validation
 from ..db import OrgArchived, PgRepo
 from ..deps import get_repo
 from ..security import create_access_token, hash_password
-from ..services import organizations
+from ..services import invitations, organizations
 from .auth import public_user, session_user
 
 router = APIRouter()
@@ -95,8 +95,13 @@ def _inviter_covers(repo: PgRepo, invitation: dict) -> bool:
 def open_invitation(token: str, repo: PgRepo = Depends(get_repo)):
     invitation = _load(repo, token)
     org = repo.get_org(invitation["org_id"]) or {}
+    kind = invitation.get("kind") or invitations.KIND_EXTERNAL
+    # `email` est le **login du compte** avec lequel la personne se connectera
+    # (adresse professionnelle d'un salarié, ou son propre e-mail pour un externe).
     return {
         "email": invitation["email"],
+        "kind": kind,
+        "login": invitation.get("login") or invitation["email"],
         "full_name": invitation.get("full_name") or "",
         "organization": {"id": org.get("id"), "name": org.get("name")},
         "permissions": list(invitation.get("permissions") or []),
@@ -127,6 +132,13 @@ def accept_invitation(
         for value in (invitation.get("permissions") or [])
         if value in access.DELEGABLE_PERMISSIONS
     ]
+    # Durée d'accès d'un **collaborateur externe** : l'échéance est calculée
+    # **maintenant**, au moment de l'activation (jamais à la création). Pour un
+    # salarié (aucune durée), l'échéance reste nulle : accès sans terme.
+    access_expires_at = invitations.access_expiry(
+        invitation.get("duration_days") or 0,
+        invitation.get("duration_months") or 0,
+    )
 
     try:
         created = repo.accept_invitation(
@@ -135,6 +147,7 @@ def accept_invitation(
             password_hash=hash_password(body.password),
             full_name=full_name,
             mailbox_ids=list(invitation.get("mailbox_ids") or []),
+            access_expires_at=access_expires_at,
         )
     except psycopg2.errors.UniqueViolation:
         # L'adresse a été rattachée à un compte entre l'invitation et l'activation.

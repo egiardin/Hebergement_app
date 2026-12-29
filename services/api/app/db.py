@@ -132,7 +132,7 @@ class PgRepo:
         return self._one(
             """
             SELECT u.id, u.email, u.password_hash, u.full_name, u.role, u.org_id,
-                   u.org_role, u.status, u.session_epoch,
+                   u.org_role, u.status, u.session_epoch, u.access_expires_at,
                    o.name AS org_name, o.domain AS domain, o.plan AS plan
             FROM users u
             LEFT JOIN organizations o ON o.id = u.org_id
@@ -145,7 +145,7 @@ class PgRepo:
         return self._one(
             """
             SELECT u.id, u.email, u.password_hash, u.full_name, u.role, u.org_id,
-                   u.org_role, u.status, u.session_epoch,
+                   u.org_role, u.status, u.session_epoch, u.access_expires_at,
                    o.name AS org_name, o.domain AS domain, o.plan AS plan
             FROM users u
             LEFT JOIN organizations o ON o.id = u.org_id
@@ -160,7 +160,7 @@ class PgRepo:
         return self._query(
             """
             SELECT u.id, u.email, u.full_name, u.role,
-                   u.org_role, u.status,
+                   u.org_role, u.status, u.access_expires_at,
                    COALESCE(array_agg(um.mailbox_id ORDER BY um.mailbox_id)
                             FILTER (WHERE um.mailbox_id IS NOT NULL),
                             ARRAY[]::int[]) AS mailbox_ids,
@@ -1320,12 +1320,26 @@ class PgRepo:
         invited_by: Optional[int] = None,
         full_name: str = "",
         org_role: str = "member",
+        kind: str = "external",
+        login: Optional[str] = None,
+        delivery_email: Optional[str] = None,
+        duration_days: int = 0,
+        duration_months: int = 0,
+        mailbox_local_part: Optional[str] = None,
+        created_mailbox_id: Optional[int] = None,
     ) -> dict:
         """Crée une invitation **en attente** pour (hôtel, adresse).
 
         `org_role` porte le rôle d'hôtel visé : `member` (défaut) ou `admin`
         (inviter l'administrateur de l'organisation). L'activation crée le compte
         avec ce rôle ; un admin d'hôtel ne reçoit aucune permission stockée.
+
+        `email` est le **login du compte** ; `delivery_email` est l'adresse qui
+        **reçoit** l'e-mail (adresse personnelle d'un salarié ; `NULL` = la
+        destination est le login lui-même). `kind` distingue `staff`/`external`.
+        `duration_days`/`duration_months` portent la durée d'accès d'un externe
+        (elle **commence à l'activation**). `mailbox_local_part`/`created_mailbox_id`
+        tracent la boîte créée pour un salarié.
 
         L'index unique partiel `idx_invitations_pending_email` ne tient pas
         compte de l'échéance : une invitation **expirée** encore non consommée
@@ -1357,10 +1371,13 @@ class PgRepo:
                     """
                     INSERT INTO invitations
                         (org_id, email, full_name, token_hash, permissions, mailbox_ids,
-                         expires_at, invited_by, org_role)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         expires_at, invited_by, org_role, kind, login, delivery_email,
+                         duration_days, duration_months, mailbox_local_part, created_mailbox_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id, org_id, email, full_name, permissions, mailbox_ids,
-                              expires_at, consumed_at, revoked_at, delivery_status, org_role
+                              expires_at, consumed_at, revoked_at, delivery_status, org_role,
+                              kind, login, delivery_email, duration_days, duration_months,
+                              mailbox_local_part, created_mailbox_id
                     """,
                     (
                         org_id,
@@ -1372,6 +1389,13 @@ class PgRepo:
                         expires_at,
                         invited_by,
                         org_role,
+                        kind,
+                        login,
+                        delivery_email,
+                        duration_days,
+                        duration_months,
+                        mailbox_local_part,
+                        created_mailbox_id,
                     ),
                 )
                 row = dict(cur.fetchone())
@@ -1391,7 +1415,8 @@ class PgRepo:
             """
             SELECT i.id, i.email, i.full_name, i.permissions, i.mailbox_ids,
                    i.expires_at, i.consumed_at, i.revoked_at, i.created_at,
-                   i.delivery_status, i.delivery_error, i.org_role, u.email AS invited_by_email
+                   i.delivery_status, i.delivery_error, i.org_role, u.email AS invited_by_email,
+                   i.kind, i.login, i.delivery_email, i.duration_days, i.duration_months
               FROM invitations i
               LEFT JOIN users u ON u.id = i.invited_by
              WHERE i.org_id = %s
@@ -1400,11 +1425,26 @@ class PgRepo:
             (org_id,),
         )
 
+    def has_pending_invitation_email(self, org_id: int, email: str) -> bool:
+        """Une invitation **réellement en attente** occupe déjà (hôtel, adresse)."""
+        row = self._one(
+            """
+            SELECT 1 FROM invitations
+             WHERE org_id = %s AND email = %s
+               AND consumed_at IS NULL AND revoked_at IS NULL
+               AND expires_at > NOW()
+             LIMIT 1
+            """,
+            (org_id, email),
+        )
+        return row is not None
+
     def get_invitation_by_token_hash(self, token_hash: str) -> Optional[dict]:
         return self._one(
             """
             SELECT id, org_id, email, full_name, permissions, mailbox_ids,
-                   expires_at, consumed_at, revoked_at, invited_by, org_role
+                   expires_at, consumed_at, revoked_at, invited_by, org_role,
+                   kind, login, delivery_email, duration_days, duration_months
               FROM invitations
              WHERE token_hash = %s
             """,
@@ -1415,7 +1455,8 @@ class PgRepo:
         return self._one(
             """
             SELECT id, org_id, email, full_name, permissions, mailbox_ids,
-                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error, org_role
+                   expires_at, consumed_at, revoked_at, delivery_status, delivery_error, org_role,
+                   kind, login, delivery_email, duration_days, duration_months
               FROM invitations
              WHERE id = %s AND org_id = %s
             """,
@@ -1489,6 +1530,7 @@ class PgRepo:
         password_hash: str,
         full_name: str,
         mailbox_ids: list[int],
+        access_expires_at: Optional[datetime] = None,
     ) -> Optional[dict]:
         """Consomme le jeton **et** crée le compte avec ses droits, en une transaction.
 
@@ -1496,6 +1538,10 @@ class PgRepo:
         validations concurrentes ne peuvent pas produire deux comptes (la seconde
         ne trouve plus de ligne). Toute erreur (e-mail déjà pris, attribution
         invalide) annule la consommation du jeton.
+
+        `access_expires_at` porte l'**échéance d'accès** d'un collaborateur
+        externe, calculée **au moment de l'activation** (durée de l'invitation) ;
+        `NULL` = accès sans terme (salariés, admins, comptes historiques).
 
         L'état de l'organisation est vérifié **dans la même transaction** : le
         verrou de ligne (`_lock_org_for_write`) précède la consommation du jeton,
@@ -1541,12 +1587,15 @@ class PgRepo:
                 return None
             invitation = dict(row)
             org_role = invitation.get("org_role") or "member"
+            # Échéance d'accès : calculée par l'appelant à partir de la durée de
+            # l'invitation, **au moment de l'activation** (jamais à la création).
             cur.execute(
                 """
                 INSERT INTO users
-                    (org_id, email, password_hash, full_name, role, org_role, access_migrated_at)
-                VALUES (%s, %s, %s, %s, 'client', %s, NOW())
-                RETURNING id, email, full_name, role, org_role, status
+                    (org_id, email, password_hash, full_name, role, org_role,
+                     access_migrated_at, access_expires_at)
+                VALUES (%s, %s, %s, %s, 'client', %s, NOW(), %s)
+                RETURNING id, email, full_name, role, org_role, status, access_expires_at
                 """,
                 (
                     invitation["org_id"],
@@ -1554,6 +1603,7 @@ class PgRepo:
                     password_hash,
                     full_name or invitation["full_name"] or email,
                     org_role,
+                    access_expires_at,
                 ),
             )
             created = dict(cur.fetchone())

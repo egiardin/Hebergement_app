@@ -8,7 +8,7 @@ Format d'erreur standard : `{ "detail": "Message clair en français" }`.
 - `POST /api/auth/login`
   - Body : `{ "email": "string", "password": "string" }`
   - Réponse 200 : `{ "access_token": "jwt", "token_type": "bearer", "user": { ...objet « user » ci-dessous... } }`
-  - Erreurs : **401** identifiants incorrects ; **403** compte désactivé.
+  - Erreurs : **401** identifiants incorrects ; **403** compte désactivé **ou accès expiré** (collaborateur externe à l'échéance — compte, boîtes et historique conservés).
 - `GET /api/auth/me`
   - Réponse 200 : l'objet « user » ci-dessous (l'identité et les droits sont **relus en base** à chaque requête).
 
@@ -22,9 +22,11 @@ Format d'erreur standard : `{ "detail": "Message clair en français" }`.
   "permissions": ["dashboard.read", "mail.read", "..."],
   "modules": [{ "key": "dashboard", "path": "/dashboard", "permission": "dashboard.read" }],
   "landing": "/dashboard",
-  "hotel_admin": false, "platform_admin": false, "impersonating": false
+  "hotel_admin": false, "platform_admin": false, "impersonating": false,
+  "access_expires_at": null
 }
 ```
+- `access_expires_at` : **échéance d'accès** d'un **collaborateur externe** (`null` = sans terme). Elle borne la connexion et les requêtes **des sessions déjà ouvertes** (relue en base à chaque requête). Le client s'en sert aussi pour **ne pas servir** la copie hors connexion après l'échéance **et** pour **fermer la session ouverte sans réseau** : à l'échéance, un minuteur local ferme et purge la session comme une déconnexion (une conversation déjà à l'écran disparaît, retour à la connexion **sans 401**), y compris pour un onglet laissé en arrière-plan (réévalué au retour au premier plan). Le refus serveur (connexion et requêtes des sessions expirées) reste en place.
 - `modules` et `landing` découlent des droits **résolus côté serveur** : le menu
   de l'interface n'en est qu'une **représentation**. `modules` liste tous les
   modules ouverts par les droits ; `landing` = première page **réellement livrée**
@@ -566,7 +568,7 @@ défaut 72 h) et stocké **haché** (`sha256`) — la base ne permet pas de reco
 un lien. Ces deux routes sont **publiques** (aucune session).
 
 - `GET /api/invitations/{token}` — ouverture du lien (remplit le formulaire).
-  - Réponse 200 : `{ "email": "...", "full_name": "...", "organization": { "id": 1, "name": "Hôtel A" }, "permissions": ["..."], "expires_at": "..." }`.
+  - Réponse 200 : `{ "email": "...", "full_name": "...", "organization": { "id": 1, "name": "Hôtel A" }, "permissions": ["..."], "expires_at": "...", "kind": "staff|external", "login": "..." }`. `login` est le **login de connexion** du futur compte : pour un **salarié**, c'est son login professionnel (`prenom.nom@domaine-de-l-hôtel`) **distinct** de l'adresse qui a reçu le mail ; pour un **externe**, destination et login coïncident. Le parcours d'activation reste **unique** (même jeton à usage unique, haché, expirant).
   - Erreurs : **404** jeton inconnu ou vide ; **410** invitation déjà utilisée, révoquée ou expirée (levée explicite).
 - `POST /api/invitations/{token}/accept` — activation : consomme le jeton **et**
   crée le compte avec ses droits **dans une seule transaction**
@@ -581,6 +583,7 @@ un lien. Ces deux routes sont **publiques** (aucune session).
     **annulée** : aucun compte créé, le lien reste non consommé) ; **422** mot
     de passe invalide.
   - Une invitation peut porter `org_role = "admin"` (invitation du **premier admin** d'une organisation, voir §4) : l'activation crée alors un **admin d'hôtel** (droits dérivés du rôle, **aucune** permission stockée) ; défaut `member`.
+  - Une invitation **externe** (`kind = "external"`) porte une **durée d'accès** (jours et/ou mois **calendaires**, **bornée** à 2 ans, voir §8) : l'échéance (`access_expires_at`) est calculée **au moment de l'activation** et posée sur le compte. À l'échéance, la connexion et les requêtes des sessions **déjà ouvertes** sont refusées ; boîtes et historique sont **conservés**. Côté **client**, l'échéance ferme en plus la **session ouverte localement** (voir §1), même hors connexion.
 
 ## 8. Gérer mon hôtel (Comptes et permissions hôtel — TRAE)
 Routes de gestion d'**un seul** hôtel. Permission : `hotel.manage` (admin d'hôtel,
@@ -592,17 +595,36 @@ d'assistance** reste **en lecture seule** sur les **boîtes** : les mutations
 hérité du rôle porté par le jeton).
 
 - `GET /api/hotel[?org_id=<id>]` — vue d'ensemble.
-  - Réponse 200 : `{ "organization": { "id", "name", "domain" }, "actor": { "id", "email", "org_role", "permissions", "platform_admin", "impersonating" }, "mailboxes": [{ "id", "address", "display_name" }], "members": [{ "id", "email", "full_name", "org_role", "status", "permissions", "mailbox_ids" }], "invitations": [{ ...ci-dessous... }], "catalog": [{ "key", "label" }], "audit": [...] }`.
+  - Réponse 200 : `{ "organization": { "id", "name", "domain" }, "actor": { "id", "email", "org_role", "permissions", "platform_admin", "impersonating" }, "mailboxes": [{ "id", "address", "display_name" }], "members": [{ "id", "email", "full_name", "org_role", "status", "permissions", "mailbox_ids", "access_expires_at" }], "invitations": [{ ...ci-dessous... }], "catalog": [{ "key", "label" }], "audit": [...] }`.
+  - `members[].access_expires_at` : échéance d'accès d'un **collaborateur externe** (`null` = sans terme) ; l'interface affiche « Accès jusqu'au … » et garde la révocation anticipée.
   - Une liste `mailbox_ids` vide chez un membre = **zéro boîte** (message d'interface « Aucune boîte attribuée »).
+
+### Invitations au Workspace : salarié de l'hôtel ou collaborateur externe
+Une invitation de « Gérer mon hôtel » distingue **deux profils**, avec **un seul
+parcours d'activation** par e-mail (§7). Le champ `kind` est **obligatoire** et
+vaut `staff` (**salarié de l'hôtel**) ou `external` (**collaborateur externe**) ;
+toute autre valeur **ou son absence** ⇒ **422** (aucune invitation créée, aucun
+mail envoyé). Les invitations **historiques** déjà émises restent valides et le
+parcours du **premier admin** en `/admin` (§4) n'emprunte **pas** cette route :
+il conserve son comportement inchangé.
+
 - `POST /api/hotel/invitations[?org_id=<id>]` — crée une invitation et tente de l'envoyer (statut 201).
-  - Corps : `{ "email", "full_name"?, "permissions": [string], "mailbox_ids": [int] }`.
+  - Corps : `{ "kind": "staff|external", "email", "first_name"?, "last_name"?, "login_local_part"?, "full_name"?, "permissions": [string], "mailbox_ids": [int], "duration_days"?, "duration_months"?, "create_mailbox"? }`.
+  - **Salarié de l'hôtel** (`kind = "staff"`) : `first_name`/`last_name` **exigés** ; `email` est son **adresse personnelle** (seule destination du mail) ; le compte se connecte avec son **login professionnel** au domaine de l'hôtel. Le **login** est `login_local_part@domaine-de-l-hôtel` ; le **domaine est résolu côté serveur** (`login_local_part` par défaut dérivé du nom : accents et noms composés normalisés, `Léa Le Gall` → `lea.le-gall`). En cas d'**homonyme**, la partie avant le `@` est suffixée automatiquement ; un `login_local_part` **explicitement** fourni et déjà pris ⇒ **409** avec une variante libre proposée.
+  - **Collaborateur externe** (`kind = "external"`) : `email` sert **à la fois** de destination et de login ; **aucune boîte n'est créée**. `duration_days` et/ou `duration_months` doivent être **positifs** (au moins l'un des deux) **et bornés** : jours et mois calendaires sont validés **ensemble** contre une limite de **2 ans** (`MAX_ACCESS_DURATION_DAYS = 730`, un mois compté **30 jours**, `add_months` bornant au dernier jour du mois cible). Hors borne ⇒ **422** (aucune invitation, aucun mail). La durée **commence à l'activation** (voir §7).
+  - Boîte de l'hôtel (`kind = "staff"` **et** `create_mailbox`) : réutilise le **provisionnement Stalwart** et le **quota** de l'hôtel (mêmes erreurs que § « Boîtes mail de l'hôtel »). La boîte est créée **avant** l'envoi ; un **quota plein** (**409**) ou un **échec Stalwart** (**502**) refuse **toute** l'opération (aucune invitation, aucun e-mail). Une boîte **existante** se rattache simplement via `mailbox_ids`.
   - Un admin d'hôtel ne délègue que des droits qu'il **possède** (`403` sinon) et des boîtes de **son** hôtel (`422` sinon).
-  - Réponse 201 : `{ "id", "email", "full_name", "permissions", "mailbox_ids", "state": "pending", "expires_at", "created_at", "delivery_status", "delivery_error", "invited_by", "delivery": { "channel": "outbox|smtp", "status": "captured|sent|failed", "recipient", "error" } }`.
+  - Réponse 201 : `{ "id", "kind", "email", "login", "delivery_email", "full_name", "permissions", "mailbox_ids", "duration_days", "duration_months", "state": "pending", "expires_at", "created_at", "delivery_status", "delivery_error", "invited_by", "delivery": { "channel": "outbox|smtp", "status": "captured|sent|failed", "recipient", "error" } }`.
+    - `email` = **login du compte** ; `delivery_email` = adresse qui **reçoit** le mail (l'adresse personnelle d'un salarié ; repli sur le login pour un externe). `duration_days`/`duration_months` portent la durée d'accès d'un externe.
     - La réponse ne porte **aucun lien ni jeton** (aligné sur la console Pierre, §4) : seul l'**état de l'invitation** et son **statut d'envoi** sont rendus.
-    - Le destinataire reçoit le lien d'activation par le **canal d'envoi configuré** (message de la boîte d'envoi en mode `outbox`, e-mail en `smtp`).
+    - Le destinataire reçoit le lien d'activation par le **canal d'envoi configuré** (message de la boîte d'envoi en mode `outbox`, e-mail en `smtp`) ; pour un **salarié**, le mail part vers son **adresse personnelle** et rappelle son **login professionnel**.
     - `delivery` rapporte honnêtement l'état d'envoi ; un **échec** (`failed`) **n'annule pas** l'invitation (elle reste en attente et peut être relancée).
-  - Erreurs : **409** l'adresse a déjà un compte Pierre (message distinct selon qu'il est déjà rattaché à cet hôtel ou à un autre), une invitation est **déjà en attente** pour cette adresse, ou l'**hôtel a été archivé** (annulation : rien n'est écrit) ; **422** adresse invalide ou boîte hors hôtel ; **403** droit non délégable.
-- `POST /api/hotel/invitations/{id}/resend[?org_id=<id>]` — relance : nouvel envoi, **nouveau jeton** (l'invitation en cours est conservée). Réponses identiques à la création (**aucun lien ni jeton** ; l'ancien jeton est invalidé par la rotation). **404** invitation inconnue ; **409** invitation non ré-envoyable (déjà utilisée, révoquée, expirée) **ou hôtel archivé** (rotation annulée, l'ancien lien reste tel quel).
+    - L'envoi en mode `smtp` est **détaché de la boucle d'événements** de l'API (exécuté en **pool de threads**) avec un **délai d'attente borné** (`SMTP_TIMEOUT_SECONDS`, défaut **15 s**, plancher **1 s**) : une **autre requête API** reste servie pendant l'envoi. La **relance** ci-dessous émet un **nouveau lien**, **invalide l'ancien** et ne crée **aucun doublon** ; le lien d'activation reste **dans le mail**.
+  - Erreurs : **409** login déjà porté par un compte Pierre (message distinct selon qu'il est déjà rattaché à cet hôtel ou à un autre), une invitation est **déjà en attente** pour cette adresse, login de salarié explicitement pris (variante proposée), ou l'**hôtel a été archivé** (annulation : rien n'est écrit) ; **422** `kind` absent ou inconnu, adresse invalide, prénom/nom manquant, durée d'externe non positive **ou hors borne (2 ans)**, ou boîte hors hôtel ; **403** droit non délégable.
+- `POST /api/hotel/invitations/preview[?org_id=<id>]` — **aperçu avant envoi**, **sans rien écrire**.
+  - Corps : `{ "kind": "staff|external", "email", "first_name"?, "last_name"?, "login_local_part"? }`.
+  - Réponse 200 : `{ "kind", "recipient", "login", "login_local_part", "adjusted" }`. `recipient` = adresse qui recevra le mail ; `login` = login de connexion ; `adjusted` = login ajusté côté serveur pour éviter un doublon. Pour un externe, `recipient` et `login` coïncident.
+- `POST /api/hotel/invitations/{id}/resend[?org_id=<id>]` — relance : nouvel envoi, **nouveau jeton** (l'invitation en cours est conservée). Repart vers la **bonne adresse** (personnelle pour un salarié, le login pour un externe) **sans créer de doublon**. Réponses identiques à la création (**aucun lien ni jeton** ; l'ancien jeton est invalidé par la rotation). **404** invitation inconnue ; **409** invitation non ré-envoyable (déjà utilisée, révoquée, expirée) **ou hôtel archivé** (rotation annulée, l'ancien lien reste tel quel).
 - `POST /api/hotel/invitations/{id}/revoke[?org_id=<id>]` — révoque une invitation en attente. Réponse 200 : `{ "id", "state": "revoked" }`. **404** si introuvable, déjà utilisée ou déjà révoquée.
 - `PUT /api/hotel/members/{user_id}/access[?org_id=<id>]` — règle les droits et les boîtes d'un membre (**remplacement complet**).
   - Corps : `{ "permissions": [string], "mailbox_ids": [int] }`. Le changement est **écrit en base** et prend effet à la requête suivante du membre.

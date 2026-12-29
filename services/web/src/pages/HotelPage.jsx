@@ -291,6 +291,13 @@ function MemberRow({ member, mailboxes, catalog, isSelf, orgId, onChanged, onErr
             Révoqué
           </span>
         ) : null}
+        {/* Collaborateur externe : la date de fin d'accès est visible, et la
+            révocation anticipée reste possible via « Révoquer l'accès ». */}
+        {member.access_expires_at ? (
+          <span className="rounded-full border border-line px-2.5 py-1 text-[11px] font-bold text-muted">
+            Accès jusqu'au {new Date(member.access_expires_at).toLocaleDateString("fr-FR")}
+          </span>
+        ) : null}
       </div>
 
       {isHotelAdmin ? (
@@ -346,16 +353,91 @@ function MemberRow({ member, mailboxes, catalog, isSelf, orgId, onChanged, onErr
   );
 }
 
-function Invitations({ data, orgId, onChanged, onError }) {
-  const mailboxes = data.mailboxes || [];
-  const [form, setForm] = useState({
+/** Normalise un nom en partie locale (« Léa Le Gall » → `lea.le-gall`). */
+function nameSlug(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[\s'’]+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** Login local proposé à partir du prénom et du nom (« prenom.nom »). */
+function derivedLoginLocal(first, last) {
+  return [nameSlug(first), nameSlug(last)].filter(Boolean).join(".");
+}
+
+/** Libellé lisible d'une durée d'accès (jours et/ou mois calendaires). */
+function durationLabel(days, months) {
+  const parts = [];
+  if (Number(months)) parts.push(`${Number(months)} mois`);
+  if (Number(days)) parts.push(`${Number(days)} jour${Number(days) > 1 ? "s" : ""}`);
+  return parts.join(" + ");
+}
+
+/**
+ * Borne **documentée** de la durée d'accès d'un externe, alignée sur le serveur
+ * (`invitations.MAX_ACCESS_DURATION_DAYS`) : ~2 ans, mois comptés 30 jours.
+ */
+const MAX_DURATION_DAYS = 730;
+
+/** Contrôle **local** (avant envoi) de la durée d'un externe ; message ou "". */
+function durationProblem(days, months) {
+  if (days < 0 || months < 0) return "La durée d'accès doit être positive.";
+  if (days === 0 && months === 0) {
+    return "Indique une durée positive (jours et/ou mois).";
+  }
+  if (months * 30 + days > MAX_DURATION_DAYS) {
+    return "La durée d'accès ne peut pas dépasser 2 ans.";
+  }
+  return "";
+}
+
+function emptyForm() {
+  return {
+    first_name: "",
+    last_name: "",
+    personal_email: "",
+    login_local_part: "",
+    create_mailbox: false,
     email: "",
     full_name: "",
+    duration_days: "",
+    duration_months: "",
     permissions: new Set(),
     mailbox_ids: new Set(),
-  });
+  };
+}
+
+/** Choix du type d'invitation : salarié de l'hôtel ou collaborateur externe. */
+function KindOption({ active, label, description, onClick }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={`flex flex-1 flex-col items-start gap-0.5 rounded-input border px-3 py-2 text-left transition ${
+        active ? "border-forest bg-soft" : "border-line bg-white hover:border-forest"
+      }`}
+    >
+      <span className={`text-xs font-bold ${active ? "text-forest-dark" : "text-ink"}`}>
+        {label}
+      </span>
+      <span className="text-[11px] text-muted">{description}</span>
+    </button>
+  );
+}
+
+function Invitations({ data, orgId, onChanged, onError }) {
+  const mailboxes = data.mailboxes || [];
+  const domain = data.organization?.domain || "";
+  const [kind, setKind] = useState("staff");
+  const [form, setForm] = useState(emptyForm);
   const [busy, setBusy] = useState(false);
   const [delivery, setDelivery] = useState(null);
+  const [previewNote, setPreviewNote] = useState("");
 
   const update = (field, value) => setForm((current) => ({ ...current, [field]: value }));
   const toggle = (field, value) =>
@@ -366,23 +448,98 @@ function Invitations({ data, orgId, onChanged, onError }) {
       return { ...current, [field]: next };
     });
 
-  const submit = async (event) => {
-    event.preventDefault();
-    setBusy(true);
+  const selectKind = (value) => {
+    if (value === kind) return;
+    setKind(value);
+    setPreviewNote("");
     setDelivery(null);
-    onError("");
+  };
+
+  // Aperçu **local** (immédiat) : ce que l'on s'apprête à envoyer et le login de
+  // connexion. Le serveur reste la référence et affine l'aperçu (homonymes).
+  const staffLocal = (
+    form.login_local_part.trim() || derivedLoginLocal(form.first_name, form.last_name)
+  ).toLowerCase();
+  const recipient = (kind === "staff" ? form.personal_email : form.email).trim().toLowerCase();
+  const login =
+    kind === "staff" ? (staffLocal && domain ? `${staffLocal}@${domain}` : "") : recipient;
+
+  const verify = async () => {
+    setPreviewNote("");
     try {
       const query = orgId ? `?org_id=${orgId}` : "";
-      const created = await api.post(`/hotel/invitations${query}`, {
-        email: form.email.trim(),
-        full_name: form.full_name.trim(),
-        permissions: [...form.permissions].sort(),
-        mailbox_ids: [...form.mailbox_ids].sort((a, b) => a - b),
-      });
+      const body =
+        kind === "staff"
+          ? {
+              kind,
+              email: form.personal_email.trim(),
+              first_name: form.first_name.trim(),
+              last_name: form.last_name.trim(),
+              login_local_part: form.login_local_part.trim(),
+            }
+          : { kind, email: form.email.trim() };
+      const result = await api.post(`/hotel/invitations/preview${query}`, body);
+      // Le login résolu côté serveur (domaine, accents, homonymes) devient la
+      // partie locale éditable : l'admin peut encore la corriger avant l'envoi.
+      if (kind === "staff" && result?.login_local_part) {
+        update("login_local_part", result.login_local_part);
+      }
+      setPreviewNote(
+        result?.adjusted
+          ? "Login ajusté côté serveur pour éviter un doublon."
+          : "Adresse et login vérifiés."
+      );
+    } catch (failure) {
+      setPreviewNote(failure?.detail || "Vérification impossible.");
+    }
+  };
+
+  const submit = async (event) => {
+    event.preventDefault();
+    onError("");
+    // Contrôle **local** de la durée (aligné serveur) : un refus lisible vaut
+    // mieux qu'un aller-retour, et rien n'est envoyé si la durée est hors borne.
+    if (kind === "external") {
+      const problem = durationProblem(
+        Number(form.duration_days) || 0,
+        Number(form.duration_months) || 0
+      );
+      if (problem) {
+        onError(problem);
+        return;
+      }
+    }
+    setBusy(true);
+    setDelivery(null);
+    try {
+      const query = orgId ? `?org_id=${orgId}` : "";
+      const payload =
+        kind === "staff"
+          ? {
+              kind: "staff",
+              email: form.personal_email.trim(),
+              first_name: form.first_name.trim(),
+              last_name: form.last_name.trim(),
+              login_local_part: form.login_local_part.trim(),
+              create_mailbox: form.create_mailbox,
+              permissions: [...form.permissions].sort(),
+              mailbox_ids: [...form.mailbox_ids].sort((a, b) => a - b),
+            }
+          : {
+              kind: "external",
+              email: form.email.trim(),
+              full_name: form.full_name.trim(),
+              duration_days: Number(form.duration_days) || 0,
+              duration_months: Number(form.duration_months) || 0,
+              permissions: [...form.permissions].sort(),
+              mailbox_ids: [...form.mailbox_ids].sort((a, b) => a - b),
+            };
+      const created = await api.post(`/hotel/invitations${query}`, payload);
       // Un échec d'envoi n'annule pas l'invitation : l'état est affiché fidèlement
       // et une relance reste possible sur la même invitation.
       setDelivery(created.delivery);
-      setForm({ email: "", full_name: "", permissions: new Set(), mailbox_ids: new Set() });
+      setPreviewNote("");
+      setForm(emptyForm());
       onChanged();
     } catch (failure) {
       onError(failure?.detail || "Invitation impossible.");
@@ -410,33 +567,152 @@ function Invitations({ data, orgId, onChanged, onError }) {
     <section className={CARD}>
       <h2 className="text-sm font-extrabold text-ink">Invitations</h2>
       <p className="mt-1 text-xs text-muted">
-        Une invitation lie une adresse déjà utilisée par la personne à son hôtel et à ses
-        droits. Le lien est à usage unique et expire.
+        Une invitation lie une personne à son hôtel et à ses droits. Un seul parcours
+        d'activation, par e-mail : le lien est à usage unique et expire. La durée de
+        validité du lien est indépendante de la durée d'accès d'un externe.
       </p>
 
+      <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+        <KindOption
+          active={kind === "staff"}
+          label="Salarié de l'hôtel"
+          description="Login professionnel proposé, invitation reçue sur son adresse personnelle."
+          onClick={() => selectKind("staff")}
+        />
+        <KindOption
+          active={kind === "external"}
+          label="Collaborateur externe"
+          description="Son adresse sert de destination et de login, sans boîte mail."
+          onClick={() => selectKind("external")}
+        />
+      </div>
+
       <form className="mt-4 flex flex-col gap-4" onSubmit={submit}>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-bold text-ink">Adresse e-mail</span>
-            <input
-              required
-              type="email"
-              value={form.email}
-              onChange={(event) => update("email", event.target.value)}
-              className={INPUT}
-              placeholder="reception@hotel-a.localhost"
-            />
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-bold text-ink">Nom complet</span>
-            <input
-              value={form.full_name}
-              onChange={(event) => update("full_name", event.target.value)}
-              className={INPUT}
-              placeholder="Luca"
-            />
-          </label>
-        </div>
+        {kind === "staff" ? (
+          <>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-bold text-ink">Prénom</span>
+                <input
+                  required
+                  value={form.first_name}
+                  onChange={(event) => update("first_name", event.target.value)}
+                  className={INPUT}
+                  placeholder="Camille"
+                />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-bold text-ink">Nom</span>
+                <input
+                  required
+                  value={form.last_name}
+                  onChange={(event) => update("last_name", event.target.value)}
+                  className={INPUT}
+                  placeholder="Dupont"
+                />
+              </label>
+            </div>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-bold text-ink">Adresse e-mail personnelle</span>
+              <input
+                required
+                type="email"
+                value={form.personal_email}
+                onChange={(event) => update("personal_email", event.target.value)}
+                className={INPUT}
+                placeholder="camille.dupont@gmail.com"
+              />
+              <span className="text-[11px] text-muted">
+                L'invitation part uniquement vers cette adresse ; le mail rappelle le login
+                professionnel.
+              </span>
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-bold text-ink">Login professionnel</span>
+              <div className="flex items-center gap-2">
+                <input
+                  value={form.login_local_part}
+                  onChange={(event) => update("login_local_part", event.target.value)}
+                  className={`${INPUT} flex-1`}
+                  placeholder={derivedLoginLocal(form.first_name, form.last_name) || "prenom.nom"}
+                />
+                <span className="text-sm font-bold text-muted">@{domain}</span>
+              </div>
+              <span className="text-[11px] text-muted">
+                Le domaine est résolu côté serveur. Corrige la partie avant le @ en cas de doublon.
+              </span>
+            </label>
+
+            <label className="flex items-center gap-2 text-xs font-bold text-ink">
+              <input
+                type="checkbox"
+                className="accent-forest"
+                checked={form.create_mailbox}
+                onChange={(event) => update("create_mailbox", event.target.checked)}
+              />
+              Créer aussi une boîte mail @{domain} (comptée dans le quota de l'hôtel)
+            </label>
+          </>
+        ) : (
+          <>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-bold text-ink">Adresse e-mail</span>
+                <input
+                  required
+                  type="email"
+                  value={form.email}
+                  onChange={(event) => update("email", event.target.value)}
+                  className={INPUT}
+                  placeholder="collaborateur@exemple.com"
+                />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-bold text-ink">Nom complet</span>
+                <input
+                  value={form.full_name}
+                  onChange={(event) => update("full_name", event.target.value)}
+                  className={INPUT}
+                  placeholder="Luca"
+                />
+              </label>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-bold text-ink">Durée d'accès (jours)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max={MAX_DURATION_DAYS}
+                  value={form.duration_days}
+                  onChange={(event) => update("duration_days", event.target.value)}
+                  className={INPUT}
+                  placeholder="0"
+                />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-bold text-ink">Durée d'accès (mois calendaires)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="24"
+                  value={form.duration_months}
+                  onChange={(event) => update("duration_months", event.target.value)}
+                  className={INPUT}
+                  placeholder="0"
+                />
+              </label>
+            </div>
+            <p className="text-[11px] text-muted">
+              Indique une durée positive (jours et/ou mois), dans la limite de 2 ans
+              ({MAX_DURATION_DAYS} jours, mois comptés 30 jours). Elle commence à l'activation du
+              compte et l'accès est refusé à l'échéance, y compris pour une session déjà ouverte.
+            </p>
+          </>
+        )}
 
         <div>
           <span className="text-xs font-bold text-ink">Droits à l'activation</span>
@@ -470,10 +746,31 @@ function Invitations({ data, orgId, onChanged, onError }) {
           </div>
         </div>
 
+        <div className="flex flex-col gap-1 rounded-input border border-line bg-cream px-3 py-3 text-xs">
+          <p className="text-ink">
+            Le message part vers :{" "}
+            <span className="font-bold">{recipient || "—"}</span>
+          </p>
+          <p className="text-ink">
+            Connexion avec : <span className="font-bold">{login || "—"}</span>
+          </p>
+          {kind === "external" ? (
+            <p className="text-muted">
+              Destination et login sont la même adresse ; l'invitation ne crée aucune boîte mail.
+            </p>
+          ) : null}
+          {previewNote ? <p className="font-bold text-muted">{previewNote}</p> : null}
+        </div>
+
         <div className="flex flex-wrap items-center gap-3">
           <Button type="submit" disabled={busy}>
             {busy ? "Envoi…" : "Envoyer l'invitation"}
           </Button>
+          {kind === "staff" ? (
+            <Button type="button" variant="ghost" onClick={verify} disabled={busy}>
+              Vérifier l'adresse et le login
+            </Button>
+          ) : null}
           {delivery ? (
             <span
               className={`text-xs font-bold ${
@@ -489,29 +786,44 @@ function Invitations({ data, orgId, onChanged, onError }) {
       </form>
 
       <div className="mt-5 flex flex-col divide-y divide-line border-t border-line">
-        {(data.invitations || []).map((invitation) => (
-          <div key={invitation.id} className="flex flex-wrap items-center gap-3 py-3">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-bold text-ink">
-                {invitation.full_name || invitation.email}
-              </p>
-              <p className="truncate text-xs text-muted">{invitation.email}</p>
+        {(data.invitations || []).map((invitation) => {
+          const isStaff = invitation.kind === "staff";
+          const inviteLogin = invitation.login || invitation.email;
+          const deliveryEmail = invitation.delivery_email || invitation.email;
+          const duration = durationLabel(invitation.duration_days, invitation.duration_months);
+          return (
+            <div key={invitation.id} className="flex flex-wrap items-center gap-3 py-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-bold text-ink">
+                  {invitation.full_name || inviteLogin}
+                </p>
+                <p className="truncate text-xs text-muted">
+                  {isStaff
+                    ? `Login ${inviteLogin} · invitation vers ${deliveryEmail}`
+                    : `Login ${inviteLogin}`}
+                </p>
+                {!isStaff && duration ? (
+                  <p className="truncate text-xs text-muted">
+                    Durée à l'activation : {duration}
+                  </p>
+                ) : null}
+              </div>
+              <span className="rounded-full border border-line px-2.5 py-1 text-[11px] font-bold text-muted">
+                {STATE_LABELS[invitation.state] || invitation.state}
+              </span>
+              {invitation.state === "pending" ? (
+                <>
+                  <Button variant="ghost" onClick={() => act(invitation, "resend")} disabled={busy}>
+                    Relancer
+                  </Button>
+                  <Button variant="quiet" onClick={() => act(invitation, "revoke")} disabled={busy}>
+                    Révoquer
+                  </Button>
+                </>
+              ) : null}
             </div>
-            <span className="rounded-full border border-line px-2.5 py-1 text-[11px] font-bold text-muted">
-              {STATE_LABELS[invitation.state] || invitation.state}
-            </span>
-            {invitation.state === "pending" ? (
-              <>
-                <Button variant="ghost" onClick={() => act(invitation, "resend")} disabled={busy}>
-                  Relancer
-                </Button>
-                <Button variant="quiet" onClick={() => act(invitation, "revoke")} disabled={busy}>
-                  Révoquer
-                </Button>
-              </>
-            ) : null}
-          </div>
-        ))}
+          );
+        })}
         {!(data.invitations || []).length ? (
           <p className="py-3 text-xs text-muted">Aucune invitation en cours.</p>
         ) : null}

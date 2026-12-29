@@ -458,6 +458,7 @@ class FakeRepo:
         mailbox_ids,
         org_role="member",
         actor_user_id=None,
+        access_expires_at=None,
     ):
         user_id = max(self.users_by_id, default=0) + 1
         user = {
@@ -470,6 +471,7 @@ class FakeRepo:
             "org_role": org_role,
             "status": "active",
             "session_epoch": 1,
+            "access_expires_at": access_expires_at,
         }
         self.add_user(user)
         self.grants[user_id] = set(mailbox_ids)
@@ -482,6 +484,7 @@ class FakeRepo:
             "org_role": org_role,
             "permissions": list(permissions or []),
             "mailbox_ids": list(mailbox_ids),
+            "access_expires_at": access_expires_at,
         }
 
     def set_user_access(
@@ -568,6 +571,13 @@ class FakeRepo:
         invited_by=None,
         full_name="",
         org_role="member",
+        kind="external",
+        login=None,
+        delivery_email=None,
+        duration_days=0,
+        duration_months=0,
+        mailbox_local_part=None,
+        created_mailbox_id=None,
     ):
         now = datetime.now(timezone.utc)
         for existing in self.invitations.values():
@@ -599,10 +609,31 @@ class FakeRepo:
             "delivery_error": None,
             "invited_by": invited_by,
             "org_role": org_role,
+            "kind": kind,
+            "login": login,
+            "delivery_email": delivery_email,
+            "duration_days": duration_days,
+            "duration_months": duration_months,
+            "mailbox_local_part": mailbox_local_part,
+            "created_mailbox_id": created_mailbox_id,
         }
         self.invitations[invitation_id] = invitation
         self.log_access_event(org_id, invited_by, "invitation_created", None, {"email": email})
         return dict(invitation)
+
+    def has_pending_invitation_email(self, org_id, email):
+        """Une invitation **réellement en attente** occupe déjà (hôtel, adresse)."""
+        now = datetime.now(timezone.utc)
+        for invitation in self.invitations.values():
+            if (
+                invitation["org_id"] == org_id
+                and invitation["email"] == email
+                and invitation["consumed_at"] is None
+                and invitation["revoked_at"] is None
+                and invitation["expires_at"] > now
+            ):
+                return True
+        return False
 
     def _invitation_public(self, invitation):
         actor = self.users_by_id.get(invitation.get("invited_by") or 0)
@@ -619,6 +650,11 @@ class FakeRepo:
             "delivery_status": invitation["delivery_status"],
             "delivery_error": invitation["delivery_error"],
             "org_role": invitation.get("org_role", "member"),
+            "kind": invitation.get("kind", "external"),
+            "login": invitation.get("login"),
+            "delivery_email": invitation.get("delivery_email"),
+            "duration_days": invitation.get("duration_days", 0),
+            "duration_months": invitation.get("duration_months", 0),
             "invited_by_email": actor["email"] if actor else None,
         }
 
@@ -645,6 +681,11 @@ class FakeRepo:
                 "expires_at", "consumed_at", "revoked_at", "delivery_status", "delivery_error",
             )},
             "org_role": invitation.get("org_role", "member"),
+            "kind": invitation.get("kind", "external"),
+            "login": invitation.get("login"),
+            "delivery_email": invitation.get("delivery_email"),
+            "duration_days": invitation.get("duration_days", 0),
+            "duration_months": invitation.get("duration_months", 0),
         }
 
     def revoke_invitation(self, invitation_id, org_id, actor_user_id=None):
@@ -674,7 +715,9 @@ class FakeRepo:
         invitation["delivery_status"] = status
         invitation["delivery_error"] = error
 
-    def accept_invitation(self, token_hash, email, password_hash, full_name, mailbox_ids):
+    def accept_invitation(
+        self, token_hash, email, password_hash, full_name, mailbox_ids, access_expires_at=None
+    ):
         invitation = None
         for candidate in self.invitations.values():
             if candidate["token_hash"] == token_hash:
@@ -712,6 +755,7 @@ class FakeRepo:
             permissions=[] if org_role == "admin" else list(invitation["permissions"]),
             mailbox_ids=allowed,
             org_role=org_role,
+            access_expires_at=access_expires_at,
         )
         created["org_id"] = invitation["org_id"]
         return created

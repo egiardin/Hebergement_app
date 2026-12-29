@@ -7,12 +7,18 @@ dernier administrateur, invitations et révocation. Aucune base PostgreSQL n'est
 requise ; les tests sur base réelle (migration, transaction) sont ailleurs.
 """
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+
+from cryptography.fernet import Fernet
 
 from app import mailer
 from app.main import app as fastapi_app
+from app.routers import hotel as hotel_router
 from app.routers import mail as mail_router
 from app.security import create_access_token, hash_password
+from app.services import invitations
+from app.services.stalwart_admin import AccountConflict
 
 
 def _header(user: dict) -> dict:
@@ -68,6 +74,16 @@ def _member(
     return user
 
 
+def _external(email: str, **extra) -> dict:
+    """Payload d'une invitation **externe** : type explicite + durée positive.
+
+    Depuis la revue, `kind` est **obligatoire** à la création : les tests qui
+    visaient l'ancien « parcours historique » (sans type) passent désormais par le
+    parcours **externe** (adresse = login = destination), qui exige une durée.
+    """
+    return {"kind": "external", "duration_days": 30, "email": email, **extra}
+
+
 # --- Isolation entre deux hôtels -------------------------------------------
 
 def test_hotel_admin_overview_is_bounded_to_its_hotel(client, fake_repo):
@@ -98,7 +114,7 @@ def test_invitation_rejects_mailbox_of_other_hotel(client, fake_repo):
     resp = client.post(
         "/api/hotel/invitations",
         headers=_header(fake_repo.get_user_by_id(2)),
-        json={"email": "nouveau@hotel-a.localhost", "mailbox_ids": [9]},
+        json=_external("nouveau@hotel-a.localhost", mailbox_ids=[9]),
     )
     assert resp.status_code == 422
 
@@ -269,12 +285,12 @@ def test_invitation_stores_only_a_hashed_token_and_captures_the_mail(client, fak
     resp = client.post(
         "/api/hotel/invitations",
         headers=_header(fake_repo.get_user_by_id(2)),
-        json={
-            "email": "Nouveau@hotel-a.localhost",
-            "full_name": "Nouveau",
-            "permissions": ["dashboard.read"],
-            "mailbox_ids": [1],
-        },
+        json=_external(
+            "Nouveau@hotel-a.localhost",
+            full_name="Nouveau",
+            permissions=["dashboard.read"],
+            mailbox_ids=[1],
+        ),
     )
     assert resp.status_code == 201
     body = resp.json()
@@ -295,7 +311,7 @@ def test_invitation_stores_only_a_hashed_token_and_captures_the_mail(client, fak
 
 def test_duplicate_pending_invitation_is_refused(client, fake_repo):
     admin = _header(fake_repo.get_user_by_id(2))
-    payload = {"email": "collab@hotel-a.localhost", "permissions": ["mail.read"]}
+    payload = _external("collab@hotel-a.localhost", permissions=["mail.read"])
 
     assert client.post("/api/hotel/invitations", headers=admin, json=payload).status_code == 201
     again = client.post("/api/hotel/invitations", headers=admin, json=payload)
@@ -305,7 +321,7 @@ def test_duplicate_pending_invitation_is_refused(client, fake_repo):
 def test_invitation_after_expiry_is_created_again(client, fake_repo):
     """Une invitation **expirée** ne bloque plus l'adresse : on peut réinviter."""
     admin = _header(fake_repo.get_user_by_id(2))
-    payload = {"email": "collab@hotel-a.localhost", "permissions": ["mail.read"]}
+    payload = _external("collab@hotel-a.localhost", permissions=["mail.read"])
 
     first = client.post("/api/hotel/invitations", headers=admin, json=payload)
     assert first.status_code == 201
@@ -324,7 +340,7 @@ def test_invitation_refuses_an_existing_account(client, fake_repo):
     resp = client.post(
         "/api/hotel/invitations",
         headers=_header(fake_repo.get_user_by_id(2)),
-        json={"email": "direction@hotel-a.localhost"},
+        json=_external("direction@hotel-a.localhost"),
     )
     assert resp.status_code == 409
 
@@ -334,12 +350,12 @@ def test_invitation_acceptance_creates_an_account_with_rights(client, fake_repo)
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={
-            "email": "collab@hotel-a.localhost",
-            "full_name": "Collab",
-            "permissions": ["dashboard.read"],
-            "mailbox_ids": [1],
-        },
+        json=_external(
+            "collab@hotel-a.localhost",
+            full_name="Collab",
+            permissions=["dashboard.read"],
+            mailbox_ids=[1],
+        ),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -375,12 +391,12 @@ def test_acceptance_with_only_an_unrouted_right_has_no_landing(client, fake_repo
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={
-            "email": "compta@hotel-a.localhost",
-            "full_name": "Compta",
-            "permissions": ["documents.read"],
-            "mailbox_ids": [],
-        },
+        json=_external(
+            "compta@hotel-a.localhost",
+            full_name="Compta",
+            permissions=["documents.read"],
+            mailbox_ids=[],
+        ),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -402,7 +418,7 @@ def test_resend_rotates_the_token_and_invalidates_the_old_link(client, fake_repo
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     old_token = _outbox_token(fake_repo)
 
@@ -439,7 +455,7 @@ def test_invitation_link_stays_in_the_sending_channel_for_every_actor(
             "/api/hotel/invitations",
             headers=headers,
             params=params,
-            json={"email": f"{name}@hotel-a.localhost", "permissions": ["dashboard.read"]},
+            json=_external(f"{name}@hotel-a.localhost", permissions=["dashboard.read"]),
         )
         assert created.status_code == 201, name
         body = created.json()
@@ -475,7 +491,7 @@ def test_revoked_invitation_is_refused(client, fake_repo):
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -490,7 +506,7 @@ def test_delivery_failure_is_reported_and_resend_recovers(client, fake_repo):
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     assert created["delivery"]["status"] == "failed"
     assert created["delivery"]["error"]
@@ -507,7 +523,7 @@ def test_acceptance_refused_when_the_inviter_lost_its_rights(client, fake_repo):
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -540,7 +556,7 @@ def test_archived_hotel_blocks_creation_and_resend(client, admin_user, fake_repo
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     )
     assert created.status_code == 201
     invitation_id = created.json()["id"]
@@ -551,7 +567,7 @@ def test_archived_hotel_blocks_creation_and_resend(client, admin_user, fake_repo
     blocked = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "autre@hotel-a.localhost"},
+        json=_external("autre@hotel-a.localhost"),
     )
     assert blocked.status_code == 409
     # Renvoi bloqué.
@@ -568,7 +584,7 @@ def test_archived_hotel_suspends_a_pending_invitation_then_reactivates(
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost", "permissions": ["dashboard.read"]},
+        json=_external("collab@hotel-a.localhost", permissions=["dashboard.read"]),
     ).json()
     token = _outbox_token(fake_repo)
     expires_before = fake_repo.invitations[created["id"]]["expires_at"]
@@ -602,7 +618,7 @@ def test_reactivation_does_not_revive_an_expired_invitation(
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -625,7 +641,7 @@ def test_assistance_session_cannot_invite_into_an_archived_hotel(
     resp = client.post(
         "/api/hotel/invitations?org_id=1",
         headers={"Authorization": f"Bearer {token}"},
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     )
     assert resp.status_code == 409
 
@@ -691,3 +707,398 @@ class _MailboxCursor:
 
     def fetchall(self):
         return list(self._rows)
+
+
+# --- Invitations Workspace : salarié / collaborateur externe (migration 009) ---
+#
+# Deux profils : un **salarié** (prénom + nom + adresse personnelle ; login
+# `prenom.nom@domaine-de-l-hôtel` résolu côté serveur, invitation envoyée à
+# l'adresse personnelle) et un **collaborateur externe** (adresse = login =
+# destination, durée positive exigée, accès qui expire à l'échéance).
+
+_FERNET_KEY = Fernet.generate_key()
+
+
+class _FakeStalwart:
+    """Provisionneur Stalwart simulé (création de compte idempotente)."""
+
+    def __init__(self):
+        self.accounts: dict[str, str] = {}
+        self.fail = False
+
+    async def ensure_account(
+        self, address, password, *, description=None, reset_password=False, expected_id=None
+    ):
+        if self.fail:
+            raise RuntimeError("Stalwart indisponible")
+        current = self.accounts.get(address)
+        if current is not None and (expected_id is None or current != expected_id):
+            raise AccountConflict(address)
+        current = current or f"id-{address}"
+        self.accounts[address] = current
+        return current
+
+    async def identify_account(self, address, password):
+        return None
+
+
+def _fake_stalwart(provisioner):
+    """Rend un `stalwart_provisioner()` de remplacement (sans configuration réelle)."""
+
+    @asynccontextmanager
+    async def _ctx():
+        yield provisioner
+
+    return _ctx
+
+
+def test_staff_invitation_targets_the_personal_address_and_keeps_the_pro_login(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "Camille.Dupont@gmail.com",
+            "first_name": "Camille",
+            "last_name": "Dupont",
+            "permissions": ["mail.read"],
+        },
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["kind"] == "staff"
+    # `email`/`login` = login du compte ; `delivery_email` = adresse personnelle.
+    assert body["email"] == "camille.dupont@hotel-a.localhost"
+    assert body["login"] == "camille.dupont@hotel-a.localhost"
+    assert body["delivery_email"] == "camille.dupont@gmail.com"
+
+    # L'invitation part **uniquement** vers l'adresse personnelle et rappelle le login pro.
+    assert fake_repo.outbox[0]["to_address"] == "camille.dupont@gmail.com"
+    assert "camille.dupont@hotel-a.localhost" in fake_repo.outbox[0]["body"]
+
+    token = _outbox_token(fake_repo)
+    accepted = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Camille Dupont"},
+    )
+    assert accepted.status_code == 201
+    # La connexion se fait avec le **login professionnel**, pas l'adresse personnelle.
+    assert accepted.json()["user"]["email"] == "camille.dupont@hotel-a.localhost"
+    stored = fake_repo.get_user_by_email("camille.dupont@hotel-a.localhost")
+    # Un salarié n'a pas d'échéance : accès sans terme.
+    assert stored["access_expires_at"] is None
+
+
+def test_staff_login_resolves_accents_and_composed_names(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "lea.perso@gmail.com",
+            "first_name": "Léa",
+            "last_name": "Le Gall",
+        },
+    ).json()
+    # Accents retirés, espace du nom composé remplacé par un tiret.
+    assert created["login"] == "lea.le-gall@hotel-a.localhost"
+
+
+def test_staff_homonym_login_is_auto_suffixed(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    payload = {"kind": "staff", "first_name": "Léa", "last_name": "Le Gall"}
+
+    first = client.post(
+        "/api/hotel/invitations", headers=admin, json={**payload, "email": "a@gmail.com"}
+    ).json()
+    second = client.post(
+        "/api/hotel/invitations", headers=admin, json={**payload, "email": "b@gmail.com"}
+    ).json()
+    assert first["login"] == "lea.le-gall@hotel-a.localhost"
+    assert second["login"] == "lea.le-gall2@hotel-a.localhost"
+
+
+def test_staff_explicit_login_already_taken_is_refused_with_a_variant(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    # « direction » porte déjà un compte : on refuse en proposant la variante libre.
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "doublon@gmail.com",
+            "first_name": "Direction",
+            "last_name": "Bis",
+            "login_local_part": "direction",
+        },
+    )
+    assert resp.status_code == 409
+    assert "direction2@hotel-a.localhost" in resp.json()["detail"]
+
+
+def test_external_invitation_requires_a_positive_duration(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    missing = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"kind": "external", "email": "presta@agence.fr"},
+    )
+    assert missing.status_code == 422
+    negative = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"kind": "external", "email": "presta@agence.fr", "duration_days": -1},
+    )
+    assert negative.status_code == 422
+
+
+def test_new_invitation_requires_an_explicit_kind(client, fake_repo):
+    """Revue B — `kind` est **obligatoire** à la création (nouvelle invitation)."""
+    admin = _header(fake_repo.get_user_by_id(2))
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "sans-type@hotel-a.localhost", "duration_days": 30},
+    )
+    assert resp.status_code == 422
+    # Message lisible rappelant les deux types possibles.
+    assert "sala" in resp.json()["detail"].lower()
+    # Rien n'est écrit ni envoyé.
+    assert fake_repo.invitations == {}
+    assert fake_repo.outbox == []
+
+
+def test_external_duration_beyond_the_bound_is_refused_before_sending(client, fake_repo):
+    """Revue C — durée (jours + mois validés **ensemble**) bornée ⇒ 422, sans envoi.
+
+    La borne est ~2 ans : les mois comptent pour 30 jours. `24 mois + 11 jours`
+    (= 731 j) dépasse `MAX_ACCESS_DURATION_DAYS`, donc rien n'est écrit ni envoyé.
+    """
+    admin = _header(fake_repo.get_user_by_id(2))
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "external",
+            "email": "trop-long@agence.fr",
+            "duration_months": 24,
+            "duration_days": 11,
+        },
+    )
+    assert resp.status_code == 422
+    assert "2 ans" in resp.json()["detail"]
+    assert fake_repo.invitations == {}
+    assert fake_repo.outbox == []
+
+
+def test_external_duration_mixing_months_and_days_is_accepted(client, fake_repo):
+    """Revue C — une durée qui **combine** mois calendaires et jours reste acceptée."""
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "external",
+            "email": "mixte@agence.fr",
+            "duration_months": 1,
+            "duration_days": 15,
+        },
+    )
+    assert created.status_code == 201
+    body = created.json()
+    assert body["duration_months"] == 1
+    assert body["duration_days"] == 15
+
+
+def test_duration_bound_constants():
+    """Revue C — la borne est **documentée** et appliquée (jours + mois ensemble)."""
+    assert invitations.duration_error(730, 0) is None  # exactement la borne
+    assert invitations.duration_error(731, 0) is not None
+    assert invitations.duration_error(10, 24) is None  # 24×30 + 10 = 730
+    assert invitations.duration_error(11, 24) is not None  # 731 ⇒ hors borne
+    assert invitations.duration_error(0, 0) is not None  # durée positive exigée
+
+
+def test_access_expiry_clamps_month_end_and_combines_months_and_days():
+    """Revue C — l'échéance borne la fin de mois et combine mois + jours."""
+    start = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    # 31 janvier + 1 mois → 28 février (clamp), puis + 10 jours → 10 mars.
+    assert invitations.access_expiry(10, 1, start=start) == datetime(
+        2026, 3, 10, 12, 0, tzinfo=timezone.utc
+    )
+    # Aucune durée ⇒ accès sans terme.
+    assert invitations.access_expiry(0, 0, start=start) is None
+
+
+def test_smtp_timeout_is_bounded(monkeypatch):
+    """Revue D — le délai d'attente SMTP est **borné** et lisible à l'appel."""
+    monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", "3")
+    assert mailer.smtp_timeout() == 3.0
+    monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", "0")
+    assert mailer.smtp_timeout() == 1.0  # plancher : jamais nul
+    monkeypatch.delenv("SMTP_TIMEOUT_SECONDS", raising=False)
+    assert mailer.smtp_timeout() == 15.0
+
+
+def test_external_invitation_expires_and_blocks_login_and_open_sessions(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "external",
+            "email": "Presta@Agence.fr",
+            "permissions": ["dashboard.read"],
+            "duration_days": 3,
+        },
+    )
+    assert created.status_code == 201
+    body = created.json()
+    assert body["kind"] == "external"
+    # Adresse = destination **et** login ; aucune boîte mail n'est créée.
+    assert body["email"] == "presta@agence.fr"
+    assert body["login"] == "presta@agence.fr"
+    assert body["delivery_email"] == "presta@agence.fr"
+    assert body["duration_days"] == 3
+    assert fake_repo.count_org_mailboxes(1) == 3
+    assert fake_repo.outbox[0]["to_address"] == "presta@agence.fr"
+
+    token = _outbox_token(fake_repo)
+    accepted = client.post(
+        f"/api/invitations/{token}/accept",
+        json={"password": "motdepasse", "full_name": "Presta"},
+    )
+    assert accepted.status_code == 201
+    stored = fake_repo.get_user_by_email("presta@agence.fr")
+    # L'échéance est calculée **à l'activation**, pas à la création.
+    assert stored["access_expires_at"] is not None
+    assert stored["access_expires_at"] > datetime.now(timezone.utc)
+
+    headers = _header(stored)
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+
+    # Échéance atteinte : la connexion **et** les requêtes de la session ouverte
+    # sont refusées, sans attendre une reconnexion.
+    stored["access_expires_at"] = datetime.now(timezone.utc) - timedelta(minutes=1)
+    assert client.get("/api/auth/me", headers=headers).status_code == 401
+    refused = client.post(
+        "/api/auth/login",
+        json={"email": "presta@agence.fr", "password": "motdepasse"},
+    )
+    assert refused.status_code == 403
+
+
+def test_invitation_preview_shows_recipient_and_login_without_writing(client, fake_repo):
+    admin = _header(fake_repo.get_user_by_id(2))
+
+    staff = client.post(
+        "/api/hotel/invitations/preview",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "lea.perso@gmail.com",
+            "first_name": "Léa",
+            "last_name": "Le Gall",
+        },
+    )
+    assert staff.status_code == 200
+    assert staff.json() == {
+        "kind": "staff",
+        "recipient": "lea.perso@gmail.com",
+        "login": "lea.le-gall@hotel-a.localhost",
+        "login_local_part": "lea.le-gall",
+        "adjusted": False,
+    }
+
+    external = client.post(
+        "/api/hotel/invitations/preview",
+        headers=admin,
+        json={"kind": "external", "email": "presta@agence.fr"},
+    )
+    assert external.status_code == 200
+    assert external.json()["recipient"] == external.json()["login"] == "presta@agence.fr"
+
+    # Un aperçu n'écrit rien : aucune invitation, aucun envoi.
+    assert fake_repo.invitations == {}
+    assert fake_repo.outbox == []
+
+
+def test_staff_invitation_can_provision_a_mailbox(client, fake_repo, monkeypatch):
+    provisioner = _FakeStalwart()
+    monkeypatch.setattr(hotel_router, "stalwart_provisioner", _fake_stalwart(provisioner))
+    monkeypatch.setattr(hotel_router, "get_mail_cipher", lambda: Fernet(_FERNET_KEY))
+    fake_repo.orgs[1]["mailbox_quota"] = 10
+    admin = _header(fake_repo.get_user_by_id(2))
+
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "camille@gmail.com",
+            "first_name": "Camille",
+            "last_name": "Dupont",
+            "create_mailbox": True,
+        },
+    )
+    assert created.status_code == 201
+    mailbox = next(
+        box
+        for box in fake_repo.list_org_mailboxes(1)
+        if box["address"] == "camille.dupont@hotel-a.localhost"
+    )
+    # La boîte provisionnée est rattachée à l'invitation et confirmée avant l'envoi.
+    assert mailbox["id"] in created.json()["mailbox_ids"]
+    assert "camille.dupont@hotel-a.localhost" in provisioner.accounts
+    assert fake_repo.outbox[0]["to_address"] == "camille@gmail.com"
+
+
+def test_staff_invitation_refuses_when_the_quota_is_full(client, fake_repo, monkeypatch):
+    provisioner = _FakeStalwart()
+    monkeypatch.setattr(hotel_router, "stalwart_provisioner", _fake_stalwart(provisioner))
+    monkeypatch.setattr(hotel_router, "get_mail_cipher", lambda: Fernet(_FERNET_KEY))
+    fake_repo.orgs[1]["mailbox_quota"] = 3  # déjà 3 boîtes
+    admin = _header(fake_repo.get_user_by_id(2))
+
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "camille@gmail.com",
+            "first_name": "Camille",
+            "last_name": "Dupont",
+            "create_mailbox": True,
+        },
+    )
+    assert resp.status_code == 409
+    # Rien n'est envoyé, aucune invitation, aucune boîte créée.
+    assert fake_repo.outbox == []
+    assert fake_repo.invitations == {}
+    assert fake_repo.count_org_mailboxes(1) == 3
+
+
+def test_staff_invitation_refuses_when_stalwart_fails(client, fake_repo, monkeypatch):
+    provisioner = _FakeStalwart()
+    provisioner.fail = True
+    monkeypatch.setattr(hotel_router, "stalwart_provisioner", _fake_stalwart(provisioner))
+    monkeypatch.setattr(hotel_router, "get_mail_cipher", lambda: Fernet(_FERNET_KEY))
+    fake_repo.orgs[1]["mailbox_quota"] = 10
+    admin = _header(fake_repo.get_user_by_id(2))
+
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "staff",
+            "email": "camille@gmail.com",
+            "first_name": "Camille",
+            "last_name": "Dupont",
+            "create_mailbox": True,
+        },
+    )
+    assert resp.status_code == 502
+    assert fake_repo.outbox == []
+    assert fake_repo.invitations == {}

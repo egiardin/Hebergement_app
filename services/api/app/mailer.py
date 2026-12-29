@@ -45,6 +45,17 @@ def capture_address() -> str:
     return (os.environ.get("INVITE_CAPTURE_ADDRESS") or "").strip()
 
 
+def smtp_timeout() -> float:
+    """Délai d'attente **borné** de l'envoi SMTP (secondes), lu à l'appel.
+
+    Par défaut 15 s : l'appel SMTP ne peut pas bloquer indéfiniment un relais
+    injoignable. Ajustable par `SMTP_TIMEOUT_SECONDS` (recette : serveur lent)."""
+    try:
+        return max(1.0, float(os.environ.get("SMTP_TIMEOUT_SECONDS", "15")))
+    except (TypeError, ValueError):
+        return 15.0
+
+
 def invite_base_url() -> str:
     return (os.environ.get("INVITE_BASE_URL") or DEFAULT_INVITE_BASE_URL).rstrip("/")
 
@@ -69,13 +80,37 @@ def invitation_url(token: str) -> str:
     return f"{invite_base_url()}/invitation/{token}"
 
 
-def invitation_email(org_name: str, url: str, expires_at: datetime) -> tuple[str, str]:
+def invitation_email(
+    org_name: str,
+    url: str,
+    expires_at: datetime,
+    *,
+    login: str | None = None,
+    kind: str = "external",
+) -> tuple[str, str]:
+    """Message d'invitation.
+
+    Pour un **salarié** (`kind="staff"`), le message part vers son **adresse
+    personnelle** et **rappelle le login professionnel** avec lequel il se
+    connectera (distinct de l'adresse de réception). Pour un **externe**, son
+    adresse est à la fois la destination et le login : aucune mention séparée.
+    """
     subject = f"Ton accès à {org_name} sur Pierre"
     expires = expires_at.astimezone(timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
+    if kind == "staff" and login:
+        intro = (
+            f"Un accès à l'espace Pierre de {org_name} t'a été réservé.\n"
+            f"Ton login professionnel sera : {login}\n\n"
+            f"Ouvre ce lien pour choisir ton mot de passe : {url}\n"
+        )
+    else:
+        intro = (
+            f"Un accès à l'espace Pierre de {org_name} t'a été réservé.\n"
+            f"Ouvre ce lien pour choisir ton mot de passe : {url}\n"
+        )
     body = (
         f"Bonjour,\n\n"
-        f"Un accès à l'espace Pierre de {org_name} t'a été réservé.\n"
-        f"Ouvre ce lien pour choisir ton mot de passe : {url}\n\n"
+        f"{intro}\n"
         f"Ce lien est personnel, valable une seule fois, et expire le {expires}.\n"
         f"S'il n'est pas pour toi, ignore ce message : aucun compte n'est créé "
         f"tant que le formulaire n'est pas validé.\n"
@@ -133,7 +168,7 @@ def _send_smtp(recipient: str, subject: str, body: str) -> None:
     message["Subject"] = subject
     message.set_content(body)
 
-    with smtplib.SMTP(host, port, timeout=15) as client:
+    with smtplib.SMTP(host, port, timeout=smtp_timeout()) as client:
         if os.environ.get("SMTP_STARTTLS", "").lower() in ("1", "true", "yes"):
             client.starttls()
         user = os.environ.get("SMTP_USER", "")
