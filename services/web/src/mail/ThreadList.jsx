@@ -195,7 +195,7 @@ function ThreadRow({
   };
 
   return (
-    <li>
+    <li className="relative">
       <div
         role="button"
         tabIndex={0}
@@ -217,7 +217,7 @@ function ThreadRow({
             command();
           }
         }}
-        className={`relative flex cursor-pointer items-start gap-2 border-b border-line px-2 py-3 transition ${
+        className={`flex cursor-pointer items-start gap-2 border-b border-line px-2 py-3 transition ${
           active ? "bg-soft" : selected ? "bg-cream" : "bg-white hover:bg-cream"
         }`}
       >
@@ -347,41 +347,41 @@ function ThreadRow({
         >
           <Icon.Menu size={16} />
         </button>
-
-        {menuOpen ? (
-          <RowMenu
-            item={item}
-            onCommand={onCommand}
-            onSnooze={() => {
-              setMenuOpen(false);
-              setSnoozeOpen(true);
-            }}
-            onLabels={() => setLabelOpen(true)}
-            onClose={() => setMenuOpen(false)}
-          />
-        ) : null}
-
-        {snoozeOpen ? (
-          <SnoozeMenu
-            onPick={(until) => {
-              setSnoozeOpen(false);
-              onSnooze(until);
-            }}
-            onClose={() => setSnoozeOpen(false)}
-            className="right-11 top-11"
-          />
-        ) : null}
-
-        {labelOpen ? (
-          <LabelPicker
-            applied={appliedLabels}
-            targets={[item.thread_id]}
-            onDone={() => setLabelOpen(false)}
-            onClose={() => setLabelOpen(false)}
-            className="right-11 top-11"
-          />
-        ) : null}
       </div>
+
+      {menuOpen ? (
+        <RowMenu
+          item={item}
+          onCommand={onCommand}
+          onSnooze={() => {
+            setMenuOpen(false);
+            setSnoozeOpen(true);
+          }}
+          onLabels={() => setLabelOpen(true)}
+          onClose={() => setMenuOpen(false)}
+        />
+      ) : null}
+
+      {snoozeOpen ? (
+        <SnoozeMenu
+          onPick={(until) => {
+            setSnoozeOpen(false);
+            onSnooze(until);
+          }}
+          onClose={() => setSnoozeOpen(false)}
+          className="right-11 top-11"
+        />
+      ) : null}
+
+      {labelOpen ? (
+        <LabelPicker
+          applied={appliedLabels}
+          targets={[item.thread_id]}
+          onDone={() => setLabelOpen(false)}
+          onClose={() => setLabelOpen(false)}
+          className="right-11 top-11"
+        />
+      ) : null}
     </li>
   );
 }
