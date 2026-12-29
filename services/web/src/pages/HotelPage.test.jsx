@@ -198,3 +198,279 @@ describe("HotelPage — zéro boîte et actions de l'admin d'hôtel", () => {
     );
   });
 });
+
+/**
+ * Gestion des boîtes mail depuis « Gérer mon hôtel » (lot `feat/organization-mailboxes`).
+ *
+ * On vérifie ce que l'admin d'hôtel **voit** (usage « n sur q », état) et
+ * **déclenche** : création sur la **seule partie locale** (le domaine est résolu
+ * côté serveur), suspension, réactivation, suppression après **confirmation
+ * explicite**. Le refus de quota (409) doit rester lisible.
+ */
+const MAILBOXES = {
+  organization: { id: 1, name: "Hôtel A", domain: "hotel-a.localhost" },
+  mailbox_domain: "hotel-a.localhost",
+  mailboxes: [
+    { id: 1, address: "contact@hotel-a.localhost", display_name: "Réception", state: "active" },
+    { id: 2, address: "resa@hotel-a.localhost", display_name: "", state: "suspended" },
+  ],
+  usage: { used: 2, quota: 5 },
+  capacity: "hotel",
+};
+
+/** `/hotel` renvoie la vue de gestion ; `/hotel/mailboxes` la liste des boîtes. */
+function mockHotel(boxes = MAILBOXES) {
+  apiMock.get.mockImplementation((path) => {
+    if (path === "/hotel/mailboxes") return Promise.resolve(boxes);
+    return Promise.resolve(DATA);
+  });
+}
+
+/**
+ * Met en attente **chaque** appel de la méthode donnée (`post`) et rend la main
+ * sur le moment où il se termine : une action lancée **pour un hôtel** peut ainsi
+ * se terminer **après** le passage à un autre hôtel.
+ */
+function deferMethod(name) {
+  const calls = [];
+  apiMock[name].mockImplementation((path, body) => {
+    return new Promise((resolve, reject) => {
+      calls.push({ path, body, resolve, reject });
+    });
+  });
+  return calls;
+}
+
+describe("HotelPage — gestion des boîtes mail", () => {
+  it("affiche l'usage « 2 sur 5 » et l'état de chaque boîte", async () => {
+    mockHotel();
+
+    render(<HotelPage />);
+
+    expect(await screen.findByText("2 sur 5")).toBeTruthy();
+    expect(screen.getByText("Suspendue")).toBeTruthy();
+  });
+
+  it("affiche « libre-service fermé » quand le quota n'est pas réglé", async () => {
+    mockHotel({ ...MAILBOXES, usage: { used: 2, quota: null } });
+
+    render(<HotelPage />);
+
+    expect(await screen.findByText(/libre-service fermé/)).toBeTruthy();
+  });
+
+  it("crée une boîte avec la seule partie locale (domaine résolu côté serveur)", async () => {
+    mockHotel();
+    apiMock.post.mockResolvedValue({ id: 3, address: "compta@hotel-a.localhost" });
+
+    render(<HotelPage />);
+
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "compta" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Réception"), {
+      target: { value: "Comptabilité" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes", {
+        local_part: "compta",
+        display_name: "Comptabilité",
+      })
+    );
+  });
+
+  it("affiche un refus de quota (409) lisible sans toucher aux boîtes existantes", async () => {
+    mockHotel();
+    apiMock.post.mockRejectedValue({
+      detail: "Le nombre maximal de boîtes de cet établissement est atteint.",
+    });
+
+    render(<HotelPage />);
+
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "trop" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    expect(await screen.findByText(/nombre maximal de boîtes/)).toBeTruthy();
+    // Les boîtes existantes restent visibles (liste de gestion + cases d'attribution).
+    expect(screen.getAllByText("contact@hotel-a.localhost").length).toBeGreaterThan(0);
+  });
+
+  it("suspend puis réactive une boîte via les routes serveur", async () => {
+    mockHotel();
+    apiMock.post.mockResolvedValue({});
+
+    render(<HotelPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes/1/suspend")
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Réactiver" }));
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes/2/reactivate")
+    );
+  });
+
+  it("exige une confirmation explicite avant la suppression définitive", async () => {
+    mockHotel();
+    apiMock.post.mockResolvedValue({});
+
+    render(<HotelPage />);
+
+    const deletes = await screen.findAllByRole("button", { name: "Supprimer" });
+    fireEvent.click(deletes[0]);
+
+    // L'adresse ciblée et l'impact sont affichés **avant** toute action serveur.
+    expect(
+      await screen.findByText(/Supprimer définitivement contact@hotel-a.localhost/)
+    ).toBeTruthy();
+    expect(screen.getByText(/irréversible/)).toBeTruthy();
+    expect(apiMock.post).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirmer la suppression" }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes/1/delete", { confirm: true })
+    );
+  });
+
+  it("en Admin Pierre, borne les boîtes à l'hôtel choisi (org_id transmis)", async () => {
+    auth.state = { isAdmin: true };
+    apiMock.get.mockImplementation((path) => {
+      if (path === "/admin/organizations") {
+        return Promise.resolve([{ id: 7, name: "Hôtel G", domain: "hotel-g.localhost" }]);
+      }
+      if (path === "/hotel?org_id=7") return Promise.resolve(DATA);
+      if (path === "/hotel/mailboxes?org_id=7") {
+        return Promise.resolve({ ...MAILBOXES, mailbox_domain: "hotel-g.localhost" });
+      }
+      return Promise.resolve(null);
+    });
+    apiMock.post.mockResolvedValue({});
+
+    render(<HotelPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes/1/suspend?org_id=7")
+    );
+  });
+
+  it("recharge la liste après une création en échec (502) et montre la ligne reprenable", async () => {
+    // Un 502 de création peut avoir **réservé** la place : le 2ᵉ chargement
+    // renvoie une boîte en `failed`, relançable depuis « Gérer mon hôtel ».
+    let boxCalls = 0;
+    apiMock.get.mockImplementation((path) => {
+      if (path === "/hotel/mailboxes") {
+        boxCalls += 1;
+        if (boxCalls === 1) return Promise.resolve(MAILBOXES);
+        return Promise.resolve({
+          ...MAILBOXES,
+          mailboxes: [
+            ...MAILBOXES.mailboxes,
+            {
+              id: 3,
+              address: "compta@hotel-a.localhost",
+              display_name: "",
+              state: "failed",
+              last_error: "Réponse Stalwart non confirmée.",
+            },
+          ],
+          usage: { used: 3, quota: 5 },
+        });
+      }
+      return Promise.resolve(DATA);
+    });
+    apiMock.post.mockRejectedValue({
+      detail: "Le serveur de messagerie n'a pas confirmé la création.",
+    });
+
+    render(<HotelPage />);
+
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "compta" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    expect(await screen.findByText(/n'a pas confirmé la création/)).toBeTruthy();
+    expect(await screen.findByText("3 sur 5")).toBeTruthy();
+    expect(boxCalls).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Échec — à relancer")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Relancer" })).toBeTruthy();
+  });
+
+  it("affiche une suspension en attente et la relance via la route suspend", async () => {
+    mockHotel({
+      ...MAILBOXES,
+      mailboxes: [
+        ...MAILBOXES.mailboxes,
+        { id: 3, address: "attente@hotel-a.localhost", display_name: "", state: "suspending" },
+      ],
+    });
+    apiMock.post.mockResolvedValue({});
+
+    render(<HotelPage />);
+
+    expect(await screen.findByText("Suspension en cours")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Relancer" }));
+
+    // La relance rappelle Stalwart sans remettre la boîte en service.
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes/3/suspend")
+    );
+  });
+
+  it("ignore le retour tardif d'une action boîte après un changement d'hôtel (admin Pierre)", async () => {
+    auth.state = { isAdmin: true };
+    apiMock.get.mockImplementation((path) => {
+      if (path === "/admin/organizations") {
+        return Promise.resolve([
+          { id: 7, name: "Hôtel G", domain: "hotel-g.localhost" },
+          { id: 8, name: "Hôtel H", domain: "hotel-h.localhost" },
+        ]);
+      }
+      if (path === "/hotel?org_id=7" || path === "/hotel?org_id=8") {
+        return Promise.resolve(DATA);
+      }
+      if (path === "/hotel/mailboxes?org_id=7") {
+        return Promise.resolve({ ...MAILBOXES, mailbox_domain: "hotel-g.localhost" });
+      }
+      if (path === "/hotel/mailboxes?org_id=8") {
+        return Promise.resolve({
+          ...MAILBOXES,
+          mailbox_domain: "hotel-h.localhost",
+          mailboxes: [],
+          usage: { used: 0, quota: null },
+        });
+      }
+      return Promise.resolve(null);
+    });
+    const posts = deferMethod("post");
+
+    render(<HotelPage />);
+
+    // Action lancée pour l'hôtel G : elle reste **en vol**.
+    fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].path).toBe("/hotel/mailboxes/1/suspend?org_id=7");
+
+    // Bascule sur l'hôtel H avant que l'action de G ne réponde.
+    fireEvent.change(screen.getByRole("combobox", { name: "Hôtel administré" }), {
+      target: { value: "8" },
+    });
+    expect(await screen.findByText("Aucune boîte pour le moment.")).toBeTruthy();
+
+    // La réponse de G arrive alors que H est affiché : elle ne doit **rien** salir.
+    posts[0].resolve({});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("Boîte suspendue.")).toBeNull();
+    expect(screen.getByText("Aucune boîte pour le moment.")).toBeTruthy();
+  });
+});

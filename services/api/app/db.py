@@ -5,12 +5,18 @@ Le routeur ne parle jamais directement à psycopg2 : il appelle les méthodes de
 """
 import json
 from datetime import date, datetime, timezone
-from typing import Optional
+from typing import Mapping, Optional
 
 import psycopg2
 import psycopg2.extras
 
 from .config import DATABASE_URL
+
+# Espace de nommage du **verrou consultatif** par boîte (`pg_advisory_lock`). Un
+# identifiant distinct des autres usages éventuels, avec `mailbox_id` comme clé :
+# deux processus API qui mutent la **même** boîte prennent le même verrou et se
+# sérialisent ; deux boîtes différentes restent indépendantes.
+MAILBOX_LOCK_NAMESPACE = 0x4D424F58  # « MBOX »
 
 
 class InvitationConflict(Exception):
@@ -43,9 +49,45 @@ class OrgArchived(Exception):
     """
 
 
+class MailboxConflict(Exception):
+    """L'**adresse** visée est déjà utilisée par une autre boîte.
+
+    Levée par `PgRepo.reserve_mailbox` quand l'`INSERT` se heurte à la contrainte
+    `UNIQUE` de `mailboxes.address` — y compris lors de deux créations
+    concurrentes pour la même adresse. Le routeur la traduit en **409**.
+    """
+
+
+class QuotaExceeded(Exception):
+    """La **place** demandée dépasse le quota de l'organisation.
+
+    Levée dans la transaction de réservation quand l'usage atteint le quota, ou
+    quand le quota n'est **pas réglé** (`quota is None` : libre-service fermé).
+    Le routeur la traduit en **409** avec un motif lisible (`reason`).
+    """
+
+    def __init__(self, reason: str, quota: Optional[int], used: int):
+        super().__init__(reason)
+        self.reason = reason
+        self.quota = quota
+        self.used = used
+
+
 def get_connection():
     """Ouvre une connexion PostgreSQL (utilisée en dépendance FastAPI)."""
     return psycopg2.connect(DATABASE_URL)
+
+
+# Colonnes d'une boîte renvoyées par les lectures et les écritures de gestion.
+# `op_token` (jeton d'opération, migration 007) sert de **compare-and-set** : une
+# confirmation ne s'applique que si le jeton est encore celui de l'opération, ce
+# qui neutralise un **retour tardif** (voir `services/mailboxes.py`).
+_MAILBOX_VIEW = (
+    "id, org_id, address, display_name, state, stalwart_account_id, "
+    "credentials_encrypted, op_token, permissions_before_suspend, created_at, "
+    "provisioned_at, suspended_at, "
+    "last_error"
+)
 
 
 def _iso_utc(value: Optional[datetime]) -> Optional[str]:
@@ -136,9 +178,18 @@ class PgRepo:
         )
 
     def list_org_mailboxes(self, org_id: int) -> list[dict]:
+        """Boîtes d'une organisation, avec leur **état** (migration 006).
+
+        Renvoie les colonnes **publiques** : l'attribution de droits ne se fait que
+        sur des boîtes de l'organisation, tandis que l'écran de gestion affiche
+        l'état (active/suspendue/suspension en cours/échec), l'échéance de
+        suspension et le **motif** du dernier échec (ligne **reprenable**). Aucun
+        secret (`credentials_encrypted`, `op_token`) n'est jamais exposé.
+        """
         return self._query(
             """
-            SELECT id, address, display_name
+            SELECT id, org_id, address, display_name, state,
+                   created_at, provisioned_at, suspended_at, last_error
               FROM mailboxes
              WHERE org_id = %s
              ORDER BY is_default DESC, id
@@ -176,7 +227,7 @@ class PgRepo:
     # --- Organisations / Admin --------------------------------------------
     def get_org(self, org_id: int) -> Optional[dict]:
         return self._one(
-            "SELECT id, name, domain, plan, status, archived_at "
+            "SELECT id, name, domain, plan, status, archived_at, mailbox_quota "
             "FROM organizations WHERE id = %s",
             (org_id,),
         )
@@ -233,6 +284,7 @@ class PgRepo:
         return self._query(
             """
             SELECT o.id, o.name, o.domain, o.plan, o.status, o.archived_at,
+                   o.mailbox_quota,
                    (SELECT COUNT(*) FROM mailboxes m WHERE m.org_id = o.id) AS mailbox_count,
                    (SELECT COUNT(*) FROM bot_hits b
                      WHERE b.domain = o.domain
@@ -364,6 +416,440 @@ class PgRepo:
                 ),
             )
             return org
+
+    # --- Boîtes mail : gestion (migration 006) ---------------------------
+    # L'**usage** d'une organisation est le nombre de ses lignes `mailboxes`,
+    # tous états confondus : une boîte suspendue **occupe** une place, une
+    # création en cours en **réserve** une, une suppression (destruction de la
+    # ligne) en **libère** une.
+    def count_org_mailboxes(self, org_id: int) -> int:
+        row = self._one("SELECT COUNT(*) AS n FROM mailboxes WHERE org_id = %s", (org_id,))
+        return int((row or {}).get("n") or 0)
+
+    def get_mailbox(self, mailbox_id: int) -> Optional[dict]:
+        return self._one(
+            f"SELECT {_MAILBOX_VIEW} FROM mailboxes WHERE id = %s",
+            (mailbox_id,),
+        )
+
+    def get_mailbox_by_address(self, address: str) -> Optional[dict]:
+        """Boîte portant une adresse (unicité globale), tous états confondus."""
+        return self._one(
+            f"SELECT {_MAILBOX_VIEW} FROM mailboxes WHERE address = %s",
+            (address,),
+        )
+
+    def list_mailboxes_missing_account(self, org_id: Optional[int] = None) -> list[dict]:
+        """Boîtes **sans preuve de rattachement** (`stalwart_account_id` vide).
+
+        Cible de la **procédure de rapprochement** des boîtes déjà en service avant
+        l'introduction de la colonne (migration 007). Le filtre est **idempotent** :
+        une boîte rapprochée (identifiant enregistré) n'apparaît plus.
+        """
+        if org_id is None:
+            return self._query(
+                f"SELECT {_MAILBOX_VIEW} FROM mailboxes "
+                "WHERE stalwart_account_id IS NULL ORDER BY id"
+            )
+        return self._query(
+            f"SELECT {_MAILBOX_VIEW} FROM mailboxes "
+            "WHERE stalwart_account_id IS NULL AND org_id = %s ORDER BY id",
+            (org_id,),
+        )
+
+    def set_mailbox_account_id(self, mailbox_id: int, stalwart_account_id: str) -> Optional[dict]:
+        """Enregistre la **preuve de rattachement** d'une boîte, **sans** rien d'autre.
+
+        N'écrit que `stalwart_account_id` **et seulement s'il manque**
+        (`WHERE … IS NULL`) : ni le secret, ni l'état, ni les messages, ni les
+        rattachements. **Rejouable** : un rapprochement déjà appliqué renvoie `None`
+        sans effet.
+        """
+        return self._write_mailbox(
+            f"UPDATE mailboxes SET stalwart_account_id = %s "
+            f"WHERE id = %s AND stalwart_account_id IS NULL RETURNING {_MAILBOX_VIEW}",
+            (stalwart_account_id, mailbox_id),
+        )
+
+    def reserve_mailbox(
+        self,
+        org_id: int,
+        address: str,
+        display_name: str,
+        *,
+        capacity: str,
+        op_token: str,
+        credentials_encrypted: str,
+        actor_user_id: Optional[int] = None,
+    ) -> int:
+        """Réserve **atomiquement** une place et crée la ligne `provisioning`.
+
+        Le verrou `SELECT … FOR UPDATE` sur l'organisation sérialise les
+        réservations concurrentes : pour la **dernière** place, deux créations
+        simultanées donnent **une seule** réussite (la seconde, une fois le
+        verrou obtenu, relit l'usage et constate le quota atteint → 409).
+
+        ``capacity`` vaut ``"platform"`` (admin Pierre : **jamais** borné) ou
+        ``"hotel"`` (borné au quota ; `quota is None` ⇒ libre-service **fermé**).
+        Un domaine déjà pris lève `MailboxConflict` (contrainte `UNIQUE`), une
+        organisation archivée lève `OrgArchived`, un dépassement lève
+        `QuotaExceeded` — la transaction est alors annulée : aucune ligne créée.
+
+        ``op_token`` identifie l'**opération en cours** (compare-and-set) et
+        ``credentials_encrypted`` porte l'identifiant **prévu** pour cette
+        opération : la reprise réutilise la même réservation et le **même** secret,
+        si bien que le mot de passe enregistré dans Pierre correspond **toujours**
+        à celui posé dans Stalwart.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "SELECT status, mailbox_quota FROM organizations WHERE id = %s FOR UPDATE",
+                (org_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(org_id)
+            status = (row["status"] if isinstance(row, Mapping) else row[0]) or "active"
+            if status == "archived":
+                raise OrgArchived(org_id)
+            quota = row["mailbox_quota"] if isinstance(row, Mapping) else row[1]
+            cur.execute("SELECT id FROM mailboxes WHERE address = %s", (address,))
+            if cur.fetchone() is not None:
+                raise MailboxConflict(address)
+            cur.execute("SELECT COUNT(*) AS n FROM mailboxes WHERE org_id = %s", (org_id,))
+            used = int(cur.fetchone()["n"])
+            if capacity != "platform":
+                if quota is None:
+                    raise QuotaExceeded("self_service_closed", quota, used)
+                if used >= int(quota):
+                    raise QuotaExceeded("quota_reached", quota, used)
+            cur.execute(
+                """
+                INSERT INTO mailboxes
+                    (org_id, address, display_name, stalwart_principal,
+                     credentials_encrypted, state, op_token)
+                VALUES (%s, %s, %s, %s, %s, 'provisioning', %s)
+                RETURNING id
+                """,
+                (org_id, address, display_name, address, credentials_encrypted, op_token),
+            )
+            mailbox_id = int(cur.fetchone()["id"])
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'mailbox_reserved', %s::jsonb)
+                """,
+                (org_id, actor_user_id, json.dumps({"address": address})),
+            )
+            return mailbox_id
+
+    def try_mailbox_guard(self, mailbox_id: int) -> bool:
+        """**Tente** d'acquérir le verrou par boîte **sans attendre**.
+
+        Utilise `pg_try_advisory_lock` (espace de nommage
+        `MAILBOX_LOCK_NAMESPACE`, clé = `mailbox_id`) : renvoie `True` si le verrou
+        est pris, `False` **immédiatement** s'il est déjà détenu par une autre
+        session. L'appelant (une route **async**) choisit alors d'**attendre en
+        rendant la main** à la boucle d'événements, au lieu de la figer : un
+        `pg_advisory_lock` bloquant interbloquerait un worker API
+        **mono-processus** (deux requêtes sur la même boucle d'événements).
+
+        Le verrou est **de session** : il sérialise aussi les mutations venues de
+        **processus API distincts** (la clé vit dans PostgreSQL) et est relâché par
+        `release_mailbox_guard`, ou de toute façon à la fermeture de la connexion
+        (fin de requête, y compris en cas d'arrêt brutal du processus). Il ne
+        remplace **pas** le compare-and-set du jeton d'opération : le verrou
+        empêche deux mutations **simultanées** d'atteindre Stalwart, le jeton
+        neutralisant en plus un **retour tardif**.
+        """
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_try_advisory_lock(%s, %s)",
+                (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
+            )
+            row = cur.fetchone()
+        return bool(row[0]) if row else False
+
+    def release_mailbox_guard(self, mailbox_id: int) -> None:
+        """Relâche le verrou par boîte (sans effet s'il n'est pas détenu)."""
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_unlock(%s, %s)",
+                    (MAILBOX_LOCK_NAMESPACE, int(mailbox_id)),
+                )
+        except Exception:
+            # Connexion déjà invalidée : le verrou tombera avec la session.
+            pass
+
+    def claim_mailbox_operation(
+        self,
+        mailbox_id: int,
+        *,
+        op_token: str,
+        expected_token: Optional[str] = None,
+        credentials_encrypted: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Pose un **jeton d'opération neuf** : compare-and-set **strict**.
+
+        Appelée au début d'une opération sur une boîte **existante** (reprise,
+        suspension, réactivation, suppression). Quand ``expected_token`` est fourni,
+        le jeton courant doit **encore** valoir cette valeur : l'`UPDATE` conditionné
+        garantit qu'**un seul** des deux appels concurrents réussit (le second ne
+        trouve plus le jeton attendu → renvoie `None`), si bien qu'**une seule**
+        opération atteint Stalwart. Le nouveau jeton remplace l'ancien : un **retour
+        tardif** d'une opération plus ancienne ne peut plus écraser le nouvel état.
+
+        Renvoie la ligne à jour, ou `None` si la boîte a disparu **ou** si un autre
+        acteur a pris la main entre la lecture et la pose du jeton.
+        """
+        conditions = "id = %s"
+        params: list[Any] = [op_token]
+        if credentials_encrypted is None:
+            sql = "UPDATE mailboxes SET op_token = %s"
+        else:
+            sql = "UPDATE mailboxes SET op_token = %s, credentials_encrypted = %s"
+            params.append(credentials_encrypted)
+        sql += f" WHERE {conditions}"
+        params.append(mailbox_id)
+        if expected_token is not None:
+            sql += " AND op_token = %s"
+            params.append(expected_token)
+        sql += f" RETURNING {_MAILBOX_VIEW}"
+        return self._write_mailbox(sql, tuple(params))
+
+    def set_mailbox_provisioned(
+        self,
+        mailbox_id: int,
+        *,
+        credentials_encrypted: str,
+        op_token: str,
+        stalwart_account_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Confirme une boîte réservée : `active` + identifiants chiffrés.
+
+        Idempotent vis-à-vis d'une relance (`provisioning` **ou** `failed`) et
+        **conditionné au jeton d'opération** : un **retour tardif** (jeton
+        remplacé par une opération plus récente) ne s'applique pas et renvoie
+        `None`. `stalwart_account_id` fixe la **preuve de propriété** ultérieure
+        (il devra correspondre au compte distant avant toute modification).
+        """
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET state = 'active',
+                   credentials_encrypted = %s,
+                   stalwart_account_id = COALESCE(%s, stalwart_account_id),
+                   provisioned_at = NOW(),
+                   suspended_at = NULL,
+                   last_error = NULL
+             WHERE id = %s AND op_token = %s AND state IN ('provisioning', 'failed')
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
+        )
+
+    def set_mailbox_state(
+        self,
+        mailbox_id: int,
+        state: str,
+        *,
+        op_token: str,
+        last_error: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Change l'**état** d'une boîte (suspension, échec, réactivation).
+
+        `suspended_at` est daté à la suspension **confirmée** et effacé à la
+        réactivation ; un état **intermédiaire** (`suspending`) ne le modifie pas.
+        **Conditionné au jeton d'opération** : un retour tardif ne s'applique pas
+        (renvoie `None`). Aucune donnée (messages, brouillons, rattachements) n'est
+        touchée : seule la colonne d'état change.
+        """
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET state = %s,
+                   suspended_at = CASE
+                       WHEN %s = 'suspended' THEN COALESCE(suspended_at, NOW())
+                       WHEN %s = 'active' THEN NULL
+                       ELSE suspended_at END,
+                   last_error = %s
+             WHERE id = %s AND op_token = %s
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (state, state, state, last_error, mailbox_id, op_token),
+        )
+
+    def set_mailbox_permission_reference(
+        self, mailbox_id: int, reference: Optional[str], *, op_token: str
+    ) -> Optional[dict]:
+        """Écrit (ou **efface**) l'**état de référence** des permissions d'une boîte.
+
+        ``reference`` est le bloc `permissions` sérialisé **lu avant** la première
+        écriture distante de la suspension ; ``None`` l'**efface** (à la
+        réactivation, pour que la suspension suivante reparte d'un état neuf).
+
+        La valeur écrite est appliquée **au moment de l'appel** (pas de
+        `COALESCE`) : l'appelant ne rappelle cette méthode **que** lorsqu'il n'a pas
+        déjà de référence (suspension) — une **relance** repasse donc la référence
+        **déjà conservée** à Stalwart et **n'écrase pas** ici. **Conditionné au
+        jeton d'opération** (un retour tardif ne s'applique pas).
+        """
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET permissions_before_suspend = %s
+             WHERE id = %s AND op_token = %s
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (reference, mailbox_id, op_token),
+        )
+
+    def set_mailbox_credentials(
+        self,
+        mailbox_id: int,
+        *,
+        credentials_encrypted: str,
+        op_token: str,
+        stalwart_account_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Réécrit les identifiants chiffrés (réactivation : mot de passe neuf).
+
+        ``stalwart_account_id`` met à jour la **preuve de propriété** si le compte
+        distant a dû être recréé (`COALESCE` : `None` ne l'efface pas).
+        **Conditionné au jeton d'opération** (retour tardif neutralisé).
+        """
+        return self._write_mailbox(
+            f"""
+            UPDATE mailboxes
+               SET credentials_encrypted = %s,
+                   stalwart_account_id = COALESCE(%s, stalwart_account_id)
+             WHERE id = %s AND op_token = %s
+            RETURNING {_MAILBOX_VIEW}
+            """,
+            (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
+        )
+
+    def finalize_mailbox_reactivation(
+        self,
+        mailbox_id: int,
+        *,
+        credentials_encrypted: str,
+        op_token: str,
+        stalwart_account_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """**Finalise** une réactivation : `active` + référence effacée, **une** transaction.
+
+        Groupe dans **une seule** transaction PostgreSQL les écritures de fin de
+        réactivation : identifiants chiffrés, preuve de propriété
+        (`stalwart_account_id`, en `COALESCE` : `None` ne l'écrase pas), **effacement
+        de la référence** (`permissions_before_suspend = NULL`) et passage à
+        `active` (`suspended_at = NULL`). Une interruption de l'API entre
+        l'effacement de la référence et le passage à `active` ne peut donc plus
+        laisser une boîte **mi-finalisée** : soit la transaction s'applique
+        entièrement, soit **rien** — l'état reste **reprenable** et la **référence**
+        reste **intacte**.
+
+        **Conditionnée au jeton d'opération** : un **retour tardif** (une autre
+        opération a pris la main) n'a aucun effet et renvoie `None`.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                f"""
+                UPDATE mailboxes
+                   SET state = 'active',
+                       credentials_encrypted = %s,
+                       stalwart_account_id = COALESCE(%s, stalwart_account_id),
+                       permissions_before_suspend = NULL,
+                       suspended_at = NULL,
+                       last_error = NULL
+                 WHERE id = %s AND op_token = %s
+                RETURNING {_MAILBOX_VIEW}
+                """,
+                (credentials_encrypted, stalwart_account_id, mailbox_id, op_token),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def delete_mailbox(
+        self,
+        mailbox_id: int,
+        *,
+        op_token: str,
+        actor_user_id: Optional[int] = None,
+    ) -> Optional[dict]:
+        """**Supprime** la boîte (destruction) et **nettoie ses rattachements**.
+
+        La place est libérée au retour de cette transaction. Les rattachements
+        (`user_mailboxes`) sont retirés dans la **même** transaction que la ligne
+        pour ne laisser aucune référence orpheline. **Conditionnée au jeton
+        d'opération** : si une opération plus récente a pris la main, la
+        destruction n'a pas lieu (renvoie `None`).
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "DELETE FROM mailboxes WHERE id = %s AND op_token = %s "
+                "RETURNING id, org_id, address, display_name",
+                (mailbox_id, op_token),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            removed = dict(row)
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'mailbox_deleted', %s::jsonb)
+                """,
+                (removed["org_id"], actor_user_id, json.dumps({"address": removed["address"]})),
+            )
+            return removed
+
+    def set_org_mailbox_quota(
+        self, org_id: int, quota: Optional[int], *, actor_user_id: Optional[int] = None
+    ) -> dict:
+        """Règle le **nombre maximal de boîtes** d'une organisation (Pierre seul).
+
+        Journalise l'acte (`mailbox_quota_updated`). Abaisser le quota **sous**
+        l'usage courant ne touche pas les boîtes existantes : seules les
+        nouvelles créations en libre-service sont bloquées.
+        """
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(
+                "SELECT id FROM organizations WHERE id = %s FOR UPDATE", (org_id,)
+            )
+            if cur.fetchone() is None:
+                raise KeyError(org_id)
+            cur.execute(
+                "UPDATE organizations SET mailbox_quota = %s WHERE id = %s "
+                "RETURNING id, name, domain, plan, status, archived_at, mailbox_quota",
+                (quota, org_id),
+            )
+            org = dict(cur.fetchone())
+            cur.execute(
+                """
+                INSERT INTO access_audit (org_id, actor_user_id, action, details)
+                VALUES (%s, %s, 'mailbox_quota_updated', %s::jsonb)
+                """,
+                (org_id, actor_user_id, json.dumps({"quota": quota})),
+            )
+            return org
+
+    def _write_mailbox(self, sql: str, params: tuple) -> Optional[dict]:
+        with self.conn, self.conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cur:
+            cur.execute(sql, params)
+            row = cur.fetchone()
+            return dict(row) if row else None
 
     # --- Analytics GEO -----------------------------------------------------
     def analytics_summary(self, domain: str, days: int) -> dict:

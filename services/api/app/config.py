@@ -42,6 +42,26 @@ JWT_EXPIRE_MINUTES = _int_env("JWT_EXPIRE_MINUTES", 720)
 # Jeton d'impersonation volontairement plus court.
 IMPERSONATION_EXPIRE_MINUTES = _int_env("IMPERSONATION_EXPIRE_MINUTES", 60)
 
+# --- Gestion des boîtes mail (lot « organization-mailboxes ») ----------------
+# Clé Fernet qui chiffre les identifiants des boîtes (`credentials_encrypted`).
+# `None` (absente) ⇒ la création/activation d'une boîte est refusée en **503**.
+MAIL_CREDENTIALS_KEY = os.environ.get("MAIL_CREDENTIALS_KEY")
+# Session JMAP du compte d'**administration** Stalwart (provisionnement des
+# boîtes). L'API a déjà `JMAP_SESSION_URL` (ou `STALWART_JMAP_URL`) vers le même
+# serveur ; `STALWART_ADMIN_URL` la surcharge en préprod.
+STALWART_ADMIN_URL = (
+    os.environ.get("STALWART_ADMIN_URL")
+    or os.environ.get("JMAP_SESSION_URL")
+    or os.environ.get("STALWART_JMAP_URL")
+    or "http://localhost:8090/jmap/session"
+)
+# Compte administrateur Stalwart au format « utilisateur:motdepasse ». Défaut de
+# **développement uniquement**, aligné sur `docker-compose.yml` et les fixtures ;
+# en production, la variable d'environnement doit fournir un compte dédié.
+STALWART_RECOVERY_ADMIN = os.environ.get(
+    "STALWART_RECOVERY_ADMIN", "recovery:RecoveryDev123!"
+)
+
 # Pièces jointes de la messagerie (T12). La borne par fichier reprend la limite
 # mesurée de Stalwart 1.2.4 (`maxSizeUpload`) ; la borne totale couvre le
 # transport (relais SMTP), qui refuse un message trop volumineux. Surchargeables

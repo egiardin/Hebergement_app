@@ -8,6 +8,10 @@ les mêmes garanties qu'un déploiement réel :
 * **idempotent** : rejouer la commande ne crée aucun doublon ; l'identifiant d'une
   boîte déjà en service n'est **jamais** réécrit (`credentials_encrypted` posé
   seulement s'il manque, mot de passe Stalwart préservé) ;
+* **rattachement prouvé** : un compte distant déjà présent n'est adopté que sur une
+  **preuve** (identifiant déjà enregistré, ou **secret prévu** qui ouvre bien le
+  compte). Une **adresse identique ne suffit pas** : un compte tiers n'est
+  **jamais** écrasé — l'opérateur est arrêté pour le traiter à la main ;
 * **borné à un hôtel** : une adresse déjà rattachée à **un autre** hôtel est
   **refusée** au lieu d'être déplacée silencieusement ;
 * **une boîte nouvelle n'ouvre aucun droit** : elle devient disponible pour
@@ -20,6 +24,10 @@ sont validées et le domaine de l'hôtel est appliqué automatiquement.
 
 from __future__ import annotations
 
+from app.db import PgRepo
+from app.services import mailboxes as service
+from app.services.stalwart_admin import AccountConflict
+
 from . import dataset, settings
 
 
@@ -30,6 +38,57 @@ def resolve_org_id(cur, domain: str) -> int:
     if row is None:
         raise SystemExit(f"Aucun hôtel pour le domaine « {domain} » : prépare-le d'abord.")
     return row[0]
+
+
+async def _ensure_account_with_proof(
+    cur,
+    admin,
+    *,
+    mailbox_id: int,
+    address: str,
+    display_name: str,
+    password: str,
+    domain: str,
+) -> str:
+    """Garantit le compte Stalwart d'une boîte en **prouvant la propriété**.
+
+    Le compte distant n'est adopté que sur une **preuve** :
+
+    * l'identifiant déjà enregistré (`stalwart_account_id`, migration 007) ; ou,
+    * à défaut, le **secret prévu** déjà chiffré pour la boîte : une session JMAP
+      ouverte avec ce mot de passe qui rend un compte prouve que c'est le nôtre
+      (`StalwartAdmin.identify_account`). L'identifiant retrouvé est alors
+      **enregistré** — un rapprochement **rejouable** qui n'écrit rien d'autre.
+
+    Une **adresse identique seule ne suffit pas** : un compte présent non prouvé
+    arrête l'opérateur (`SystemExit`) — il est **laissé en l'état**, à traiter.
+    Aucun secret n'est réinitialisé (`reset_password=False`), aucun message,
+    brouillon ou rattachement n'est touché.
+
+    L'identifiant **confirmé** à la création est **enregistré** aussitôt : la boîte
+    est gérable depuis la console dès le provisionnement, sans passage
+    supplémentaire par `fixtures reconcile`.
+    """
+    expected_id = await dataset.proven_account_id(
+        cur, admin, mailbox_id=mailbox_id, address=address
+    )
+
+    try:
+        account_id = await admin.ensure_account(
+            address,
+            password,
+            description=f"{display_name} — {domain}",
+            reset_password=False,
+            expected_id=expected_id,
+        )
+    except AccountConflict:
+        raise SystemExit(
+            f"La boîte « {address} » existe déjà sur le serveur de messagerie mais "
+            "n'est pas reconnue comme gérée par Pierre (adresse identique, preuve "
+            "absente) : elle est laissée en l'état, à traiter manuellement."
+        )
+    dataset.set_stalwart_account_id(cur, mailbox_id, account_id)
+    return account_id
 
 
 async def ensure_hotel_mailboxes(
@@ -48,7 +107,8 @@ async def ensure_hotel_mailboxes(
     Renvoie la liste des identifiants, dans l'ordre de la liste d'entrée — c'est
     elle qui alimente le rattachement explicite de la direction. Un rejeu rend les
     **mêmes** identifiants et préserve les identifiants chiffrés des boîtes déjà
-    en service.
+    en service. Le rattachement Stalwart passe par une **preuve** (voir
+    `_ensure_account_with_proof`) : ni secret réinitialisé, ni compte tiers écrasé.
     """
     mailbox_ids: list[int] = []
     for mailbox in mailboxes:
@@ -59,11 +119,14 @@ async def ensure_hotel_mailboxes(
                 f"(org_id={owner}) : rattachement refusé."
             )
         mailbox_id = dataset.upsert_mailbox(cur, org_id, mailbox)
-        await admin.ensure_account(
-            mailbox.address,
-            password,
-            description=f"{mailbox.display_name} — {domain}",
-            reset_password=False,
+        await _ensure_account_with_proof(
+            cur,
+            admin,
+            mailbox_id=mailbox_id,
+            address=mailbox.address,
+            display_name=mailbox.display_name,
+            password=password,
+            domain=domain,
         )
         dataset.set_credentials(cur, mailbox_id, token, only_if_missing=True)
         mailbox_ids.append(mailbox_id)
@@ -111,4 +174,55 @@ async def provision(
     return mailbox_ids
 
 
-__all__ = ["resolve_org_id", "ensure_hotel_mailboxes", "provision"]
+async def reconcile(
+    conn,
+    admin,
+    *,
+    domain: str | None = None,
+    org_id: int | None = None,
+    dry_run: bool = False,
+    log=print,
+) -> dict:
+    """Rapproche les boîtes **déjà en service** d'un identifiant Stalwart manquant.
+
+    Entrée de la commande opérateur `fixtures reconcile` : les boîtes créées
+    **avant** la colonne `stalwart_account_id` (migration 007) n'en portent pas.
+    Le rapprochement rétablit cette **preuve** en réutilisant la logique partagée
+    (`app.services.mailboxes.reconcile_mailboxes`) : session JMAP ouverte avec le
+    **secret prévu** de la boîte, identifiant **enregistré** seulement s'il est
+    **prouvé** — **aucun** secret réinitialisé, **aucun** message, brouillon ou
+    rattachement modifié.
+
+    Le périmètre est **borné** : `domain` (résolu en `org_id`) ou `org_id` ciblent
+    un hôtel ; sans l'un ni l'autre, **toutes** les boîtes sans preuve sont
+    examinées. `dry_run=True` n'écrit rien et rend le rapport de ce qui **serait**
+    fait. **Rejouable** : un second passage ne retrouve plus les boîtes rapprochées.
+
+    **Ambiguité** (secret illisible, compte tiers, absent ou suspendu) ⇒ la boîte
+    est signalée dans `ambiguous` et **laissée en service**, à traiter manuellement.
+    Une panne de lecture Stalwart reste **circonscrite** à la boîte concernée.
+
+    Renvoie le rapport `{"checked", "reconciled", "ambiguous", "dry_run"}`.
+    """
+    repo = PgRepo(conn)
+    if domain is not None:
+        with conn.cursor() as cur:
+            org_id = resolve_org_id(cur, domain)
+    try:
+        report = await service.reconcile_mailboxes(
+            repo,
+            admin,
+            settings.cipher(),
+            org_id=org_id,
+            dry_run=dry_run,
+            log=log,
+        )
+        if not dry_run:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return report
+
+
+__all__ = ["resolve_org_id", "ensure_hotel_mailboxes", "provision", "reconcile"]

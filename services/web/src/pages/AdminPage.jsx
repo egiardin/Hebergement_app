@@ -4,6 +4,7 @@ import { Navigate } from "react-router-dom";
 import { useAuth } from "../auth/AuthProvider.jsx";
 import Icon from "../components/Icon.jsx";
 import Button from "../components/Button.jsx";
+import MailboxManager from "../components/MailboxManager.jsx";
 import { api } from "../lib/api.js";
 
 const INPUT =
@@ -229,6 +230,17 @@ export default function AdminPage() {
               </div>
             ) : null}
           </section>
+
+          {orgId ? (
+            <MailboxManager
+              key={`mailboxes-${orgId}`}
+              collectionPath={`/admin/organizations/${orgId}/mailboxes`}
+              quotaPath={`/admin/organizations/${orgId}/mailbox-quota`}
+              canEditQuota
+              onChanged={(message) => settle(orgId, message)}
+              onError={scopedError(orgId)}
+            />
+          ) : null}
 
           {currentAccess ? (
             <>

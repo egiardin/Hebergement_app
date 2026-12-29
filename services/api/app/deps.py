@@ -6,12 +6,16 @@ est reconstruite depuis la base à **chaque** requête — jamais depuis le jeto
 seul. Un droit retiré, un compte désactivé ou une session révoquée prennent donc
 effet immédiatement, y compris pour une session déjà ouverte.
 """
+import httpx
+from cryptography.fernet import Fernet
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import access
+from .config import MAIL_CREDENTIALS_KEY, STALWART_ADMIN_URL, STALWART_RECOVERY_ADMIN
 from .db import PgRepo, get_connection
 from .security import decode_token, session_epoch
+from .services.stalwart_admin import StalwartAdmin
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -182,3 +186,43 @@ def get_db():
         yield conn
     finally:
         conn.close()
+
+
+def get_mail_cipher() -> Fernet:
+    """Fournit le chiffrement des identifiants de boîte (clé Fernet de l'environnement).
+
+    Sans clé configurée, la création/activation d'une boîte est refusée en **503** :
+    l'application n'écrit **jamais** d'identifiant en clair.
+    """
+    if not MAIL_CREDENTIALS_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="La clé de chiffrement de la messagerie est indisponible.",
+        )
+    try:
+        return Fernet(MAIL_CREDENTIALS_KEY.encode("ascii"))
+    except (ValueError, UnicodeError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="La clé de chiffrement de la messagerie est invalide.",
+        )
+
+
+async def get_provisioner():
+    """Fournit un client d'**administration Stalwart** (provisionnement des boîtes).
+
+    Le client parle à l'API de gestion avec le compte administrateur de
+    l'environnement. Sans compte configuré, la gestion des boîtes est refusée en
+    **503** (aucun secret n'est écrit en dur). Le client HTTP est fermé en fin de
+    requête.
+    """
+    user, separator, password = (STALWART_RECOVERY_ADMIN or "").partition(":")
+    if not user or not separator or not password:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="L'administration de la messagerie n'est pas configurée.",
+        )
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=5.0), trust_env=False
+    ) as http:
+        yield StalwartAdmin(http, user, password, STALWART_ADMIN_URL)

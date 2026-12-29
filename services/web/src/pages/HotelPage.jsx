@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "../auth/AuthProvider.jsx";
 import Button from "../components/Button.jsx";
 import Icon from "../components/Icon.jsx";
+import MailboxManager from "../components/MailboxManager.jsx";
 import { api } from "../lib/api.js";
 
 const INPUT =
@@ -142,6 +143,16 @@ export default function HotelPage() {
               <Members
                 data={data}
                 orgId={isAdmin ? orgId : null}
+                onChanged={(message) => {
+                  refresh();
+                  if (message) flash(message);
+                }}
+                onError={setError}
+              />
+              <MailboxManager
+                key={isAdmin ? `org-${orgId}` : "self"}
+                collectionPath="/hotel/mailboxes"
+                scopeQuery={isAdmin ? `?org_id=${orgId}` : ""}
                 onChanged={(message) => {
                   refresh();
                   if (message) flash(message);

@@ -220,12 +220,18 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
 
 - **Secrets générés une fois, puis conservés.** `PREPROD_JWT_SECRET` (signature
   des jetons), `PREPROD_MAIL_CREDENTIALS_KEY` (chiffrement Fernet des identifiants
-  de boîtes) et `PREPROD_STALWART_RECOVERY_ADMIN` (compte de secours de
-  l'administration Stalwart) sont **obligatoires** : Compose s'arrête avec un
-  message si l'un manque. Ces valeurs se génèrent **une seule fois** et se
-  **conservent** (gestionnaire de secrets) : les régénérer rend illisibles les
-  jetons déjà émis et les identifiants de boîtes déjà chiffrés. Aucune valeur de
-  développement (`dev-pierre-…`, `recovery:RecoveryDev123!`) n'est réutilisée.
+  de boîtes) et `PREPROD_STALWART_RECOVERY_ADMIN` (compte d'administration
+  Stalwart) sont **obligatoires** : Compose s'arrête avec un message si l'un
+  manque. `PREPROD_STALWART_RECOVERY_ADMIN` est fourni **au conteneur Stalwart
+  et à l'API** : le provisionneur de l'API (création, suspension, réactivation,
+  suppression des boîtes) s'authentifie ainsi directement auprès de Stalwart. Un
+  profil où cette variable manque **échoue avant** la moindre réservation de
+  place. Ces valeurs se génèrent **une seule fois** et se **conservent**
+  (gestionnaire de secrets) : les régénérer rend illisibles les jetons déjà émis
+  et les identifiants de boîtes déjà chiffrés. Aucune valeur de développement
+  (`dev-pierre-…`, `recovery:RecoveryDev123!`) n'est réutilisée. **Aucune valeur
+  n'est écrite dans le dépôt** : les paramètres sont documentés ici **sans leur
+  contenu**.
 - **Identifiants propres au pilote** (`PILOT_ADMIN_EMAIL` / `PILOT_ADMIN_PASSWORD`,
   `PILOT_CLIENT_EMAIL` / `PILOT_CLIENT_PASSWORD`, `PILOT_MAILBOX_PASSWORD`) : **requis**
   au provisionnement ; les fixtures locales (`prepare` / `corpus` / `reset`) restent
@@ -408,6 +414,321 @@ docker exec -i hebergeur_postgres sh -c \
 `docker exec` fournit le flux lu par `-f -`), et `--single-transaction` fait
 revenir toute la migration si une instruction échoue. Sur un **clone propre**, les
 deux migrations ont été **appliquées puis rejouées** sans erreur (§1).
+
+### Ordre des migrations (005 → 008)
+
+Les migrations livrées **après** 002/003 s'appliquent **dans l'ordre croissant**
+des préfixes, chacune **additive**, **idempotente** et **rejouable**
+(`db/init.sql` **non** modifié) :
+
+| Ordre | Fichier | Contenu |
+| --- | --- | --- |
+| 3 | `005_platform_organizations.sql` | `organizations.status`/`archived_at`, `invitations.org_role`. |
+| 4 | `006_organization_mailboxes.sql` | `organizations.mailbox_quota` + `mailboxes.state` (`provisioning\|active\|suspended\|failed`) et dates. |
+| 5 | `007_mailbox_operations.sql` | `mailboxes.stalwart_account_id` (**preuve de propriété**), `op_token` (**jeton d'opération**), CHECK d'état **élargi** à `suspending`. |
+| 6 | `008_mailbox_permission_reference.sql` | `mailboxes.permissions_before_suspend` (**état de référence** du bloc `permissions` lu avant la première écriture distante, effacé à la réactivation). |
+
+Application (mêmes garanties que §4 : `ON_ERROR_STOP`, `--single-transaction`,
+lecture du SQL par l'entrée standard) :
+
+```bash
+for m in 005_platform_organizations 006_organization_mailboxes 007_mailbox_operations 008_mailbox_permission_reference; do
+  docker exec -i hebergeur_postgres sh -c \
+    'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+    < "services/api/migrations/$m.sql"
+done
+```
+
+> **Rejeu** : chaque migration est **idempotente** (`IF NOT EXISTS`, backfills
+> marqués) — la rejouer ne réécrit ni les états, ni les rattachements, ni les
+> mots de passe. Sur un clone propre, appliquer **puis** rejouer sort en `exit 0`
+> les deux fois.
+
+### Rapprochement des boîtes déjà en service (après 007)
+
+La 007 laisse `stalwart_account_id` **vide** sur les boîtes **antérieures**
+(fixtures, opérateur, `state = 'active'`). La commande **rejouable** ci-dessous
+rétablit la **preuve de propriété** — **sans réinitialiser aucun secret** et
+**sans toucher** messages, brouillons ni rattachements :
+
+```bash
+docker compose -p pierre-pilote \
+  -f docker-compose.yml -f docker-compose.preprod.yml \
+  run --rm -T --env-from-file .env api python -m fixtures reconcile \
+    --domain hotel-pilote.pierre-ai.fr
+# → 🔗 Rapprochement des boîtes déjà en service (hotel-pilote.pierre-ai.fr) …
+# → Bilan : N boîte(s) examinée(s), R rapprochée(s), A à traiter manuellement.
+```
+
+- **Preuve par le secret prévu**, jamais la seule adresse : le secret **déjà
+  enregistré** doit **ouvrir** le compte distant pour que la preuve soit écrite.
+- `--dry-run` examine **sans écrire**. `--org-id <id>` remplace `--domain` ;
+  sans option, **toutes** les boîtes sans preuve sont examinées.
+- Une boîte **ambiguë** (compte **tiers**, secret **illisible**, lecture en
+  **échec**) est **signalée** « à traiter manuellement » et **continue de
+  fonctionner**. Détails des garde-fous : §4 de `docs/API_CONTRACT.md`.
+
+### Reprise des opérations (états explicites, identifiant prévu)
+
+Une opération qui **parle à Stalwart** peut ne pas recevoir sa réponse (timeout,
+arrêt, réponse perdue) : la base conserve un état **explicite** et **reprenable**.
+**Aucune intervention SQL manuelle** n'est nécessaire.
+
+- **Relance de la même opération** : recréer / re-suspendre / re-supprimer la
+  **même** boîte **reprend** l'opération — **même réservation**, **même
+  identifiant chiffré prévu** (le mot de passe de Pierre et celui de Stalwart
+  restent **cohérents**), **sans** doublon ni libération indue de la place.
+- **Création dont la confirmation s'est perdue** : le compte est **réellement
+  créé** mais la réponse n'est pas reçue (état `failed`, réponse **502**) : la
+  relance **reconnaît** le compte par **preuve vérifiable** (le secret prévu
+  l'ouvre) et remet la boîte en `active` — **sans rester bloquée en 409**.
+- **Suspension en cours** : un état **`suspending`** (coupure Stalwart **non
+  confirmée**) se **reprend** en relançant la **même** route `suspend` ; la
+  relance ne **remet pas** la boîte en service.
+- **Suppression incertaine** : la **place** et les **rattachements** ne sont
+  libérés **qu'après** destruction **confirmée** (ou **absence fiable**) du
+  compte distant ; sinon l'état est conservé (réponse **502**) et reste
+  **reprenable**. Un **compte tiers préexistant n'est jamais détruit**.
+
+### Provisionnement — identifiant distant enregistré dès la création
+
+`fixtures pilot` et `fixtures mailboxes` partagent le **même** chemin de
+provisionnement (`app/services/mailboxes.py` + `fixtures/dataset.py`) : à la
+**création** d'une boîte, l'`id` Stalwart **confirmé** par la réponse JMAP est
+**immédiatement** enregistré dans `mailboxes.stalwart_account_id`. La **gestion
+console** d'une boîte ainsi créée dispose donc de la **preuve de propriété**
+**sans** attendre un `fixtures reconcile`.
+
+- **Rejeu** : relancer la création de la **même** boîte conserve le **même**
+  identifiant et le **même** secret (mot de passe de Pierre et de Stalwart
+  cohérents) ; messages, brouillons et rattachements sont **préservés** — aucun
+  compte n'est recréé.
+- **`fixtures reset`** : la remise à zéro du **jeu de démonstration jetable**
+  n'est plus bloquée par les boîtes provisionnées. La **suppression** d'un compte
+  distant exige toujours une **preuve de propriété** (secret enregistré qui
+  ouvre le compte, ou `stalwart_account_id` confirmé) : un compte **adopté** ou
+  **détruit** sur la **seule égalité d'adresse** est **refusé**
+  (`AccountConflict`, 409) et laissé intact.
+- **Boîte de capture rejouable** (`fixtures prepare`) : la boîte de capture
+  (`boite@capture.localhost`) reste **hors** de la table `mailboxes` ; sa
+  **preuve d'identité** vient du **secret de capture configuré**
+  (`settings.CAPTURE_PASSWORD`) — une **session JMAP** est ouverte avec ce secret
+  et l'`id` obtenu est comparé au compte visé. Un rejeu **réutilise** le compte
+  **confirmé** (`reset_password=False` : secret et messages **préservés**),
+  **crée** le compte s'il est **absent**, et **remonte `AccountConflict` (409)**
+  si un **homonyme** porte un **autre** secret (compte distant **laissé intact**).
+
+### Permissions Stalwart — préservées après suspension et réactivation
+
+Une **suspension** coupe trois permissions (`authenticate`, `emailReceive`,
+`emailSend`) **sans** changer le **mode** du bloc `permissions` (`Inherit`,
+`Merge`, `Replace`) ni les **autres** réglages du compte :
+
+- **État de référence** : juste **avant la première écriture distante**, le bloc
+  `permissions` **tel que lu** est persisté (`mailboxes.permissions_before_suspend`,
+  migration 008). Une **relance** après un **timeout** ou une **réponse ambiguë**
+  réutilise **ce même** état, au lieu de relire un bloc **déjà coupé** — la
+  référence ne dérive donc jamais.
+- **Modes traités** : un compte `Inherit` (« pas de permission personnalisée »)
+  reçoit un bloc `Merge` **neuf** (rien à écraser) ; un compte `Merge` **ou**
+  `Replace` est patché par **chemin**
+  (`permissions/disabledPermissions/<nom>`), ce qui **préserve** le mode et les
+  permissions existantes.
+- **Réactivation** : Pierre ne lève **que** les coupures qu'il a **lui-même**
+  ajoutées ; une permission **déjà refusée** avant la suspension **reste
+  refusée**. La référence est alors **effacée**, pour que la **suspension
+  suivante** reparte d'un état neuf.
+- **Finalisation atomique** : après la **confirmation Stalwart** de
+  l'**identifiant visé**, le passage à `active`, l'**effacement** de la
+  référence et les **mises à jour locales nécessaires** (identifiants,
+  `stalwart_account_id` confirmé) sont validés dans **une seule transaction
+  PostgreSQL**, **sous le même `op_token`** (`PgRepo.finalize_mailbox_reactivation`,
+  `WHERE id=%s AND op_token=%s`). Si la transaction **échoue**, l'état reste
+  **reprenable** et la référence **intacte** (`502`) : une relance rétablit la
+  boîte sans **lever** un refus `emailSend` **préexistant**.
+- **Référence manquante** : une boîte héritée en `suspending`/`suspended`
+  **sans** référence fiable ne déduit **pas** que Pierre a posé tous les refus
+  présents ; la réactivation est **refusée** (`409`
+  `REACTIVATION_REFERENCE_MISSING`, **journalisée**) et la boîte **laissée
+  intacte** — les restrictions d'origine **indéterminée** sont **conservées**.
+- **Gardes conservées** : le **verrou par boîte** (`pg_try_advisory_lock`), la
+  **garde de propriété** (`stalwart_account_id`) et la **confirmation JMAP** sur
+  l'**identifiant visé** s'appliquent à **chaque** écriture.
+
+### Recette de conservation d'une boîte sur Stalwart 1.2.4 réel
+
+> **Distinction réel / simulé.** Les contrôles ci-dessous sont exécutés contre des
+> **services réels** — **PostgreSQL 16.16** et **Stalwart Mail Server 1.2.4**
+> (pile Compose **isolée**, ports dédiés). Les tests de
+> `services/api/tests/` (voir §4) restent des **simulations** en mémoire : ils
+> figent les **règles**, pas le dialogue HTTP/JMAP réel. Aucun secret n'est
+> reproduit ici.
+
+La recette est **rejouable depuis le dépôt** :
+[scripts/recette/lot_conservation.py](../scripts/recette/lot_conservation.py).
+
+#### Prérequis
+
+- une **pile Compose isolée** déjà montée sur un **réseau dédié** : **PostgreSQL 16**
+  (conteneur **sain**) et **Stalwart Mail Server 1.2.4** — valeurs par défaut
+  `recette-postgres-1` et réseau `recette_default` ;
+- l'**image de recette** de l'API construite (`mon-hebergeur-ia-api:latest`) ;
+- sur l'hôte : `docker`, `git`, et **Python 3** avec `httpx`, `psycopg2`,
+  `cryptography` ;
+- le **commit antérieur au lot** extractible depuis le dépôt (défaut
+  `a90331ff…`, **avant** la migration 007).
+
+#### Ressources propres à l'exécution et nettoyage
+
+Chaque exécution tire un **identifiant unique** (`RECETTE_RUN_ID`, sinon un
+`uuid` court). Toutes les ressources sont alors **propres à l'exécution** : la
+**base** (`recette_conservation_<id>`), les **conteneurs** d'API (pré-lot et
+courant) et le **répertoire temporaire**. **Aucune base n'est `DROP`pée** au
+démarrage.
+
+Un **contrôle préalable** vérifie qu'aucune de ces ressources n'est **déjà
+occupée** : dans ce cas le script **s'arrête sans rien modifier**. Le nettoyage
+(y compris après un **échec à mi-parcours**) ne retire **que** les ressources que
+**cette** exécution a **effectivement créées** — et **jamais** une ressource
+**préexistante**, même si l'échec survient **avant** la création des témoins.
+Chaque ressource est **enregistrée dès que sa création est confirmée** : la base
+et le répertoire le sont **avant** leur initialisation, et un conteneur d'API
+**avant** son contrôle de santé (création et démarrage **séparés**, l'
+**identifiant Docker** renvoyé servant au nettoyage). La **présence** d'un
+conteneur ou d'un répertoire ne vaut donc **jamais** preuve d'appartenance.
+
+Ce comportement est **vérifié** par des **scénarios simulés** : chaque **témoin**
+porte un **nom propre à l'exécution**, est **enregistré dès sa création** et
+n'est retiré **que** par le registre qui l'a créé. Sont contrôlés : la
+**collision** (base, conteneur, répertoire aux **noms de l'exécution**) qui
+laisse les témoins **intacts** et **ne déclenche aucune suppression** ; une
+**collision précoce** qui laisse **intacts** des conteneurs et répertoires
+témoins **préexistants** ; le **nettoyage sélectif** (seules les ressources
+**enregistrées** partent) ; et un conteneur **réellement créé** dont le
+**contrôle de santé échoue**, **retiré par le chemin normal** (registre de
+l'exécution) sans ajout manuel au registre.
+
+#### Commandes
+
+```bash
+# Depuis la racine du dépôt — la pile isolée (PostgreSQL 16 + Stalwart 1.2.4)
+# doit déjà tourner. Tous les points d'entrée sont paramétrables (RECETTE_*,
+# voir l'en-tête du script) ; les défauts visent la pile de recette locale.
+RECETTE_PG_CONTAINER=recette-postgres-1 \
+RECETTE_NETWORK=recette_default \
+python3 scripts/recette/lot_conservation.py
+
+# Rejeu avec un identifiant d'exécution imposé (noms de base/conteneurs/dossier).
+RECETTE_RUN_ID=essai1 RECETTE_NETWORK=recette_default \
+python3 scripts/recette/lot_conservation.py
+```
+
+Le script **crée une base dédiée**, provisionne une **boîte témoin** avec le
+**code antérieur**, applique les **migrations du lot**, rejoue le
+**rapprochement**, puis **nettoie** ses conteneurs ; aucun secret n'est affiché.
+
+Le scénario rejoue la **montée en charge** du lot : une boîte créée avec la
+**version antérieure** (schéma **001→006** : message **livré** par SMTP entrant et
+identifié par un **`Message-ID` unique**, **brouillon** enregistré, **attribution**
+à un utilisateur), puis les **migrations du lot** (**007→008**) dans l'**ordre
+documenté**, un `fixtures reconcile --dry-run`, le **rapprochement réel** et son
+**rejeu**. L'**état réel** de la boîte est figé **avant** les migrations
+(identifiants stables, compte Stalwart, **dossier observé** du témoin, mot-clé
+`$draft`) : **aucune attente figée** (total de messages, témoin supposé dans
+`Junk`) n'est utilisée.
+
+#### Codes de sortie
+
+Le script rend un **code non nul** dès que la recette est **interrompue** ou
+**incomplète** :
+
+| Situation | Code | Bilan affiché |
+| --- | --- | --- |
+| Collision (ressource préexistante au nom de l'exécution) | `1` | `Stalwart réel : non exécuté` + `recette interrompue` |
+| Exception / échec d'étape **après** les simulations, **avant** les contrôles Stalwart | `1` | simulations vertes + `Stalwart réel : non exécuté` |
+| Contrôle **simulé** en échec | `1` | contrôle listé en échec |
+| Contrôle **Stalwart réel** en échec, ou **aucun** contrôle réel (`0/0`) | `1` | `non exécuté` |
+| Simulations **et** contrôles réels **tous verts** | `0` | `20/20` + `14/14` |
+
+Des **simulations vertes ne suffisent pas** à valider un rejeu réel : un résultat
+Stalwart à **`0/0`** est affiché « **non exécuté** » et rend un code non nul.
+L'échec est **propagé après le nettoyage** des ressources de l'exécution.
+
+**Échec préalable — observé.** Base `recette_conservation_fail1` rendue
+**préexistante** avant l'exécution : les **témoins** de collision échouent dès
+leur création, le script **s'arrête**, **`EXIT=1`**, la base préexistante reste
+**intacte** ; bilan « Scénarios simulés `0/0` / Stalwart réel : **non exécuté** /
+recette interrompue ».
+
+**Échec après simulations — observé.** Commit antérieur **inexistant**
+(`RECETTE_PREV_SHA=0000…`) : simulations **`16/16`**, puis « étape "extraction du
+code antérieur" échouée (code `128`) », **`EXIT=1`**, bilan « Stalwart réel :
+**non exécuté** » ; la base créée par l'exécution est **nettoyée**.
+
+#### Résultat observé (rejeu réel)
+
+**Stalwart réel — `14/14` contrôles réussis** (conservation de la boîte témoin) :
+
+| Contrôle (Stalwart 1.2.4 + PostgreSQL 16 réel) | Attendu | Observé |
+| --- | --- | --- |
+| Boîte : même `id`/adresse, `active` après rapprochement | conservée | ✅ |
+| Boîte rattachée au **même compte Stalwart** | inchangé | ✅ |
+| **Secret d'avant migration** : ouvre toujours le **même compte** (session JMAP) | même compte | ✅ |
+| Secret enregistré en base **identique** à celui d'avant migration | inchangé | ✅ |
+| **Message témoin** (`Message-ID` unique) encore présent | présent | ✅ |
+| Contenu du témoin (sujet, aperçu) conservé | conservé | ✅ |
+| **Dossier** du témoin inchangé (comparé à l'observé **avant**) | même dossier | ✅ |
+| **Même brouillon** présent (id JMAP stable) | présent | ✅ |
+| Brouillon porte toujours l'état JMAP **`$draft`** | `$draft` | ✅ |
+| Rattachement conservé pour le **même utilisateur** | 1 | ✅ |
+| L'utilisateur ouvre la boîte via l'**API Pierre** (**sa propre session**) | 200 | ✅ |
+| `fixtures reconcile --dry-run` : **aucune écriture** | aucun changement | ✅ |
+| Rapprochement **réel** puis **rejeu** : même état | stable | ✅ |
+| La boîte témoin fait partie des **boîtes rapprochées** | incluse | ✅ |
+
+**Scénarios simulés — `20/20` contrôles réussis** (panne, collision, nettoyage
+sélectif, secret remplacé, retrait des secrets, code de sortie) — **distincts**
+des résultats Stalwart réels :
+
+| Scénario simulé | Attendu | Observé |
+| --- | --- | --- |
+| Collision base/conteneur/répertoire : arrêt **sans modification** | arrêt | ✅ |
+| Les témoins restent **intacts** après le contrôle en échec | intacts | ✅ |
+| Un contrôle préalable en échec **ne déclenche aucune suppression** | aucune | ✅ |
+| Nettoyage **sélectif** : seules les ressources **enregistrées** sont retirées | sélectif | ✅ |
+| Collision **précoce** : conteneurs et répertoires témoins **préexistants** intacts | intacts | ✅ |
+| Conteneur **réellement créé** dont la **santé échoue** : nettoyé par le **chemin normal** | nettoyé | ✅ |
+| Échec volontaire : nom d'étape et **code de sortie** conservés | lisibles | ✅ |
+| Secret **factice** (URL, `stdout`, `stderr`) **absent** de l'erreur et de la trace | retiré | ✅ |
+| Diagnostic lisible masquant la valeur sensible (`***`) | masqué | ✅ |
+| **Sortie longue** : nom d'étape et code de sortie conservés | lisibles | ✅ |
+| Secret **à cheval** sur la troncature : **aucun fragment** dans le diagnostic ni la trace | retiré | ✅ |
+| Échec au contrôle préalable (simulations vertes seules) : **code non nul** | non nul | ✅ |
+| Recette **interrompue** après simulations vertes : **code non nul** | non nul | ✅ |
+| Contrôle **Stalwart réel** en échec : **code non nul** | non nul | ✅ |
+| Simulations vertes **et** contrôles réels verts : **code nul** | nul | ✅ |
+| Résultat Stalwart à **`0/0`** affiché « **non exécuté** » | non exécuté | ✅ |
+| Boîte jetable : le **secret initial** ouvre le compte | ouvre | ✅ |
+| Simulation : le secret du compte est **remplacé** | remplacé | ✅ |
+| Le **nouveau** secret ouvre le **même** compte | même compte | ✅ |
+| Le **secret initial** n'ouvre plus → la recette **échouerait** (détection correcte) | détecté | ✅ |
+
+#### Autres comportements réels observés (autres recettes du lot)
+
+Pendant la suspension, le **message entrant n'est pas remis** (le MTA accuse
+`250` au `RCPT` mais la livraison est bloquée par `emailReceive`) : la preuve
+retenue est l'**absence du sujet** dans la boîte (`Email/query`), pas un code de
+refus — un rejet d'`authenticate` côté JMAP **ne validerait pas** à lui seul le
+cas de la connexion **déjà ouverte**.
+
+L'**échec PostgreSQL** de finalisation est injecté **au point exact** — après le
+retour de Stalwart, **avant** le `COMMIT` — par un **déclencheur**
+`BEFORE UPDATE ON mailboxes` levé sur la **transition** vers `active`, piloté par
+une table `recette_fault` (interrupteur). Il est ensuite **retiré** pour rejouer
+la relance. Les **pannes injectées** (ce déclencheur, le `monkeypatch` de
+`finalize_mailbox_reactivation` dans `test_migration_pg.py`) sont donc
+**distinguées** des **comportements réellement observés** sur Stalwart (refus de
+soumission SMTP, rétablissement de la réception).
 
 ### Tests (PostgreSQL 16 réel)
 

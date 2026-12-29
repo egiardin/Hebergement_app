@@ -950,7 +950,9 @@ def test_patch_settings_validates_color_and_updates(mail_app):
 
 # --- T03 : isolation des comptes (organisation / boîte / pièce jointe) --------
 
-def organization_row(mailbox_id: int, org_id: int, address: str, display_name: str) -> dict:
+def organization_row(
+    mailbox_id: int, org_id: int, address: str, display_name: str, state: str = "active"
+) -> dict:
     """Ligne de `mailboxes` telle que la renvoie le dépôt, rattachée à une organisation."""
     return {
         "id": mailbox_id,
@@ -962,11 +964,12 @@ def organization_row(mailbox_id: int, org_id: int, address: str, display_name: s
         "stalwart_principal": address,
         "credentials_encrypted": ENCRYPTED_PASSWORD,
         "is_default": mailbox_id == 1,
+        "state": state,
     }
 
 
 class FakeCursor:
-    """Curseur psycopg2 minimal : ne simule que les deux requêtes de `MailRepository`."""
+    """Curseur psycopg2 minimal : ne simule que les requêtes de `MailRepository`."""
 
     def __init__(self, database: "FakeDatabase"):
         self._database = database
@@ -981,7 +984,19 @@ class FakeCursor:
 
     def execute(self, sql: str, params: tuple = ()) -> None:
         statement = " ".join(sql.split())
-        if statement.startswith("SELECT") and "FROM user_mailboxes" in statement:
+        if statement.startswith("SELECT") and "SELECT state FROM mailboxes" in statement:
+            mailbox_id, org_id = params[0], params[1]
+            match = next(
+                (
+                    row
+                    for row in self._database.mailboxes
+                    if row["id"] == mailbox_id and row["org_id"] == org_id
+                ),
+                None,
+            )
+            self._rows = [{"state": match.get("state", "active")}] if match else []
+            self.rowcount = len(self._rows)
+        elif statement.startswith("SELECT") and "FROM user_mailboxes" in statement:
             user_id = params[0]
             self._rows = [(mailbox_id,) for mailbox_id in sorted(self._database.grants.get(user_id, set()))]
             self.rowcount = len(self._rows)
@@ -1003,6 +1018,9 @@ class FakeCursor:
 
     def fetchall(self) -> list[dict]:
         return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
 
 
 class FakeDatabase:
@@ -1093,6 +1111,50 @@ def test_repository_update_settings_hidden_mailbox_is_not_found():
     with pytest.raises(HTTPException) as excinfo:
         repository.update_settings(2, {"display_name": "Réservations"})
     assert excinfo.value.status_code == 404
+
+
+# --- Suspension : une boîte non active n'est plus consultable ni expéditrice --
+
+SUSPENDED_ORG = [
+    organization_row(1, 1, "contact@hotel-a.localhost", "Réception"),
+    organization_row(2, 1, "reservations@hotel-a.localhost", "Réservations", state="suspended"),
+]
+
+
+def test_repository_list_hides_non_active_mailboxes():
+    """Une boîte suspendue disparaît de la messagerie (consultation et envois bloqués)."""
+    database = FakeDatabase(SUSPENDED_ORG)
+    assert [row["id"] for row in mail_router.MailRepository(database, 1).list()] == [1]
+
+
+def test_repository_is_visible_requires_active_state():
+    """`is_visible` refuse une boîte suspendue : un flux ouvert cesse d'être alimenté."""
+    database = FakeDatabase(SUSPENDED_ORG, grants={5: {1, 2}})
+    repository = mail_router.MailRepository(database, 1, user_id=5)
+    assert repository.is_visible(1) is True
+    assert repository.is_visible(2) is False
+
+
+def test_repository_is_visible_rejects_foreign_mailbox():
+    """Une boîte hors organisation n'est jamais visible, même active."""
+    database = FakeDatabase(TWO_ORGANIZATIONS)
+    assert mail_router.MailRepository(database, 1).is_visible(9) is False
+
+
+def test_pending_suspension_blocks_access_immediately():
+    """Suspension **en cours** (`suspending`) : la boîte est déjà coupée côté Pierre.
+
+    La liste des boîtes et la revalidation d'un flux ouvert (`is_visible`) la
+    retirent **immédiatement**, sans attendre la confirmation Stalwart.
+    """
+    rows = [
+        organization_row(1, 1, "contact@hotel-a.localhost", "Réception"),
+        organization_row(2, 1, "resa@hotel-a.localhost", "Réservations", state="suspending"),
+    ]
+    database = FakeDatabase(rows, grants={5: {1, 2}})
+    repository = mail_router.MailRepository(database, 1, user_id=5)
+    assert repository.is_visible(2) is False
+    assert [row["id"] for row in repository.list()] == [1]
 
 
 def test_mailbox_outside_organization_is_invisible(mail_app):

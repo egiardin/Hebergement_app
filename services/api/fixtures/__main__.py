@@ -11,6 +11,8 @@ Depuis `services/api` :
     python -m fixtures admin             # rattache le super-admin déployé à l'org Pierre
     python -m fixtures mailboxes --domain hotel-pilote.pierre-ai.fr \
         --mailboxes "seminaires:Séminaires"   # ajoute des boîtes à un hôtel existant
+    python -m fixtures reconcile --domain hotel-pilote.pierre-ai.fr
+    python -m fixtures reconcile --org-id 2 --dry-run
 
 `prepare`/`corpus`/`reset` alimentent le **jeu de démonstration local** ;
 `pilot` provisionne la **pile publique** (hôtel fictif + super-admin Pierre) avec
@@ -20,7 +22,12 @@ déployé** du super-admin à l'**organisation Pierre** et à **sa** boîte expl
 (commande séparée, rejouable : aucun rattachement automatique, mot de passe, rôle
 et boîtes préservés). `mailboxes` **ajoute** des boîtes à un hôtel déjà préparé
 (rejouable, sans doublon, **sans ouvrir de droit**) : une boîte ajoutée devient
-disponible pour attribution depuis Pierre.
+disponible pour attribution depuis Pierre. `reconcile` **rétablit la preuve**
+de rattachement (`stalwart_account_id`) des boîtes créées **avant** la migration
+007 : il ouvre une session avec le **secret prévu** de chaque boîte, enregistre
+l'identifiant **seulement s'il est prouvé**, et **signale** les boîtes ambiguës
+**sans les modifier** — rejouable, `--dry-run` pour simuler, `--domain`/`--org-id`
+pour borner le périmètre.
 
 Les identifiants sont lus dans l'environnement (voir `fixtures.settings`) : aucun secret
 n'est codé en dur, et la chaîne de connexion PostgreSQL est **masquée** dans les traces.
@@ -78,12 +85,41 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help="Liste « adresse[:Nom affiché], ... » (le domaine de l'hôtel est appliqué).",
     )
+
+    reconcile = subparsers.add_parser(
+        "reconcile",
+        help="Rapproche les boîtes déjà en service (preuve Stalwart manquante) — rejouable.",
+    )
+    reconcile.add_argument(
+        "--domain",
+        help="Domaine de l'hôtel à rapprocher (ex. hotel-pilote.pierre-ai.fr).",
+    )
+    reconcile.add_argument(
+        "--org-id",
+        type=int,
+        help="Identifiant d'organisation à rapprocher (alternative à --domain).",
+    )
+    reconcile.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Montre ce qui serait fait sans rien écrire.",
+    )
     return parser
 
 
 def _admin(http: httpx.AsyncClient) -> StalwartAdmin:
     user, password = settings.recovery_credentials()
     return StalwartAdmin(http, user, password, settings.ADMIN_SESSION_URL)
+
+
+def _reconcile_summary(report: dict) -> str:
+    """Bilan lisible du rapprochement (aucun secret, aucun identifiant distant)."""
+    prefix = "🧪 Simulation — " if report.get("dry_run") else ""
+    return (
+        f"{prefix}Bilan : {report['checked']} boîte(s) examinée(s), "
+        f"{len(report['reconciled'])} rapprochée(s), "
+        f"{len(report['ambiguous'])} à traiter manuellement."
+    )
 
 
 async def _run(args: argparse.Namespace) -> None:
@@ -125,6 +161,20 @@ async def _run(args: argparse.Namespace) -> None:
                     domain=args.domain,
                     spec=args.mailboxes,
                 )
+            if args.command == "reconcile":
+                scope = args.domain or (f"org_id={args.org_id}" if args.org_id else "toutes")
+                print(
+                    f"🔗 Rapprochement des boîtes déjà en service ({scope}) "
+                    f"(PostgreSQL : {settings.mask_dsn(settings.DATABASE_URL)})"
+                )
+                report = await mailboxes.reconcile(
+                    connection,
+                    _admin(http),
+                    domain=args.domain,
+                    org_id=args.org_id,
+                    dry_run=args.dry_run,
+                )
+                print(_reconcile_summary(report))
             if args.command in {"corpus", "reset"}:
                 print("✉️  Remplissage du corpus")
                 await corpus.seed(http, bulk=bulk)
