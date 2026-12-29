@@ -146,3 +146,69 @@ describe("api — la session remplacée est bloquée sans utiliser le jeton de l
     expect(currentToken()).toBe("jeton-b");
   });
 });
+
+describe("api — la connexion est une requête anonyme", () => {
+  it("n'ajoute pas d'en-tête et n'est jamais bloquée par une session remplacée", async () => {
+    // La session de l'onglet a été remplacée (le transport bloque les requêtes
+    // protégées). La connexion, elle, doit pouvoir partir sans jeton.
+    writeToken("jeton-b");
+    setSessionToken("jeton-a");
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(401, { detail: "Identifiants invalides." }));
+    vi.stubGlobal("fetch", fetchMock);
+    const unauthorized = vi.fn();
+    setUnauthorizedHandler(unauthorized);
+
+    let error;
+    try {
+      await request("/auth/login", {
+        method: "POST",
+        body: { email: "chef@hotel-a.localhost", password: "mauvais" },
+        anonymous: true,
+      });
+    } catch (caught) {
+      error = caught;
+    }
+
+    // La requête est bien partie — sans `Authorization` et sans être refusée
+    // localement par le remplacement de session.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.headers.Authorization).toBeUndefined();
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.replaced).toBeUndefined();
+    expect(error.detail).toBe("Identifiants invalides.");
+    // Un échec de connexion ne déconnecte pas la session courante d'un autre onglet.
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+});
+
+describe("api — un 401 tardif ne ferme pas la session courante", () => {
+  it("n'appelle pas le gestionnaire pour un 401 d'une session déjà remplacée", async () => {
+    // Onglet A : une requête authentifiée part sous le jeton de sa session.
+    writeToken("jeton-a");
+    setSessionToken("jeton-a");
+    let resolveFetch;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const unauthorized = vi.fn();
+    setUnauthorizedHandler(unauthorized);
+
+    const pending = request("/mail/threads");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Une **nouvelle** session démarre dans le même onglet avant la réponse.
+    writeToken("jeton-a2");
+    setSessionToken("jeton-a2");
+
+    // La réponse 401 (tardive) de l'ancienne session arrive : elle remonte à son
+    // appelant sans fermer la session courante.
+    resolveFetch(jsonResponse(401, { detail: "expiré" }));
+    await expect(pending).rejects.toBeInstanceOf(ApiError);
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+});

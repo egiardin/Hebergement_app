@@ -11,6 +11,7 @@ import {
 import {
   ApiError,
   api,
+  currentToken,
   readToken,
   setSessionToken,
   setUnauthorizedHandler,
@@ -150,10 +151,17 @@ export function AuthProvider({ children }) {
     api
       .get("/auth/me")
       .then((profile) => {
-        if (active) setUser(profile);
+        // La réponse n'est appliquée que si la session qui a lancé l'appel est
+        // **toujours active**. Si l'onglet a été verrouillé (session remplacée) ou
+        // qu'une nouvelle session a démarré pendant l'appel, la réponse tardive est
+        // ignorée : l'ancien profil ne réapparaît pas par-dessus l'écran de connexion.
+        if (active && currentToken() === token) setUser(profile);
       })
       .catch(() => {
-        if (active) dropSession();
+        // Échec tardif ignoré lui aussi : seule la session qui a lancé l'appel peut
+        // être fermée par son propre échec (une session remplacée ou nouvelle n'est
+        // pas déconnectée par l'échec de l'ancienne).
+        if (active && currentToken() === token) dropSession();
       })
       .finally(() => {
         if (active) setReady(true);
@@ -164,9 +172,15 @@ export function AuthProvider({ children }) {
   }, [dropSession]);
 
   const login = useCallback(async (email, password) => {
-    const result = await api.post("/auth/login", { email, password });
+    // Connexion **anonyme** : ne joint ni le jeton de l'ancienne session (remplacée)
+    // ni celui d'une autre session, et n'est **jamais** bloquée par le remplacement
+    // (sinon un onglet verrouillé ne pourrait plus se reconnecter). Tant qu'elle
+    // n'a pas réussi, les requêtes protégées de cet onglet restent bloquées ; un
+    // échec laisse la session d'un autre onglet intacte (aucun 401 signalé).
+    const result = await api.post("/auth/login", { email, password }, { anonymous: true });
     writeToken(result.access_token);
-    // La session affichée dans cet onglet est désormais portée par ce jeton.
+    // La session affichée dans cet onglet est désormais portée par ce jeton : les
+    // autres onglets dont la session vient d'être remplacée se verrouillent.
     sessionTokenRef.current = result.access_token;
     setSessionToken(result.access_token);
     setUser(result.user);

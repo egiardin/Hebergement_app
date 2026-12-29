@@ -164,12 +164,24 @@ async function parse(response) {
 
 export async function request(
   path,
-  { method = "GET", body, form, headers = {}, signal, timeout = REQUEST_TIMEOUT_MS } = {}
+  {
+    method = "GET",
+    body,
+    form,
+    headers = {},
+    signal,
+    timeout = REQUEST_TIMEOUT_MS,
+    anonymous = false,
+  } = {}
 ) {
   const finalHeaders = { ...headers };
-  // Jeton de la **session de l'onglet** : jamais celui d'une autre session, et
-  // requête bloquée si la nôtre a été remplacée (`SessionReplacedError`).
-  const token = authToken();
+  // Requête **anonyme** (ex. connexion depuis un onglet verrouillé) : aucun jeton,
+  // aucune identité de session — donc jamais bloquée par le remplacement d'une
+  // session, et jamais rattachée à la session courante (un échec de connexion ne
+  // peut pas fermer la session d'un autre onglet).
+  // Sinon, jeton de la **session de l'onglet** : jamais celui d'une autre session,
+  // et requête bloquée si la nôtre a été remplacée (`SessionReplacedError`).
+  const token = anonymous ? null : authToken();
   if (token) finalHeaders.Authorization = `Bearer ${token}`;
 
   let payload;
@@ -196,7 +208,11 @@ export async function request(
   }
   const data = await parse(response);
   if (!response.ok) {
-    signalUnauthorized(response.status);
+    // Un 401 ne ferme la session que s'il provient de la **session encore active**
+    // qui a lancé la requête. Un jeton remplacé (ou une requête anonyme) remonte à
+    // son appelant **sans** toucher la session courante — ni son jeton, ni ses
+    // données : une réponse tardive ne déconnecte jamais la nouvelle session.
+    if (token && currentToken() === token) signalUnauthorized(response.status);
     const detail = data && typeof data === "object" ? data.detail : null;
     throw new ApiError(response.status, typeof detail === "string" ? detail : null);
   }
@@ -315,7 +331,10 @@ export async function downloadBlob(path, { signal, timeout = REQUEST_TIMEOUT_MS 
     watch.cleanup();
   }
   if (!response.ok) {
-    signalUnauthorized(response.status);
+    // Même règle que `request` : seul un 401 de la session encore active ferme la
+    // session — un téléchargement tardif d'une session remplacée ne déconnecte pas
+    // la session courante.
+    if (token && currentToken() === token) signalUnauthorized(response.status);
     let detail = null;
     try {
       const data = await response.json();

@@ -11,9 +11,11 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 const { apiMock, handlers, session } = vi.hoisted(() => ({
   apiMock: { get: vi.fn(), post: vi.fn() },
   handlers: { unauthorized: null },
-  // Jeton **actif** de la session : la connexion / déconnexion le remplace, et
-  // les lectures de profil s'y raccrochent pour détecter un changement de session.
-  session: { token: "jeton-ouvert" },
+  // Jeton **partagé** du poste : la connexion / déconnexion / un autre onglet le
+  // remplace ; `bound` est le jeton de la **session de l'onglet** (lié et relâché
+  // par `setSessionToken`). Les gardes comparent les deux pour ne jamais rattacher
+  // une réponse à une session remplacée.
+  session: { token: "jeton-ouvert", bound: null },
 }));
 
 vi.mock("../lib/api.js", () => ({
@@ -22,11 +24,30 @@ vi.mock("../lib/api.js", () => ({
   writeToken: (token) => {
     session.token = token;
   },
-  setSessionToken: vi.fn(),
+  setSessionToken: (token) => {
+    session.bound = token || null;
+  },
+  // Jeton de la session de l'onglet, tant qu'il est encore titulaire du partagé.
+  currentToken: () => {
+    if (!session.bound) return null;
+    return session.token === session.bound ? session.bound : null;
+  },
   setUnauthorizedHandler: (handler) => {
     handlers.unauthorized = handler;
   },
-  ApiError: class ApiError extends Error {},
+  ApiError: class ApiError extends Error {
+    constructor(status, detail) {
+      super(detail || `Erreur ${status}`);
+      this.status = status;
+      this.detail = detail;
+    }
+  },
+  SessionReplacedError: class SessionReplacedError extends Error {
+    constructor() {
+      super("Cette session a été remplacée.");
+      this.replaced = true;
+    }
+  },
 }));
 vi.mock("../lib/offline.js", () => ({ purgeUser: vi.fn() }));
 vi.mock("../lib/sync.js", () => ({ forgetSyncStates: vi.fn() }));
@@ -39,6 +60,7 @@ import { AuthProvider, useAuth } from "./AuthProvider.jsx";
 beforeEach(() => {
   // Une session ouverte au départ de chaque test ; la connexion la remplace.
   session.token = "jeton-ouvert";
+  session.bound = null;
 });
 
 // Un seul arbre monté à la fois : sinon les `<p>deconnecte</p>` des tests
@@ -314,5 +336,186 @@ describe("AuthProvider — le remplacement de session verrouille l'onglet avant 
     expect(session.token).toBe("jeton-onglet-b");
     expect(purgeUser).not.toHaveBeenCalled();
     expect(forgetLocalDrafts).not.toHaveBeenCalled();
+  });
+});
+
+describe("AuthProvider — reconnexion explicite depuis un onglet verrouillé", () => {
+  // Régression A : après le remplacement de la session de A, A affiche l'écran de
+  // connexion mais le transport gardait l'ancienne session liée et refusait aussi
+  // `POST /auth/login`. La connexion doit partir **sans** jeton (ni l'ancien ni
+  // celui de B), relier A à la nouvelle session, et un échec ne doit pas toucher B.
+  it("se reconnecte depuis un onglet verrouillé sans joindre l'ancien jeton", async () => {
+    forgetLocalDrafts.mockClear();
+    purgeUser.mockClear();
+    apiMock.get.mockResolvedValue({ id: 4, email: "chef@hotel-a.localhost" });
+    const expose = {};
+    function SessionProbe() {
+      const { user, login } = useAuth();
+      expose.login = login;
+      return <p>{user ? `connecte:${user.email}` : "deconnecte"}</p>;
+    }
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>
+    );
+    expect(await screen.findByText("connecte:chef@hotel-a.localhost")).toBeTruthy();
+
+    // Un autre onglet remplace la session : l'onglet se verrouille.
+    session.token = "jeton-onglet-b";
+    await act(async () => {
+      window.dispatchEvent(new Event("storage"));
+    });
+    expect(screen.getByText("deconnecte")).toBeTruthy();
+
+    // Connexion depuis l'onglet verrouillé : requête **anonyme**, sans jeton.
+    apiMock.post.mockResolvedValue({
+      access_token: "jeton-a2",
+      user: { id: 4, email: "chef@hotel-a.localhost" },
+    });
+    await act(async () => {
+      await expose.login("chef@hotel-a.localhost", "secret");
+    });
+
+    // La connexion ne joint aucun jeton…
+    expect(apiMock.post).toHaveBeenCalledWith(
+      "/auth/login",
+      { email: "chef@hotel-a.localhost", password: "secret" },
+      { anonymous: true }
+    );
+    // …et relie l'onglet à la nouvelle session.
+    expect(screen.getByText("connecte:chef@hotel-a.localhost")).toBeTruthy();
+    expect(session.token).toBe("jeton-a2");
+  });
+
+  it("un échec de connexion depuis l'onglet verrouillé laisse la session de l'autre onglet intacte", async () => {
+    forgetLocalDrafts.mockClear();
+    purgeUser.mockClear();
+    apiMock.get.mockResolvedValue({ id: 4, email: "chef@hotel-a.localhost" });
+    const expose = {};
+    function SessionProbe() {
+      const { user, login } = useAuth();
+      expose.login = login;
+      return <p>{user ? `connecte:${user.email}` : "deconnecte"}</p>;
+    }
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>
+    );
+    expect(await screen.findByText("connecte:chef@hotel-a.localhost")).toBeTruthy();
+
+    session.token = "jeton-onglet-b";
+    await act(async () => {
+      window.dispatchEvent(new Event("storage"));
+    });
+    expect(screen.getByText("deconnecte")).toBeTruthy();
+
+    // Mot de passe invalide : l'échec remonte à l'appelant (affichage d'erreur).
+    apiMock.post.mockRejectedValue(
+      Object.assign(new Error("Identifiants invalides."), { detail: "Identifiants invalides." })
+    );
+    await act(async () => {
+      await expect(expose.login("chef@hotel-a.localhost", "mauvais")).rejects.toBeTruthy();
+    });
+
+    // L'onglet reste verrouillé ; la session de B n'est ni effacée ni purgée.
+    expect(screen.getByText("deconnecte")).toBeTruthy();
+    expect(session.token).toBe("jeton-onglet-b");
+    expect(purgeUser).not.toHaveBeenCalled();
+    expect(forgetLocalDrafts).not.toHaveBeenCalled();
+  });
+});
+
+describe("AuthProvider — une réponse tardive de /auth/me ne réaffiche pas l'ancien profil", () => {
+  // Régression C : le composant reste monté quand l'onglet est verrouillé ou qu'une
+  // nouvelle session démarre ; la réponse de démarrage de /auth/me ne doit être
+  // appliquée que si la session qui l'a lancée est **toujours active**.
+  it("ignore une réponse tardive de /auth/me après le verrouillage de l'onglet", async () => {
+    purgeUser.mockClear();
+    forgetLocalDrafts.mockClear();
+    let answerGet;
+    apiMock.get.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answerGet = resolve;
+        })
+    );
+    function SessionProbe() {
+      const { user, ready } = useAuth();
+      return (
+        <>
+          <p>{user ? `connecte:${user.email}` : "deconnecte"}</p>
+          <p>{ready ? "pret" : "chargement"}</p>
+        </>
+      );
+    }
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>
+    );
+    expect(screen.getByText("chargement")).toBeTruthy();
+
+    // Un autre onglet remplace la session pendant que la lecture de profil est en vol.
+    session.token = "jeton-onglet-b";
+    await act(async () => {
+      window.dispatchEvent(new Event("storage"));
+    });
+
+    // La réponse (tardive) du profil de l'ancienne session arrive enfin : ignorée.
+    await act(async () => {
+      answerGet({ id: 4, email: "chef@hotel-a.localhost" });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("connecte:chef@hotel-a.localhost")).toBeNull();
+    expect(screen.getByText("deconnecte")).toBeTruthy();
+    // L'écran de connexion reste utilisable, et la session de B intacte.
+    expect(screen.getByText("pret")).toBeTruthy();
+    expect(session.token).toBe("jeton-onglet-b");
+  });
+
+  it("une réponse ancienne ne remplace pas un profil déjà reconnecté", async () => {
+    let answerGet;
+    apiMock.get.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answerGet = resolve;
+        })
+    );
+    const expose = {};
+    function SessionProbe() {
+      const { user, login } = useAuth();
+      expose.login = login;
+      return <p>{user ? `connecte:${user.email}` : "deconnecte"}</p>;
+    }
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>
+    );
+
+    // Une nouvelle connexion démarre dans le même onglet pendant la lecture initiale.
+    apiMock.post.mockResolvedValue({
+      access_token: "jeton-b2",
+      user: { id: 2, email: "b@hotel-a.localhost" },
+    });
+    await act(async () => {
+      await expose.login("b@hotel-a.localhost", "secret");
+    });
+    expect(screen.getByText("connecte:b@hotel-a.localhost")).toBeTruthy();
+
+    // La réponse de l'ancienne lecture arrive enfin : le profil de B est conservé.
+    await act(async () => {
+      answerGet({ id: 4, email: "chef@hotel-a.localhost" });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("connecte:b@hotel-a.localhost")).toBeTruthy();
+    expect(screen.queryByText("connecte:chef@hotel-a.localhost")).toBeNull();
   });
 });
