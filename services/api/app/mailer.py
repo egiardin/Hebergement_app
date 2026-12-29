@@ -45,6 +45,17 @@ def capture_address() -> str:
     return (os.environ.get("INVITE_CAPTURE_ADDRESS") or "").strip()
 
 
+def smtp_timeout() -> float:
+    """Délai d'attente **borné** de l'envoi SMTP (secondes), lu à l'appel.
+
+    Par défaut 15 s : l'appel SMTP ne peut pas bloquer indéfiniment un relais
+    injoignable. Ajustable par `SMTP_TIMEOUT_SECONDS` (recette : serveur lent)."""
+    try:
+        return max(1.0, float(os.environ.get("SMTP_TIMEOUT_SECONDS", "15")))
+    except (TypeError, ValueError):
+        return 15.0
+
+
 def invite_base_url() -> str:
     return (os.environ.get("INVITE_BASE_URL") or DEFAULT_INVITE_BASE_URL).rstrip("/")
 
@@ -157,7 +168,7 @@ def _send_smtp(recipient: str, subject: str, body: str) -> None:
     message["Subject"] = subject
     message.set_content(body)
 
-    with smtplib.SMTP(host, port, timeout=15) as client:
+    with smtplib.SMTP(host, port, timeout=smtp_timeout()) as client:
         if os.environ.get("SMTP_STARTTLS", "").lower() in ("1", "true", "yes"):
             client.starttls()
         user = os.environ.get("SMTP_USER", "")

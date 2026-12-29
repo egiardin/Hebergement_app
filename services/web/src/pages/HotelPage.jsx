@@ -377,6 +377,24 @@ function durationLabel(days, months) {
   return parts.join(" + ");
 }
 
+/**
+ * Borne **documentée** de la durée d'accès d'un externe, alignée sur le serveur
+ * (`invitations.MAX_ACCESS_DURATION_DAYS`) : ~2 ans, mois comptés 30 jours.
+ */
+const MAX_DURATION_DAYS = 730;
+
+/** Contrôle **local** (avant envoi) de la durée d'un externe ; message ou "". */
+function durationProblem(days, months) {
+  if (days < 0 || months < 0) return "La durée d'accès doit être positive.";
+  if (days === 0 && months === 0) {
+    return "Indique une durée positive (jours et/ou mois).";
+  }
+  if (months * 30 + days > MAX_DURATION_DAYS) {
+    return "La durée d'accès ne peut pas dépasser 2 ans.";
+  }
+  return "";
+}
+
 function emptyForm() {
   return {
     first_name: "",
@@ -478,9 +496,21 @@ function Invitations({ data, orgId, onChanged, onError }) {
 
   const submit = async (event) => {
     event.preventDefault();
+    onError("");
+    // Contrôle **local** de la durée (aligné serveur) : un refus lisible vaut
+    // mieux qu'un aller-retour, et rien n'est envoyé si la durée est hors borne.
+    if (kind === "external") {
+      const problem = durationProblem(
+        Number(form.duration_days) || 0,
+        Number(form.duration_months) || 0
+      );
+      if (problem) {
+        onError(problem);
+        return;
+      }
+    }
     setBusy(true);
     setDelivery(null);
-    onError("");
     try {
       const query = orgId ? `?org_id=${orgId}` : "";
       const payload =
@@ -656,6 +686,7 @@ function Invitations({ data, orgId, onChanged, onError }) {
                 <input
                   type="number"
                   min="0"
+                  max={MAX_DURATION_DAYS}
                   value={form.duration_days}
                   onChange={(event) => update("duration_days", event.target.value)}
                   className={INPUT}
@@ -667,6 +698,7 @@ function Invitations({ data, orgId, onChanged, onError }) {
                 <input
                   type="number"
                   min="0"
+                  max="24"
                   value={form.duration_months}
                   onChange={(event) => update("duration_months", event.target.value)}
                   className={INPUT}
@@ -675,7 +707,8 @@ function Invitations({ data, orgId, onChanged, onError }) {
               </label>
             </div>
             <p className="text-[11px] text-muted">
-              Indique une durée positive (jours et/ou mois). Elle commence à l'activation du
+              Indique une durée positive (jours et/ou mois), dans la limite de 2 ans
+              ({MAX_DURATION_DAYS} jours, mois comptés 30 jours). Elle commence à l'activation du
               compte et l'accès est refusé à l'échéance, y compris pour une session déjà ouverte.
             </p>
           </>

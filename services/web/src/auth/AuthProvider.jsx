@@ -7,6 +7,9 @@ import { forgetSyncStates } from "../lib/sync.js";
 
 const AuthContext = createContext(null);
 
+/** Délai maximal d'un `setTimeout` (borne 32 bits) : au-delà, on réarme. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /**
  * Session utilisateur : jeton JWT + profil `/api/auth/me`.
  *
@@ -35,6 +38,40 @@ export function AuthProvider({ children }) {
     setUnauthorizedHandler(dropSession);
     return () => setUnauthorizedHandler(null);
   }, [dropSession]);
+
+  // Échéance d'accès **locale** : un collaborateur externe est déconnecté à sa
+  // date de fin, **même hors connexion et sans réponse 401** — la session ouverte
+  // est purgée (jeton + cache local) et la conversation à l'écran disparaît
+  // (garde de route → connexion). Au **retour de l'onglet** (minuteurs ralentis en
+  // arrière-plan), l'échéance est réévaluée immédiatement. Les comptes **sans
+  // échéance** (`access_expires_at` nul) ne sont jamais concernés.
+  const expiresAt = user?.access_expires_at ? Date.parse(user.access_expires_at) : null;
+  useEffect(() => {
+    if (expiresAt === null || Number.isNaN(expiresAt)) return undefined;
+    let timer = null;
+    const tick = () => {
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) {
+        dropSession();
+        return;
+      }
+      timer = window.setTimeout(tick, Math.min(remaining, MAX_TIMER_MS));
+    };
+    tick();
+    // Reprise d'un onglet laissé en arrière-plan : on recalcule sans attendre.
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      window.clearTimeout(timer);
+      tick();
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
+    };
+  }, [expiresAt, dropSession]);
 
   useEffect(() => {
     let active = true;

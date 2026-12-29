@@ -122,3 +122,41 @@ describe("AuthProvider — une lecture de profil en retard n'écrase pas la sess
     expect(screen.queryByText("connecte:a@hotel-a.localhost")).toBeNull();
   });
 });
+
+describe("AuthProvider — l'échéance d'accès ferme la session en local", () => {
+  it("déconnecte à l'échéance sans réponse 401 et purge la session", async () => {
+    // Un **collaborateur externe** porte une date de fin : arrivé à l'échéance,
+    // la session se ferme **d'elle-même** (aucun 401 serveur), ce qui fait
+    // disparaître la conversation à l'écran (garde de route → connexion).
+    vi.useFakeTimers();
+    try {
+      const soon = new Date(Date.now() + 60_000).toISOString();
+      apiMock.get.mockResolvedValue({
+        id: 7,
+        email: "presta@agence.fr",
+        access_expires_at: soon,
+      });
+
+      render(
+        <AuthProvider>
+          <Probe />
+        </AuthProvider>
+      );
+
+      // Fin de la lecture initiale du profil.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("connecte:presta@agence.fr")).toBeTruthy();
+
+      // L'échéance est franchie : la session ouverte est purgée sans intervention.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(screen.queryByText("connecte:presta@agence.fr")).toBeNull();
+      expect(forgetLocalDrafts).toHaveBeenCalledWith(7);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

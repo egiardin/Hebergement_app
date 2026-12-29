@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from cryptography.fernet import Fernet
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from .. import access, mailer, validation
 from ..db import InvitationConflict, OrgArchived, PgRepo
@@ -40,12 +41,12 @@ INVITATION_PENDING = "pending"
 class InvitationCreate(BaseModel):
     """Corps d'invitation « Gérer mon hôtel ».
 
-    `kind` **absent** = parcours **historique** (adresse = login = destination,
-    sans échéance) : il reste accepté tel quel pour ne rien casser. Un `kind`
-    **explicite** (`staff`/`external`) active les parcours typés : pour un
-    **salarié**, `email` est son **adresse personnelle** et le login est dérivé ;
-    pour un **externe**, `email` sert de destination **et** de login et une
-    **durée positive** est exigée.
+    `kind` est **obligatoire** à la création (`staff` ou `external`) : les
+    nouvelles invitations portent toujours un type explicite. Pour un **salarié**,
+    `email` est son **adresse personnelle** et le login est dérivé ; pour un
+    **externe**, `email` sert de destination **et** de login et une **durée
+    positive** est exigée. Les comptes existants et les invitations **déjà
+    émises** (sans type, historique) restent utilisables.
     """
 
     kind: str | None = None
@@ -257,19 +258,19 @@ async def create_invitation(
 ):
     """Crée une invitation : **salarié** de l'hôtel ou **collaborateur externe**.
 
-    `kind` **absent** garde le parcours **historique** (adresse = login =
-    destination, sans échéance). Un `kind` **explicite** active les parcours
-    typés décrits dans `InvitationCreate`. Le **domaine** d'un salarié est résolu
-    côté serveur (`resolve_login`) ; l'invitation part vers l'adresse fournie
-    (personnelle pour un salarié, l'adresse elle-même pour un externe).
+    `kind` est **obligatoire** (`staff`/`external`) : une nouvelle invitation porte
+    toujours un type explicite, sinon **422**. Un **salarié** part vers son adresse
+    personnelle et se connecte avec son login professionnel (domaine résolu côté
+    serveur) ; un **externe** reçoit le mail sur son adresse habituelle, qui lui
+    sert aussi de login, et doit avoir une **durée positive** bornée (voir
+    `invitations.duration_error`). Les parcours **sans type** restent réservés aux
+    invitations **déjà émises** (historique) et à la console Pierre (`/admin`).
     """
     scope = hotel_scope(actor, org_id)
     org = _ensure_invitable(repo, scope)
     now = datetime.now(timezone.utc)
 
-    kind = None
-    if body.kind is not None:
-        kind = _invitation_error(lambda: invitations.normalize_kind(body.kind))
+    kind = _invitation_error(lambda: invitations.normalize_kind(body.kind))
 
     if kind == invitations.KIND_STAFF:
         first = (body.first_name or "").strip()
@@ -294,18 +295,19 @@ async def create_invitation(
         )
         full_name = f"{first} {last}"
     else:
-        # Collaborateur externe (ou parcours historique) : l'adresse est le login.
+        # Collaborateur **externe** : l'adresse est à la fois destination et login.
         login = validation.normalize_email(body.email)
         if validation.email_error(login):
             raise HTTPException(422, "Saisis une adresse e-mail valide.")
         delivery_email = None
         full_name = (body.full_name or "").strip()
-        if kind == invitations.KIND_EXTERNAL:
-            duration_problem = invitations.duration_error(
-                body.duration_days, body.duration_months
-            )
-            if duration_problem:
-                raise HTTPException(422, duration_problem)
+        # Durée **positive et bornée** (jours + mois validés **ensemble**), refusée
+        # avant toute écriture ou envoi : aucun mail, aucune invitation créée.
+        duration_problem = invitations.duration_error(
+            body.duration_days, body.duration_months
+        )
+        if duration_problem:
+            raise HTTPException(422, duration_problem)
 
     _account_conflict(repo, scope, login)
 
@@ -350,7 +352,7 @@ async def create_invitation(
             expires_at=expires_at,
             invited_by=actor["id"],
             full_name=full_name,
-            kind=kind or invitations.KIND_EXTERNAL,
+            kind=kind,
             login=login if kind == invitations.KIND_STAFF else None,
             delivery_email=delivery_email if kind == invitations.KIND_STAFF else None,
             duration_days=body.duration_days if kind == invitations.KIND_EXTERNAL else 0,
@@ -382,9 +384,12 @@ async def create_invitation(
         url,
         expires_at,
         login=login if kind == invitations.KIND_STAFF else None,
-        kind=kind or invitations.KIND_EXTERNAL,
+        kind=kind,
     )
-    delivery = mailer.deliver(repo, recipient, subject, message)
+    # L'envoi (SMTP **bloquant** en mode relais) est sorti de la boucle
+    # d'événements : une requête API concurrente reste servie pendant l'envoi.
+    # Le délai d'attente est **borné** côté `mailer` (`SMTP_TIMEOUT_SECONDS`).
+    delivery = await run_in_threadpool(mailer.deliver, repo, recipient, subject, message)
     repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
 
     # Aligné sur la console Pierre : la réponse ne porte **aucun lien ni jeton**

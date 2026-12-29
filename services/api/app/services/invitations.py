@@ -29,6 +29,12 @@ KINDS: tuple[str, ...] = (KIND_STAFF, KIND_EXTERNAL)
 # Garde-fou : nombre de variantes d'homonymie essayées avant d'abandonner.
 MAX_LOGIN_ATTEMPTS = 1000
 
+# **Borne documentée** de la durée d'accès d'un **collaborateur externe** : environ
+# deux ans. Les jours et les mois calendaires sont validés **ensemble** contre une
+# même limite ; pour ce contrôle, un **mois compte pour 30 jours** (le calcul réel
+# de l'échéance, lui, reste calendaire et borne le jour au dernier du mois cible).
+MAX_ACCESS_DURATION_DAYS = 730
+
 
 class InvitationError(Exception):
     """Erreur métier destinée à l'appelant (routeur HTTP ou futur MCP)."""
@@ -49,13 +55,23 @@ def normalize_kind(value: str | None) -> str:
 
 
 def duration_error(days: int, months: int) -> str | None:
-    """Contrôle de la durée d'accès d'un **collaborateur externe**."""
+    """Contrôle de la durée d'accès d'un **collaborateur externe**.
+
+    Valide **ensemble** les jours et les mois calendaires : la durée doit être
+    **positive** et ne pas dépasser `MAX_ACCESS_DURATION_DAYS` (~2 ans), les mois
+    étant comptés pour 30 jours dans ce contrôle de borne. Renvoie un message
+    lisible, ou `None` si la durée est valide."""
     if days < 0 or months < 0:
         return "La durée d'accès doit être positive."
     if days == 0 and months == 0:
         return (
             "Indique une durée positive : un nombre de jours, de mois calendaires, "
             "ou les deux."
+        )
+    if months * 30 + days > MAX_ACCESS_DURATION_DAYS:
+        return (
+            "La durée d'accès ne peut pas dépasser 2 ans "
+            f"({MAX_ACCESS_DURATION_DAYS} jours, mois comptés 30 jours)."
         )
     return None
 

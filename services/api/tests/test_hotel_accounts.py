@@ -17,6 +17,7 @@ from app.main import app as fastapi_app
 from app.routers import hotel as hotel_router
 from app.routers import mail as mail_router
 from app.security import create_access_token, hash_password
+from app.services import invitations
 from app.services.stalwart_admin import AccountConflict
 
 
@@ -73,6 +74,16 @@ def _member(
     return user
 
 
+def _external(email: str, **extra) -> dict:
+    """Payload d'une invitation **externe** : type explicite + durée positive.
+
+    Depuis la revue, `kind` est **obligatoire** à la création : les tests qui
+    visaient l'ancien « parcours historique » (sans type) passent désormais par le
+    parcours **externe** (adresse = login = destination), qui exige une durée.
+    """
+    return {"kind": "external", "duration_days": 30, "email": email, **extra}
+
+
 # --- Isolation entre deux hôtels -------------------------------------------
 
 def test_hotel_admin_overview_is_bounded_to_its_hotel(client, fake_repo):
@@ -103,7 +114,7 @@ def test_invitation_rejects_mailbox_of_other_hotel(client, fake_repo):
     resp = client.post(
         "/api/hotel/invitations",
         headers=_header(fake_repo.get_user_by_id(2)),
-        json={"email": "nouveau@hotel-a.localhost", "mailbox_ids": [9]},
+        json=_external("nouveau@hotel-a.localhost", mailbox_ids=[9]),
     )
     assert resp.status_code == 422
 
@@ -274,12 +285,12 @@ def test_invitation_stores_only_a_hashed_token_and_captures_the_mail(client, fak
     resp = client.post(
         "/api/hotel/invitations",
         headers=_header(fake_repo.get_user_by_id(2)),
-        json={
-            "email": "Nouveau@hotel-a.localhost",
-            "full_name": "Nouveau",
-            "permissions": ["dashboard.read"],
-            "mailbox_ids": [1],
-        },
+        json=_external(
+            "Nouveau@hotel-a.localhost",
+            full_name="Nouveau",
+            permissions=["dashboard.read"],
+            mailbox_ids=[1],
+        ),
     )
     assert resp.status_code == 201
     body = resp.json()
@@ -300,7 +311,7 @@ def test_invitation_stores_only_a_hashed_token_and_captures_the_mail(client, fak
 
 def test_duplicate_pending_invitation_is_refused(client, fake_repo):
     admin = _header(fake_repo.get_user_by_id(2))
-    payload = {"email": "collab@hotel-a.localhost", "permissions": ["mail.read"]}
+    payload = _external("collab@hotel-a.localhost", permissions=["mail.read"])
 
     assert client.post("/api/hotel/invitations", headers=admin, json=payload).status_code == 201
     again = client.post("/api/hotel/invitations", headers=admin, json=payload)
@@ -310,7 +321,7 @@ def test_duplicate_pending_invitation_is_refused(client, fake_repo):
 def test_invitation_after_expiry_is_created_again(client, fake_repo):
     """Une invitation **expirée** ne bloque plus l'adresse : on peut réinviter."""
     admin = _header(fake_repo.get_user_by_id(2))
-    payload = {"email": "collab@hotel-a.localhost", "permissions": ["mail.read"]}
+    payload = _external("collab@hotel-a.localhost", permissions=["mail.read"])
 
     first = client.post("/api/hotel/invitations", headers=admin, json=payload)
     assert first.status_code == 201
@@ -329,7 +340,7 @@ def test_invitation_refuses_an_existing_account(client, fake_repo):
     resp = client.post(
         "/api/hotel/invitations",
         headers=_header(fake_repo.get_user_by_id(2)),
-        json={"email": "direction@hotel-a.localhost"},
+        json=_external("direction@hotel-a.localhost"),
     )
     assert resp.status_code == 409
 
@@ -339,12 +350,12 @@ def test_invitation_acceptance_creates_an_account_with_rights(client, fake_repo)
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={
-            "email": "collab@hotel-a.localhost",
-            "full_name": "Collab",
-            "permissions": ["dashboard.read"],
-            "mailbox_ids": [1],
-        },
+        json=_external(
+            "collab@hotel-a.localhost",
+            full_name="Collab",
+            permissions=["dashboard.read"],
+            mailbox_ids=[1],
+        ),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -380,12 +391,12 @@ def test_acceptance_with_only_an_unrouted_right_has_no_landing(client, fake_repo
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={
-            "email": "compta@hotel-a.localhost",
-            "full_name": "Compta",
-            "permissions": ["documents.read"],
-            "mailbox_ids": [],
-        },
+        json=_external(
+            "compta@hotel-a.localhost",
+            full_name="Compta",
+            permissions=["documents.read"],
+            mailbox_ids=[],
+        ),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -407,7 +418,7 @@ def test_resend_rotates_the_token_and_invalidates_the_old_link(client, fake_repo
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     old_token = _outbox_token(fake_repo)
 
@@ -444,7 +455,7 @@ def test_invitation_link_stays_in_the_sending_channel_for_every_actor(
             "/api/hotel/invitations",
             headers=headers,
             params=params,
-            json={"email": f"{name}@hotel-a.localhost", "permissions": ["dashboard.read"]},
+            json=_external(f"{name}@hotel-a.localhost", permissions=["dashboard.read"]),
         )
         assert created.status_code == 201, name
         body = created.json()
@@ -480,7 +491,7 @@ def test_revoked_invitation_is_refused(client, fake_repo):
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -495,7 +506,7 @@ def test_delivery_failure_is_reported_and_resend_recovers(client, fake_repo):
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     assert created["delivery"]["status"] == "failed"
     assert created["delivery"]["error"]
@@ -512,7 +523,7 @@ def test_acceptance_refused_when_the_inviter_lost_its_rights(client, fake_repo):
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -545,7 +556,7 @@ def test_archived_hotel_blocks_creation_and_resend(client, admin_user, fake_repo
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     )
     assert created.status_code == 201
     invitation_id = created.json()["id"]
@@ -556,7 +567,7 @@ def test_archived_hotel_blocks_creation_and_resend(client, admin_user, fake_repo
     blocked = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "autre@hotel-a.localhost"},
+        json=_external("autre@hotel-a.localhost"),
     )
     assert blocked.status_code == 409
     # Renvoi bloqué.
@@ -573,7 +584,7 @@ def test_archived_hotel_suspends_a_pending_invitation_then_reactivates(
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost", "permissions": ["dashboard.read"]},
+        json=_external("collab@hotel-a.localhost", permissions=["dashboard.read"]),
     ).json()
     token = _outbox_token(fake_repo)
     expires_before = fake_repo.invitations[created["id"]]["expires_at"]
@@ -607,7 +618,7 @@ def test_reactivation_does_not_revive_an_expired_invitation(
     created = client.post(
         "/api/hotel/invitations",
         headers=admin,
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     ).json()
     token = _outbox_token(fake_repo)
 
@@ -630,7 +641,7 @@ def test_assistance_session_cannot_invite_into_an_archived_hotel(
     resp = client.post(
         "/api/hotel/invitations?org_id=1",
         headers={"Authorization": f"Bearer {token}"},
-        json={"email": "collab@hotel-a.localhost"},
+        json=_external("collab@hotel-a.localhost"),
     )
     assert resp.status_code == 409
 
@@ -841,6 +852,94 @@ def test_external_invitation_requires_a_positive_duration(client, fake_repo):
         json={"kind": "external", "email": "presta@agence.fr", "duration_days": -1},
     )
     assert negative.status_code == 422
+
+
+def test_new_invitation_requires_an_explicit_kind(client, fake_repo):
+    """Revue B — `kind` est **obligatoire** à la création (nouvelle invitation)."""
+    admin = _header(fake_repo.get_user_by_id(2))
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={"email": "sans-type@hotel-a.localhost", "duration_days": 30},
+    )
+    assert resp.status_code == 422
+    # Message lisible rappelant les deux types possibles.
+    assert "sala" in resp.json()["detail"].lower()
+    # Rien n'est écrit ni envoyé.
+    assert fake_repo.invitations == {}
+    assert fake_repo.outbox == []
+
+
+def test_external_duration_beyond_the_bound_is_refused_before_sending(client, fake_repo):
+    """Revue C — durée (jours + mois validés **ensemble**) bornée ⇒ 422, sans envoi.
+
+    La borne est ~2 ans : les mois comptent pour 30 jours. `24 mois + 11 jours`
+    (= 731 j) dépasse `MAX_ACCESS_DURATION_DAYS`, donc rien n'est écrit ni envoyé.
+    """
+    admin = _header(fake_repo.get_user_by_id(2))
+    resp = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "external",
+            "email": "trop-long@agence.fr",
+            "duration_months": 24,
+            "duration_days": 11,
+        },
+    )
+    assert resp.status_code == 422
+    assert "2 ans" in resp.json()["detail"]
+    assert fake_repo.invitations == {}
+    assert fake_repo.outbox == []
+
+
+def test_external_duration_mixing_months_and_days_is_accepted(client, fake_repo):
+    """Revue C — une durée qui **combine** mois calendaires et jours reste acceptée."""
+    admin = _header(fake_repo.get_user_by_id(2))
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=admin,
+        json={
+            "kind": "external",
+            "email": "mixte@agence.fr",
+            "duration_months": 1,
+            "duration_days": 15,
+        },
+    )
+    assert created.status_code == 201
+    body = created.json()
+    assert body["duration_months"] == 1
+    assert body["duration_days"] == 15
+
+
+def test_duration_bound_constants():
+    """Revue C — la borne est **documentée** et appliquée (jours + mois ensemble)."""
+    assert invitations.duration_error(730, 0) is None  # exactement la borne
+    assert invitations.duration_error(731, 0) is not None
+    assert invitations.duration_error(10, 24) is None  # 24×30 + 10 = 730
+    assert invitations.duration_error(11, 24) is not None  # 731 ⇒ hors borne
+    assert invitations.duration_error(0, 0) is not None  # durée positive exigée
+
+
+def test_access_expiry_clamps_month_end_and_combines_months_and_days():
+    """Revue C — l'échéance borne la fin de mois et combine mois + jours."""
+    start = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    # 31 janvier + 1 mois → 28 février (clamp), puis + 10 jours → 10 mars.
+    assert invitations.access_expiry(10, 1, start=start) == datetime(
+        2026, 3, 10, 12, 0, tzinfo=timezone.utc
+    )
+    # Aucune durée ⇒ accès sans terme.
+    assert invitations.access_expiry(0, 0, start=start) is None
+
+
+def test_smtp_timeout_is_bounded(monkeypatch):
+    """Revue D — le délai d'attente SMTP est **borné** et lisible à l'appel."""
+    monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", "3")
+    assert mailer.smtp_timeout() == 3.0
+    monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", "0")
+    assert mailer.smtp_timeout() == 1.0  # plancher : jamais nul
+    monkeypatch.delenv("SMTP_TIMEOUT_SECONDS", raising=False)
+    assert mailer.smtp_timeout() == 15.0
 
 
 def test_external_invitation_expires_and_blocks_login_and_open_sessions(client, fake_repo):
