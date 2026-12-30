@@ -70,12 +70,16 @@ function StateBadge({ state }) {
  * Le **domaine autorisé** est résolu par le serveur (`mailbox_domain`) : le
  * formulaire ne saisit que la partie locale. L'**usage** « n sur q » est celui
  * renvoyé par le serveur (boîtes suspendues et réservations comprises).
+ *
+ * `hideDescription` réserve le texte d'introduction à la console Pierre : la vue
+ * « Gérer mon hôtel » n'affiche que le titre, le compteur et les boîtes.
  */
 export default function MailboxManager({
   collectionPath,
   scopeQuery = "",
   quotaPath = null,
   canEditQuota = false,
+  hideDescription = false,
   onChanged,
   onError,
 }) {
@@ -226,10 +230,12 @@ export default function MailboxManager({
           <h2 className="flex items-center gap-2 text-sm font-extrabold text-ink">
             <Icon.Inbox size={16} /> Boîtes mail
           </h2>
-          <p className="mt-1 text-xs text-muted">
-            Crée, suspends, réactives ou supprimes les boîtes de cet établissement. Le
-            domaine autorisé est résolu côté serveur.
-          </p>
+          {hideDescription ? null : (
+            <p className="mt-1 text-xs text-muted">
+              Crée, suspends, réactives ou supprimes les boîtes de cet établissement. Le
+              domaine autorisé est résolu côté serveur.
+            </p>
+          )}
         </div>
         <span className="rounded-full border border-line bg-cream px-3 py-1 text-xs font-bold text-ink">
           {usageLabel}

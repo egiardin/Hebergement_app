@@ -54,6 +54,14 @@ afterEach(() => {
   cleanup();
 });
 
+/**
+ * Ouvre un onglet de l'écran. La barre d'onglets n'apparaît qu'une fois la vue
+ * de l'hôtel chargée : `findByRole` attend donc l'arrivée des données.
+ */
+async function openTab(name) {
+  fireEvent.click(await screen.findByRole("tab", { name }));
+}
+
 describe("HotelPage — zéro boîte et actions de l'admin d'hôtel", () => {
   it("affiche « Aucune boîte attribuée. » quand un collaborateur n'a aucune boîte", async () => {
     apiMock.get.mockResolvedValue({
@@ -79,9 +87,9 @@ describe("HotelPage — zéro boîte et actions de l'admin d'hôtel", () => {
     apiMock.post.mockResolvedValue({ delivery: { status: "captured", channel: "outbox" } });
 
     render(<HotelPage />);
-    await screen.findByText("Collaborateurs");
+    await openTab("Invitations");
 
-    // Parcours salarié (défaut) : prénom, nom et adresse personnelle.
+    // Parcours salarié (défaut) : prénom, nom et adresse qui reçoit le mail.
     fireEvent.change(screen.getByPlaceholderText("Camille"), { target: { value: "Camille" } });
     fireEvent.change(screen.getByPlaceholderText("Dupont"), { target: { value: "Dupont" } });
     fireEvent.change(screen.getByPlaceholderText("camille.dupont@gmail.com"), {
@@ -99,7 +107,7 @@ describe("HotelPage — zéro boîte et actions de l'admin d'hôtel", () => {
     });
 
     render(<HotelPage />);
-    await screen.findByText("Collaborateurs");
+    await openTab("Invitations");
 
     fireEvent.change(screen.getByPlaceholderText("Camille"), { target: { value: "Camille" } });
     fireEvent.change(screen.getByPlaceholderText("Dupont"), { target: { value: "Dupont" } });
@@ -251,6 +259,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     mockHotel();
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     expect(await screen.findByText("2 sur 5")).toBeTruthy();
     expect(screen.getByText("Suspendue")).toBeTruthy();
@@ -260,6 +269,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     mockHotel({ ...MAILBOXES, usage: { used: 2, quota: null } });
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     expect(await screen.findByText(/libre-service fermé/)).toBeTruthy();
   });
@@ -269,6 +279,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     apiMock.post.mockResolvedValue({ id: 3, address: "compta@hotel-a.localhost" });
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     fireEvent.change(await screen.findByPlaceholderText("contact"), {
       target: { value: "compta" },
@@ -293,6 +304,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     });
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     fireEvent.change(await screen.findByPlaceholderText("contact"), {
       target: { value: "trop" },
@@ -309,6 +321,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     apiMock.post.mockResolvedValue({});
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
     await waitFor(() =>
@@ -326,6 +339,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     apiMock.post.mockResolvedValue({});
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     const deletes = await screen.findAllByRole("button", { name: "Supprimer" });
     fireEvent.click(deletes[0]);
@@ -359,6 +373,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     apiMock.post.mockResolvedValue({});
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
 
@@ -397,6 +412,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     });
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     fireEvent.change(await screen.findByPlaceholderText("contact"), {
       target: { value: "compta" },
@@ -421,6 +437,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     apiMock.post.mockResolvedValue({});
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     expect(await screen.findByText("Suspension en cours")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Relancer" }));
@@ -459,6 +476,7 @@ describe("HotelPage — gestion des boîtes mail", () => {
     const posts = deferMethod("post");
 
     render(<HotelPage />);
+    await openTab("Boîtes mail");
 
     // Action lancée pour l'hôtel G : elle reste **en vol**.
     fireEvent.click(await screen.findByRole("button", { name: "Suspendre" }));
@@ -483,17 +501,17 @@ describe("HotelPage — gestion des boîtes mail", () => {
 /**
  * Invitations au Workspace (lot `feat/hotel-staff-invitations`).
  *
- * Deux parcours distincts : **salarié de l'hôtel** (login professionnel proposé,
- * invitation reçue sur l'adresse **personnelle**) et **collaborateur externe**
- * (destination et login confondus, durée d'accès positive). L'aperçu — l'adresse
- * qui reçoit le mail et le login de connexion — est affiché **avant** l'envoi.
+ * Deux parcours distincts : **salarié** (identifiant de connexion proposé à
+ * partir du prénom et du nom, invitation reçue sur l'adresse indiquée) et
+ * **collaborateur externe** (destination et identifiant confondus, durée d'accès
+ * positive). L'onglet est ouvert explicitement : il n'est pas celui par défaut.
  */
 describe("HotelPage — invitations Workspace (salarié / externe)", () => {
-  it("propose un login professionnel et l'adresse qui recevra le mail (accents, nom composé)", async () => {
+  it("propose un identifiant de connexion et l'adresse qui recevra le mail (accents, nom composé)", async () => {
     apiMock.get.mockResolvedValue(DATA);
 
     render(<HotelPage />);
-    await screen.findByText("Collaborateurs");
+    await openTab("Invitations");
 
     fireEvent.change(screen.getByPlaceholderText("Camille"), { target: { value: "Léa" } });
     fireEvent.change(screen.getByPlaceholderText("Dupont"), { target: { value: "Le Gall" } });
@@ -501,38 +519,10 @@ describe("HotelPage — invitations Workspace (salarié / externe)", () => {
       target: { value: "lea.le-gall@gmail.com" },
     });
 
-    // Login résolu localement (accents + nom composé) et adresse de destination.
-    expect(screen.getByText("lea.le-gall@hotel-a.localhost")).toBeTruthy();
-    expect(screen.getByText("lea.le-gall@gmail.com")).toBeTruthy();
-  });
-
-  it("vérifie l'adresse et le login via l'aperçu serveur avant l'envoi", async () => {
-    apiMock.get.mockResolvedValue(DATA);
-    apiMock.post.mockResolvedValue({
-      kind: "staff",
-      recipient: "lea.le-gall@gmail.com",
-      login: "lea.le-gall@hotel-a.localhost",
-      login_local_part: "lea.le-gall",
-      adjusted: true,
-    });
-
-    render(<HotelPage />);
-    await screen.findByText("Collaborateurs");
-
-    fireEvent.change(screen.getByPlaceholderText("Camille"), { target: { value: "Léa" } });
-    fireEvent.change(screen.getByPlaceholderText("Dupont"), { target: { value: "Le Gall" } });
-    fireEvent.change(screen.getByPlaceholderText("camille.dupont@gmail.com"), {
-      target: { value: "lea.le-gall@gmail.com" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Vérifier l'adresse et le login/ }));
-
-    await waitFor(() =>
-      expect(apiMock.post).toHaveBeenCalledWith(
-        "/hotel/invitations/preview",
-        expect.objectContaining({ kind: "staff", email: "lea.le-gall@gmail.com" })
-      )
-    );
-    expect(await screen.findByText(/Login ajusté côté serveur/)).toBeTruthy();
+    // Identifiant résolu localement (accents + nom composé), suffixé du domaine.
+    expect(screen.getByPlaceholderText("lea.le-gall")).toBeTruthy();
+    expect(screen.getByText("@hotel-a.localhost")).toBeTruthy();
+    expect(screen.getByDisplayValue("lea.le-gall@gmail.com")).toBeTruthy();
   });
 
   it("envoie une invitation externe avec une durée positive", async () => {
@@ -540,16 +530,16 @@ describe("HotelPage — invitations Workspace (salarié / externe)", () => {
     apiMock.post.mockResolvedValue({ delivery: { status: "captured", channel: "outbox" } });
 
     render(<HotelPage />);
-    await screen.findByText("Collaborateurs");
+    await openTab("Invitations");
 
-    fireEvent.click(screen.getByRole("button", { name: /Collaborateur externe/ }));
+    fireEvent.click(screen.getByRole("radio", { name: "Collaborateur externe" }));
     fireEvent.change(screen.getByPlaceholderText("collaborateur@exemple.com"), {
       target: { value: "prestataire@exemple.com" },
     });
     fireEvent.change(screen.getAllByPlaceholderText("0")[0], { target: { value: "30" } });
 
-    // Destination et login coïncident pour un externe (affiché avant l'envoi).
-    expect(screen.getAllByText("prestataire@exemple.com").length).toBeGreaterThan(0);
+    // Destination et identifiant coïncident pour un externe.
+    expect(screen.getByDisplayValue("prestataire@exemple.com")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Envoyer l'invitation/ }));
 
