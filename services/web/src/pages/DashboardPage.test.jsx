@@ -10,15 +10,13 @@ const { auth, get } = vi.hoisted(() => ({
 vi.mock("../auth/AuthProvider.jsx", () => ({ useAuth: () => auth }));
 vi.mock("../lib/api.js", () => ({ api: { get } }));
 
-import DashboardPage, {
-  axisTicks,
-  formatSeriesDay,
-  previousDayLabel,
-  selectLabelIndices,
-  seriesPointLabel,
-} from "./DashboardPage.jsx";
+import DashboardPage, { previousDayLabel } from "./DashboardPage.jsx";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  auth.isAdmin = false;
+  auth.user = { org_name: "Hôtel A", role: "client" };
+});
 
 /**
  * Régression n°7 : l'affichage de la **borne de fin** de période doit retrancher
@@ -43,83 +41,11 @@ describe("previousDayLabel — affichage des dates au changement d'heure", () =>
   });
 });
 
-/** Libellés de la courbe journalière : dates espacées sur 3 mois, jamais collées. */
-describe("selectLabelIndices — libellés de dates espacés", () => {
-  it("affiche tous les jours quand la période est courte", () => {
-    expect(selectLabelIndices(7)).toEqual([0, 1, 2, 3, 4, 5, 6]);
-  });
-
-  it("espace les libellés et garde toujours le premier et le dernier (3 mois)", () => {
-    const indices = selectLabelIndices(92, 6);
-    expect(indices).toHaveLength(6);
-    expect(indices[0]).toBe(0);
-    expect(indices.at(-1)).toBe(91);
-    // Triés, uniques : jamais deux libellés sur le même jour.
-    expect([...new Set(indices)]).toEqual(indices);
-    expect([...indices].sort((a, b) => a - b)).toEqual(indices);
-  });
-
-  it("ne produit aucun libellé sur une série vide", () => {
-    expect(selectLabelIndices(0)).toEqual([]);
-  });
-});
-
-describe("formatSeriesDay — libellé court d'un jour civil", () => {
-  it("formate « AAAA-MM-JJ » en « JJ/MM » sans glissement de fuseau", () => {
-    expect(formatSeriesDay("2026-12-05")).toBe("05/12");
-    expect(formatSeriesDay("2026-01-09")).toBe("09/01");
-  });
-
-  it("tolère une entrée absente ou invalide", () => {
-    expect(formatSeriesDay("")).toBe("");
-    expect(formatSeriesDay("pas-une-date")).toBe("pas-une-date");
-  });
-});
-
-describe("seriesPointLabel — valeur exacte accessible de chaque point", () => {
-  it("donne les deux séries d'un jour couvert, au singulier comme au pluriel", () => {
-    expect(
-      seriesPointLabel({ day: "2026-12-15", covered: true, visits: 9, action_visits: 2 })
-    ).toBe("15 décembre 2026 : 9 visites, 2 avec action");
-    expect(
-      seriesPointLabel({ day: "2026-12-16", covered: true, visits: 1, action_visits: 0 })
-    ).toBe("16 décembre 2026 : 1 visite, 0 avec action");
-  });
-
-  it("distingue un zéro mesuré d'un jour non couvert", () => {
-    expect(
-      seriesPointLabel({ day: "2026-12-17", covered: true, visits: 0, action_visits: 0 })
-    ).toBe("17 décembre 2026 : 0 visite, 0 avec action");
-    expect(
-      seriesPointLabel({ day: "2026-12-03", covered: false, visits: null, action_visits: null })
-    ).toBe("03 décembre 2026 : non couvert (mesure non démarrée)");
-  });
-});
-
 /**
- * Axe vertical de la courbe : gradué en **nombres entiers à partir de zéro**,
- * avec une grille horizontale — jamais de décimale, jamais un axe tronqué.
- */
-describe("axisTicks — axe en nombres entiers depuis zéro", () => {
-  it("commence toujours à 0 et n'utilise que des entiers", () => {
-    expect(axisTicks(5)).toEqual([0, 2, 4, 6]);
-    expect(axisTicks(3)).toEqual([0, 1, 2, 3]);
-    expect(axisTicks(1)).toEqual([0, 1]);
-    const ticks = axisTicks(42);
-    expect(ticks[0]).toBe(0);
-    ticks.forEach((tick) => expect(Number.isInteger(tick)).toBe(true));
-  });
-
-  it("couvre toujours le maximum observé", () => {
-    expect(axisTicks(42).at(-1)).toBeGreaterThanOrEqual(42);
-    expect(axisTicks(9).at(-1)).toBeGreaterThanOrEqual(9);
-  });
-});
-
-/**
- * Recette : l'exemple du lot — 9 visites, 2 avec action (2 Appeler, 2 Réserver,
- * 0 formulaire) soit 22 %. On vérifie aussi la courbe, la provenance unique et
- * les barres de services IA (« requêtes », catégorie de l'API).
+ * Résumé de référence — l'exemple du lot : 9 visites, 2 avec action (22 %), les
+ * trois actions dont un formulaire à zéro, deux services IA et trois contenus
+ * consultés (dont « / », la page d'accueil). Les cartes 1-2 viennent de la
+ * source `actions`, les cartes 3-4 de la source `ai`.
  */
 const SUMMARY = {
   scope: {
@@ -142,22 +68,6 @@ const SUMMARY = {
     compare: true,
   },
   cards: {
-    visits: {
-      status: "ok",
-      sessions: 9,
-      top_pages: [{ path: "/chambres", sessions: 3 }],
-      previous_sessions: 4,
-      delta: 5,
-      series: {
-        unit: "visites",
-        totals: { visits: 9, action_visits: 2 },
-        points: [
-          { day: "2026-12-03", covered: false, visits: null, action_visits: null },
-          { day: "2026-12-04", covered: true, visits: 5, action_visits: 1 },
-          { day: "2026-12-05", covered: true, visits: 4, action_visits: 2 },
-        ],
-      },
-    },
     actions: {
       status: "ok",
       action_sessions: 2,
@@ -180,176 +90,287 @@ const SUMMARY = {
       ],
       overlap_note: "Une même visite peut cumuler plusieurs actions.",
     },
-    sources: {
-      status: "ok",
-      total_sessions: 9,
-      channels: [
-        {
-          channel: "direct",
-          label: "Accès direct ou origine inconnue",
-          sessions: 9,
-          share: 1,
-          action_sessions: 2,
-          paid_sessions: 0,
-        },
-      ],
-    },
     ai: {
       status: "ok",
       services: [
         { name: "GPTBot", category: "training", category_label: "entraînement", requests: 40 },
-        {
-          name: "OAI-SearchBot",
-          category: "search",
-          category_label: "recherche",
-          requests: 4,
-        },
+        { name: "OAI-SearchBot", category: "search", category_label: "recherche", requests: 4 },
       ],
-      top_content: [{ path: "/tarifs", requests: 10, ok: 8, services: ["GPTBot"] }],
+      top_content: [
+        { path: "/", requests: 12, ok: 10, services: ["GPTBot"] },
+        { path: "/tarifs", requests: 10, ok: 8, services: ["GPTBot"] },
+        { path: "/chambres-spa", requests: 6, ok: 3, services: ["OAI-SearchBot"] },
+      ],
       category_labels: { search: "recherche", training: "entraînement" },
     },
   },
   generated_at: "2026-12-10T08:00:00Z",
 };
 
-describe("DashboardPage — rendu du résumé", () => {
-  it("rend la courbe, les actions, la provenance unique et les services IA", async () => {
+/** Section d'une carte à partir de son titre. */
+function card(title) {
+  return screen.getByRole("heading", { name: title }).closest("section");
+}
+
+describe("DashboardPage — en-tête et catalogue", () => {
+  it("affiche l'hôtel courant, la période, la couverture et les quatre cartes dans l'ordre", async () => {
     get.mockResolvedValue(SUMMARY);
     render(<DashboardPage />);
 
-    // Total de visites et comparaison visibles au-dessus de la courbe.
-    expect(await screen.findByText(/22 % des visites/)).toBeTruthy();
-    expect(screen.getByText("visites mesurées")).toBeTruthy();
+    expect(await screen.findByText("visites mesurées")).toBeTruthy();
 
-    // Courbe : deux séries, axe « Visites », valeur exacte de chaque point.
-    const chart = screen.getByRole("img", {
-      name: /Courbe journalière des visites et des visites avec action/,
+    // Nom de l'hôtel courant + sous-titre.
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Hôtel A");
+    expect(screen.getByText("Activité du site et services IA.")).toBeTruthy();
+
+    // Ligne de période : libellé, bornes et indication de couverture partielle.
+    expect(screen.getByText("7 derniers jours")).toBeTruthy();
+    expect(screen.getByText("du 03 décembre 2026 au 09 décembre 2026")).toBeTruthy();
+    expect(screen.getByText(/Couverture partielle/)).toBeTruthy();
+    expect(screen.getByText(/Mis à jour le/)).toBeTruthy();
+
+    // Les quatre cartes, dans l'ordre exigé.
+    const titles = screen
+      .getAllByRole("heading", { level: 2 })
+      .map((heading) => heading.textContent);
+    expect(titles).toEqual([
+      "Visites avec action",
+      "Actions sur le site",
+      "Services IA observés",
+      "Contenus consultés par les IA",
+    ]);
+  });
+
+  it("affiche des squelettes pendant le chargement", async () => {
+    let resolve = null;
+    get.mockImplementation(() => new Promise((r) => { resolve = r; }));
+    const { container } = render(<DashboardPage />);
+
+    // Les quatre cartes sont présentes, mais leur contenu est un squelette.
+    expect(screen.getAllByRole("heading", { level: 2 })).toHaveLength(4);
+    expect(container.querySelectorAll(".animate-pulse")).toHaveLength(4);
+
+    await act(async () => {
+      resolve(SUMMARY);
+      await Promise.resolve();
     });
-    expect(chart).toBeTruthy();
-    // Unité de l'axe vertical « Visites » + série légendée « Visites ».
-    expect(screen.getAllByText("Visites").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("04 décembre 2026 : 5 visites, 1 avec action")).toBeTruthy();
-    expect(screen.getByText("03 décembre 2026 : non couvert (mesure non démarrée)")).toBeTruthy();
-    // Totaux de la période **au-dessus** de la courbe, jamais répétés en dessous.
-    expect(screen.getAllByText(/Totaux de la période : 9 visites, 2 avec action/)).toHaveLength(1);
+    expect(screen.getByText("GPTBot")).toBeTruthy();
+  });
+});
 
-    // Trois barres d'action, échelle 0-100 %, « Réserver » = clic de réservation.
-    expect(screen.getByText("Appeler · 2 sur 9 (22 %)")).toBeTruthy();
-    expect(screen.getByText("Réserver · 2 sur 9 (22 %)")).toBeTruthy();
-    expect(screen.getByText("Formulaire envoyé · 0 sur 9 (0 %)")).toBeTruthy();
-    expect(screen.getByText("clic vers le moteur de réservation")).toBeTruthy();
-    // Total dédupliqué des visites avec action (une visite peut cumuler).
-    const actionsCard = screen
-      .getByRole("heading", { name: "Visites avec action" })
-      .closest("section");
-    expect(within(actionsCard).getByText("2")).toBeTruthy();
+describe("DashboardPage — carte 1 « Visites avec action »", () => {
+  it("affiche le total, le pourcentage au centre de l'anneau et les deux volumes", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("visites mesurées");
 
-    // Provenance unique : une seule ligne lisible.
-    expect(screen.getByText(/9 visites · 100 %/)).toBeTruthy();
-    expect(screen.getByText(/Accès direct ou origine inconnue/)).toBeTruthy();
+    const activity = card("Visites avec action");
+    expect(within(activity).getByText("9")).toBeTruthy();
+    expect(within(activity).getByText("visites mesurées")).toBeTruthy();
+    // Pourcentage au centre de l'anneau.
+    expect(within(activity).getByText("22 %")).toBeTruthy();
+    // Légende : les deux volumes, avec les teintes #58894B et #A8C1A4.
+    expect(within(activity).getByText("Avec action")).toBeTruthy();
+    expect(within(activity).getByText("Sans action")).toBeTruthy();
+    expect(within(activity).getByText("2")).toBeTruthy(); // avec action
+    expect(within(activity).getByText("7")).toBeTruthy(); // sans action
+    // Repères de légende aux teintes demandées : #58894B (avec), #A8C1A4 (sans).
+    expect(activity.innerHTML).toContain("bg-[#58894B]");
+    expect(activity.innerHTML).toContain("bg-[#A8C1A4]");
+  });
+});
 
-    // Services IA : échelle en requêtes et catégorie renvoyée par l'API.
-    expect(screen.getByText("Échelle : 0 à 40 requêtes sur la période.")).toBeTruthy();
-    expect(screen.getAllByText("requêtes")).toHaveLength(2);
-    expect(screen.getByText("entraînement")).toBeTruthy();
-    expect(screen.getByText("recherche")).toBeTruthy();
+describe("DashboardPage — carte 2 « Actions sur le site »", () => {
+  it("trie par volume décroissant, affiche les zéros et garde la note sur le chevauchement", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("visites mesurées");
+
+    const actions = card("Actions sur le site");
+    const items = within(actions).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+
+    // Ordre décroissant : 2, 2 puis 0 (le zéro reste affiché, en dernier).
+    expect(within(items[0]).getByText("Clic sur le numéro")).toBeTruthy();
+    expect(within(items[0]).getByText("2")).toBeTruthy();
+    expect(within(items[1]).getByText("Clic vers la réservation")).toBeTruthy();
+    expect(within(items[1]).getByText("2")).toBeTruthy();
+    expect(within(items[2]).getByText("Formulaire envoyé")).toBeTruthy();
+    expect(within(items[2]).getByText("0")).toBeTruthy();
+    // Singulier pour zéro visite, pluriel au-delà.
+    expect(within(items[0]).getByText("visites")).toBeTruthy();
+    expect(within(items[2]).getByText("visite")).toBeTruthy();
+    // Note sur le chevauchement des actions.
+    expect(
+      within(actions).getByText("Une même visite peut cumuler plusieurs actions.")
+    ).toBeTruthy();
+  });
+
+  it("garde les trois actions lisibles quand tout est à zéro", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: {
+        ...SUMMARY.cards,
+        actions: {
+          ...SUMMARY.cards.actions,
+          action_sessions: 0,
+          share: 0,
+          lines: SUMMARY.cards.actions.lines.map((line) => ({ ...line, sessions: 0 })),
+        },
+      },
+    });
+    render(<DashboardPage />);
+    await screen.findByText("visites mesurées");
+
+    const actions = card("Actions sur le site");
+    const items = within(actions).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    items.forEach((item) => expect(within(item).getByText("0")).toBeTruthy());
+    // L'anneau affiche alors 0 %.
+    expect(within(card("Visites avec action")).getByText("0 %")).toBeTruthy();
+  });
+});
+
+describe("DashboardPage — carte 3 « Services IA observés »", () => {
+  it("affiche le service, son volume de requêtes et son type", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    const services = card("Services IA observés");
+    const items = within(services).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(within(items[0]).getByText("GPTBot")).toBeTruthy();
+    expect(within(items[0]).getByText("40")).toBeTruthy();
+    expect(within(items[0]).getByText("entraînement")).toBeTruthy();
+    expect(within(items[1]).getByText("OAI-SearchBot")).toBeTruthy();
+    expect(within(items[1]).getByText("recherche")).toBeTruthy();
+    expect(within(services).getAllByText("requêtes")).toHaveLength(2);
+  });
+});
+
+describe("DashboardPage — carte 4 « Contenus consultés par les IA »", () => {
+  it("liste libellé, chemin et requêtes réussies, en ordre décroissant", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    const contents = card("Contenus consultés par les IA");
+    const items = within(contents).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+
+    // Décroissant : 10, 8 puis 3 requêtes réussies.
+    expect(within(items[0]).getByText("10")).toBeTruthy();
+    expect(within(items[1]).getByText("8")).toBeTruthy();
+    expect(within(items[2]).getByText("3")).toBeTruthy();
+    // « / » est présenté comme « Page d'accueil ».
+    expect(within(items[0]).getByText("Page d'accueil")).toBeTruthy();
+    expect(within(items[0]).getByText("/")).toBeTruthy();
+    // Libellé lisible à partir du chemin, et chemin brut conservé.
+    expect(within(items[2]).getByText("Chambres spa")).toBeTruthy();
+    expect(within(items[2]).getByText("/chambres-spa")).toBeTruthy();
+    expect(within(items[0]).getByText("requêtes réussies")).toBeTruthy();
+  });
+
+  it("reste lisible avec une seule page servie (singulier)", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: {
+        ...SUMMARY.cards,
+        ai: {
+          ...SUMMARY.cards.ai,
+          top_content: [{ path: "/tarifs", requests: 1, ok: 1, services: ["GPTBot"] }],
+        },
+      },
+    });
+    render(<DashboardPage />);
+    await screen.findByText("GPTBot");
+
+    const contents = card("Contenus consultés par les IA");
+    const items = within(contents).getAllByRole("listitem");
+    expect(items).toHaveLength(1);
+    expect(within(items[0]).getByText("/tarifs")).toBeTruthy();
+    expect(within(items[0]).getByText("requête réussie")).toBeTruthy();
+  });
+});
+
+describe("DashboardPage — sources indisponibles ou non mesurées", () => {
+  it("signale une source tombée sans masquer les autres cartes", async () => {
+    get.mockResolvedValue({
+      ...SUMMARY,
+      cards: { ...SUMMARY.cards, actions: { status: "unavailable" } },
+    });
+    render(<DashboardPage />);
+
+    // Les deux cartes issues de la source `actions` signalent l'indisponibilité.
+    expect(await screen.findAllByText("Indisponible")).toHaveLength(2);
+    // Les cartes IA restent affichées.
     expect(screen.getByText("GPTBot")).toBeTruthy();
   });
 
-  it("laisse la carte IA lisible quand la série Audience tombe", async () => {
+  it("invite à connecter la source quand la période n'a aucune mesure", async () => {
     get.mockResolvedValue({
       ...SUMMARY,
-      cards: {
-        ...SUMMARY.cards,
-        visits: { status: "unavailable" },
-      },
+      period: { ...SUMMARY.period, coverage: "none" },
     });
     render(<DashboardPage />);
 
-    // La courbe n'est plus là, mais la carte IA et ses barres restent affichées.
-    expect(await screen.findByText("GPTBot")).toBeTruthy();
-    expect(screen.getAllByText("requêtes")).toHaveLength(2);
+    // Cartes 1 et 2 : aucune mesure reçue pour cet hôtel.
+    expect(await screen.findAllByText("Source à connecter")).toHaveLength(2);
+  });
+});
+
+describe("DashboardPage — filtres et sélecteur d'hôtel", () => {
+  it("recharge le résumé à chaque changement de période", async () => {
+    get.mockResolvedValue(SUMMARY);
+    render(<DashboardPage />);
+    await screen.findByText("visites mesurées");
+
+    const calls = () => get.mock.calls.map(([url]) => String(url));
+
+    fireEvent.click(screen.getByRole("button", { name: "1 mois" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(calls().some((url) => url.includes("period=1m"))).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "3 mois" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(calls().some((url) => url.includes("period=3m"))).toBe(true);
+  });
+
+  it("laisse un admin choisir l'hôtel et recharge avec le domaine choisi", async () => {
+    auth.isAdmin = true;
+    auth.user = { org_name: "Admin", role: "admin" };
+    get.mockImplementation((url) => {
+      if (String(url).includes("/admin/organizations")) {
+        return Promise.resolve([
+          { id: 1, name: "Hôtel Pilote", domain: "hotel-pilote.pierre-ai.fr" },
+          { id: 2, name: "Hôtel B", domain: "hotel-b.localhost" },
+        ]);
+      }
+      return Promise.resolve(SUMMARY);
+    });
+    render(<DashboardPage />);
+
+    // Le sélecteur est présent et le premier hôtel est chargé par défaut.
+    const select = await screen.findByRole("combobox");
+    await screen.findByText("visites mesurées");
+
+    fireEvent.change(select, { target: { value: "hotel-b.localhost" } });
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(
-      screen.queryByRole("img", { name: /Courbe journalière/ })
-    ).toBeNull();
+      get.mock.calls.some(([url]) => String(url).includes("domain=hotel-b.localhost"))
+    ).toBe(true);
   });
+});
 
-  it("affiche la provenance IA : visites, part et actions Réserver/Appeler", async () => {
-    get.mockResolvedValue({
-      ...SUMMARY,
-      cards: {
-        ...SUMMARY.cards,
-        sources: {
-          status: "ok",
-          total_sessions: 9,
-          channels: [
-            {
-              channel: "ai",
-              label: "Visites issues d'une IA",
-              sessions: 3,
-              share: 0.3333,
-              action_sessions: 2,
-              paid_sessions: 0,
-              actions_by_type: { book: 2, call: 1 },
-            },
-            {
-              channel: "direct",
-              label: "Accès direct ou origine inconnue",
-              sessions: 6,
-              share: 0.6667,
-              action_sessions: 0,
-              paid_sessions: 0,
-            },
-          ],
-        },
-      },
-    });
-    render(<DashboardPage />);
-
-    // Phrase du lot : « N visites issues d'une IA · M avec action ».
-    expect(await screen.findByText(/3 visites issues d'une IA · 2 avec action/)).toBeTruthy();
-    // Part du total, puis le détail des clics « Réserver » / « Appeler ».
-    expect(screen.getByText("33 %")).toBeTruthy();
-    expect(screen.getByText(/Réserver 2 · Appeler 1/)).toBeTruthy();
-  });
-
-  it("affiche « 1 visite issue d'une IA » au singulier", async () => {
-    get.mockResolvedValue({
-      ...SUMMARY,
-      cards: {
-        ...SUMMARY.cards,
-        sources: {
-          status: "ok",
-          total_sessions: 4,
-          channels: [
-            {
-              channel: "ai",
-              label: "Visites issues d'une IA",
-              sessions: 1,
-              share: 0.25,
-              action_sessions: 1,
-              paid_sessions: 0,
-              actions_by_type: { book: 1, call: 1 },
-            },
-            {
-              channel: "direct",
-              label: "Accès direct ou origine inconnue",
-              sessions: 3,
-              share: 0.75,
-              action_sessions: 0,
-              paid_sessions: 0,
-            },
-          ],
-        },
-      },
-    });
-    render(<DashboardPage />);
-
-    expect(await screen.findByText(/1 visite issue d'une IA · 1 avec action/)).toBeTruthy();
-    expect(screen.getByText(/Réserver 1 · Appeler 1/)).toBeTruthy();
-  });
-
-  it("relance une requête après le remontage StrictMode (nettoyage libère la requête)", async () => {
+describe("DashboardPage — remontage StrictMode", () => {
+  it("relance une requête après le remontage (le nettoyage libère la requête)", async () => {
     get.mockResolvedValue(SUMMARY);
     render(
       <StrictMode>
@@ -360,143 +381,16 @@ describe("DashboardPage — rendu du résumé", () => {
     // Montage → démontage → remontage : sans libération **immédiate** de la
     // requête annulée, le remontage croirait une requête encore en vol et
     // resterait bloqué sur les squelettes (aucune donnée affichée).
-    expect(await screen.findByText(/des 9 visites mesurées/)).toBeTruthy();
+    expect(await screen.findByText("visites mesurées")).toBeTruthy();
     expect(screen.getByText("GPTBot")).toBeTruthy();
   });
 });
 
-/** Infobulle unique : la date et **les deux** valeurs exactes, au survol comme au clavier. */
-describe("Courbe — infobulle et zone non mesurée", () => {
-  it("affiche la date et les deux valeurs dans la même infobulle (survol, clavier)", async () => {
-    get.mockResolvedValue(SUMMARY);
-    render(<DashboardPage />);
-    await screen.findByText("GPTBot");
-
-    const hit = screen.getByRole("button", {
-      name: "04 décembre 2026 : 5 visites, 1 avec action",
-    });
-    fireEvent.mouseEnter(hit);
-    let tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText("04 décembre 2026")).toBeTruthy();
-    expect(within(tip).getByText("Visites :")).toBeTruthy();
-    expect(within(tip).getByText("Visites avec action :")).toBeTruthy();
-    expect(within(tip).getByText("5")).toBeTruthy();
-    expect(within(tip).getByText("1")).toBeTruthy();
-
-    fireEvent.mouseLeave(hit);
-    expect(screen.queryByRole("tooltip")).toBeNull();
-
-    // Le focus clavier ouvre la même infobulle.
-    const other = screen.getByRole("button", {
-      name: "05 décembre 2026 : 4 visites, 2 avec action",
-    });
-    fireEvent.focus(other);
-    tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText("05 décembre 2026")).toBeTruthy();
-    expect(within(tip).getByText("4")).toBeTruthy();
-    fireEvent.blur(other);
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
-  it("garde l'infobulle après un toucher malgré un survol synthétisé (mobile)", async () => {
-    get.mockResolvedValue(SUMMARY);
-    render(<DashboardPage />);
-    await screen.findByText("GPTBot");
-
-    const hit = screen.getByRole("button", {
-      name: "04 décembre 2026 : 5 visites, 1 avec action",
-    });
-    // Toucher : la sélection tactile ouvre l'infobulle (date + deux valeurs).
-    fireEvent.touchStart(hit);
-    let tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText("04 décembre 2026")).toBeTruthy();
-    expect(within(tip).getByText("Visites :")).toBeTruthy();
-    expect(within(tip).getByText("Visites avec action :")).toBeTruthy();
-    expect(within(tip).getByText("5")).toBeTruthy();
-    expect(within(tip).getByText("1")).toBeTruthy();
-
-    // Chromium synthétise ensuite la séquence souris complète :
-    // mouseenter → mousedown → **focus** → mouseup → click → mouseleave.
-    // Le focus donné au bouton ne doit **pas** lever la garde tactile, sinon la
-    // sortie de survol qui suit refermerait l'infobulle.
-    fireEvent.mouseEnter(hit);
-    fireEvent.mouseDown(hit);
-    fireEvent.focus(hit);
-    fireEvent.mouseUp(hit);
-    fireEvent.click(hit);
-    fireEvent.mouseLeave(hit);
-    tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText("04 décembre 2026")).toBeTruthy();
-    expect(within(tip).getByText("5")).toBeTruthy();
-    expect(within(tip).getByText("1")).toBeTruthy();
-
-    // Un second toucher sur un autre point déplace l'infobulle.
-    const other = screen.getByRole("button", {
-      name: "05 décembre 2026 : 4 visites, 2 avec action",
-    });
-    fireEvent.touchStart(other);
-    tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText("05 décembre 2026")).toBeTruthy();
-
-    // Un focus **clavier** (sans appui préalable) reprend la main : la sortie de
-    // survol referme alors l'infobulle comme d'habitude.
-    const third = screen.getByRole("button", {
-      name: "04 décembre 2026 : 5 visites, 1 avec action",
-    });
-    fireEvent.focus(third);
-    expect(within(screen.getByRole("tooltip")).getByText("04 décembre 2026")).toBeTruthy();
-    fireEvent.mouseLeave(third);
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
-  it("identifie la zone « avant le début de la mesure » et laisse un jour non mesuré vide", async () => {
-    get.mockResolvedValue(SUMMARY);
-    render(<DashboardPage />);
-    await screen.findByText("GPTBot");
-
-    expect(screen.getByText("Avant le début de la mesure")).toBeTruthy();
-
-    // Un jour sans mesure n'a aucune valeur : l'infobulle le dit explicitement.
-    const hit = screen.getByRole("button", {
-      name: "03 décembre 2026 : non couvert (mesure non démarrée)",
-    });
-    fireEvent.click(hit);
-    const tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText("Non mesuré (avant le début de la mesure)")).toBeTruthy();
-  });
-
-  it("garde les deux marqueurs lisibles quand visites = avec action", async () => {
-    get.mockResolvedValue({
-      ...SUMMARY,
-      cards: {
-        ...SUMMARY.cards,
-        visits: {
-          ...SUMMARY.cards.visits,
-          series: {
-            unit: "visites",
-            totals: { visits: 3, action_visits: 3 },
-            points: [{ day: "2026-12-04", covered: true, visits: 3, action_visits: 3 }],
-          },
-        },
-      },
-    });
-    render(<DashboardPage />);
-    await screen.findByText("GPTBot");
-
-    const hit = screen.getByRole("button", {
-      name: "04 décembre 2026 : 3 visites, 3 avec action",
-    });
-    fireEvent.mouseEnter(hit);
-    const tip = screen.getByRole("tooltip");
-    // Les deux séries portent la même valeur : les deux restent affichées.
-    expect(within(tip).getAllByText("3")).toHaveLength(2);
-  });
-});
-
 /**
- * Mode « Aujourd'hui · en direct » : la courbe passe à l'heure et la page se
- * rafraîchit toutes les 10 s **tant que l'onglet est visible**, sans vider la
- * page (aucun état « chargement » pendant le rafraîchissement silencieux).
+ * Mode « Aujourd'hui · en direct » : la page se rafraîchit toutes les 10 s
+ * **tant que l'onglet est visible**, sans vider la page (aucun état
+ * « chargement » pendant le rafraîchissement silencieux), et une réponse tardive
+ * d'une période abandonnée est écartée.
  */
 const LIVE_SUMMARY = {
   ...SUMMARY,
@@ -506,27 +400,9 @@ const LIVE_SUMMARY = {
     label: "Aujourd'hui",
     start: "2026-12-10T00:00:00Z",
     end: "2026-12-10T08:00:00Z",
-    granularity: "hour",
     live: true,
     coverage: "full",
     compare: false,
-  },
-  cards: {
-    ...SUMMARY.cards,
-    visits: {
-      status: "ok",
-      sessions: 9,
-      top_pages: [{ path: "/chambres", sessions: 3 }],
-      series: {
-        unit: "visites",
-        granularity: "hour",
-        totals: { visits: 9, action_visits: 2 },
-        points: [
-          { hour: "00:00", slot: "2026-12-10T00:00:00+01:00", covered: true, visits: 1, action_visits: 0 },
-          { hour: "08:00", slot: "2026-12-10T08:00:00+01:00", covered: true, visits: 3, action_visits: 2 },
-        ],
-      },
-    },
   },
 };
 
@@ -559,7 +435,9 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
       await Promise.resolve();
     });
     expect(screen.getByText("En direct · actualisation 10 s")).toBeTruthy();
-    expect(screen.getByText(/des 9 visites mesurées/)).toBeTruthy();
+    // Les quatre cartes sont reconstruites depuis la nouvelle période.
+    expect(within(card("Visites avec action")).getByText("9")).toBeTruthy();
+    expect(within(card("Visites avec action")).getByText("22 %")).toBeTruthy();
 
     const before = get.mock.calls.length;
     await act(async () => {
@@ -568,7 +446,7 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
     // Un rafraîchissement a bien été déclenché au bout de 10 s.
     expect(get.mock.calls.length).toBeGreaterThan(before);
     // La requête est encore en vol : la page **conserve** ses données (pas de clignotement).
-    expect(screen.queryByText("visites mesurées")).toBeTruthy();
+    expect(screen.getByText("visites mesurées")).toBeTruthy();
 
     // À réception, la nouvelle donnée remplace l'ancienne sans rechargement.
     await act(async () => {
@@ -576,12 +454,12 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
         ...LIVE_SUMMARY,
         cards: {
           ...LIVE_SUMMARY.cards,
-          visits: { ...LIVE_SUMMARY.cards.visits, sessions: 12 },
+          actions: { ...LIVE_SUMMARY.cards.actions, sessions: 12 },
         },
       });
       await Promise.resolve();
     });
-    expect(screen.getByText("12")).toBeTruthy();
+    expect(within(card("Visites avec action")).getByText("12")).toBeTruthy();
   });
 
   it("n'invalide pas une requête lente et n'empile pas deux requêtes identiques", async () => {
@@ -623,12 +501,12 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
         ...LIVE_SUMMARY,
         cards: {
           ...LIVE_SUMMARY.cards,
-          visits: { ...LIVE_SUMMARY.cards.visits, sessions: 33 },
+          actions: { ...LIVE_SUMMARY.cards.actions, sessions: 33 },
         },
       });
       await Promise.resolve();
     });
-    expect(screen.getByText("33")).toBeTruthy();
+    expect(within(card("Visites avec action")).getByText("33")).toBeTruthy();
   });
 
   it("écarte la réponse tardive d'une période abandonnée", async () => {
@@ -648,7 +526,7 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(await screen.findByText(/des 9 visites mesurées/)).toBeTruthy();
+    expect(await screen.findByText("visites mesurées")).toBeTruthy();
 
     // La réponse « 7 j » arrive après coup : elle ne doit pas écraser l'écran.
     await act(async () => {
@@ -656,7 +534,7 @@ describe("DashboardPage — mode « Aujourd'hui · en direct »", () => {
         ...SUMMARY,
         cards: {
           ...SUMMARY.cards,
-          visits: { ...SUMMARY.cards.visits, sessions: 77 },
+          actions: { ...SUMMARY.cards.actions, sessions: 77 },
         },
       });
       await Promise.resolve();
