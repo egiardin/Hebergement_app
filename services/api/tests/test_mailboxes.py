@@ -267,6 +267,65 @@ def test_create_does_not_grant_read_access(mail_client, admin_user, fake_repo):
     assert all(created_id not in grants for grants in fake_repo.grants.values())
 
 
+# --- Alias de boîte : formats acceptés / refusés ---------------------------
+
+@pytest.mark.parametrize(
+    "local_part, expected",
+    [
+        ("accueil", "accueil@hotel-a.localhost"),
+        ("resa.2026", "resa.2026@hotel-a.localhost"),
+        ("first-last", "first-last@hotel-a.localhost"),
+        ("user_name", "user_name@hotel-a.localhost"),
+        ("a.b.c", "a.b.c@hotel-a.localhost"),
+        ("Accueil", "accueil@hotel-a.localhost"),  # minuscules conservées
+        ("  news  ", "news@hotel-a.localhost"),  # espaces de bord retirés
+        ("a", "a@hotel-a.localhost"),
+        ("x" * 64, f"{'x' * 64}@hotel-a.localhost"),  # 64 caractères : borne haute
+    ],
+)
+def test_create_accepts_valid_alias(mail_client, admin_user, provisioner, local_part, expected):
+    resp = mail_client.post(
+        "/api/admin/organizations/1/mailboxes",
+        json={"local_part": local_part},
+        headers=_header(admin_user),
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["address"] == expected
+    assert provisioner.created.get(expected)
+
+
+@pytest.mark.parametrize(
+    "local_part",
+    [
+        "",  # vide
+        "   ",  # espaces seuls (retirés) → vide
+        "a b",  # espace interne
+        "a@b",  # arobase
+        "a..b",  # points consécutifs
+        ".abc",  # point au début
+        "abc.",  # point à la fin
+        "a.b..c",  # point répété au milieu
+        "a!b",  # caractère hors jeu autorisé
+        "café",  # accent (non ASCII)
+        "x" * 65,  # 65 caractères : au-delà de la borne
+    ],
+)
+def test_create_rejects_invalid_alias_before_quota_or_stalwart(
+    mail_client, admin_user, fake_repo, provisioner, local_part
+):
+    """Alias invalide → **422 avant** toute réservation de quota ou appel Stalwart."""
+    before = fake_repo.count_org_mailboxes(1)
+    resp = mail_client.post(
+        "/api/admin/organizations/1/mailboxes",
+        json={"local_part": local_part},
+        headers=_header(admin_user),
+    )
+    assert resp.status_code == 422, repr(local_part)
+    # Aucune place réservée et aucun compte créé côté Stalwart.
+    assert fake_repo.count_org_mailboxes(1) == before
+    assert provisioner.created == {}
+
+
 # --- « Gérer mon hôtel » : borné au quota ----------------------------------
 
 def test_hotel_admin_blocked_when_quota_reached(mail_client, client_user, fake_repo):

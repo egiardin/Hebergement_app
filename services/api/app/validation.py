@@ -79,3 +79,32 @@ def login_local_error(value: str) -> str | None:
             "soulignés (ex. prenom.nom)."
         )
     return None
+
+
+# Alias (partie locale) d'une boîte mail : minuscules, chiffres, points, tirets et
+# soulignés, **1 à 64 caractères**. Le point sépare des groupes non vides : il est
+# donc interdit au début, à la fin et répété (« a..b » refusé, « a.b » accepté).
+MAILBOX_LOCAL_PATTERN = re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$")
+MAILBOX_LOCAL_MAX_LENGTH = 64
+
+
+def normalize_mailbox_local(value: str) -> str:
+    """Minuscules, sans espaces aux extrémités (le reste est refusé tel quel)."""
+    return (value or "").strip().lower()
+
+
+def mailbox_local_error(value: str) -> str | None:
+    """Contrôle de l'alias avant toute réservation de quota ou appel Stalwart."""
+    local = normalize_mailbox_local(value)
+    if not local:
+        return "Saisis un alias de boîte (ex. contact)."
+    if len(local) > MAILBOX_LOCAL_MAX_LENGTH:
+        return (
+            f"L'alias de boîte ne peut pas dépasser {MAILBOX_LOCAL_MAX_LENGTH} caractères."
+        )
+    if not MAILBOX_LOCAL_PATTERN.match(local):
+        return (
+            "Alias invalide : lettres, chiffres, points, tirets ou soulignés, "
+            "sans espace, sans @, sans point au début, à la fin ou répété."
+        )
+    return None

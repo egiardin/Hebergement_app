@@ -17,28 +17,79 @@ const STATE_LABELS = {
   expired: "Expirée",
 };
 
-/** Vignette de choix (permission ou boîte) : même style que les cases de l'admin. */
+/** Onglets de l'écran, dans l'ordre de la maquette. */
+const TABS = [
+  { key: "members", label: "Collaborateurs" },
+  { key: "invitations", label: "Invitations" },
+  { key: "mailboxes", label: "Boîtes mail" },
+];
+
+/**
+ * Regroupement **d'affichage** des droits : les clés `mail.*` relèvent de la
+ * messagerie, les autres (Dashboard, Analytics, Documents) du suivi et des
+ * documents. Les libellés et l'ordre restent ceux du catalogue renvoyé par le
+ * serveur — cette table ne fait que ranger les mêmes droits en deux familles.
+ */
+const PERMISSION_GROUPS = [
+  { key: "mail", label: "Messagerie" },
+  { key: "tracking", label: "Suivi et documents" },
+];
+
+function permissionGroup(permissionKey) {
+  return String(permissionKey || "").startsWith("mail.") ? "mail" : "tracking";
+}
+
+/**
+ * Droit ou boîte à cocher : le libellé reste **noir**, la sélection est portée
+ * par le fond vert pâle et la bordure. La case précède son libellé.
+ */
 function Choice({ checked, label, onToggle }) {
   return (
     <label
-      className={`flex cursor-pointer items-center gap-2 rounded-input border px-3 py-1.5 text-xs font-bold transition ${
-        checked
-          ? "border-forest bg-soft text-forest-dark"
-          : "border-line bg-white text-muted hover:border-forest"
+      className={`flex cursor-pointer items-center gap-2 rounded-input border px-3 py-1.5 text-xs font-bold text-ink transition ${
+        checked ? "border-forest bg-soft" : "border-line bg-white hover:border-forest"
       }`}
     >
       <input type="checkbox" className="accent-forest" checked={checked} onChange={onToggle} />
-      {label}
+      <span className="min-w-0 break-words">{label}</span>
     </label>
   );
 }
 
+/** Droits du catalogue, rangés sous « Messagerie » et « Suivi et documents ». */
+function PermissionChoices({ catalog, selected, onToggle }) {
+  return (
+    <div className="flex flex-col gap-3">
+      {PERMISSION_GROUPS.map((group) => {
+        const items = (catalog || []).filter(
+          (permission) => permissionGroup(permission.key) === group.key
+        );
+        if (!items.length) return null;
+        return (
+          <div key={group.key}>
+            <span className="pierre-eyebrow text-muted">{group.label}</span>
+            <div className="mt-2 flex flex-col gap-2">
+              {items.map((permission) => (
+                <Choice
+                  key={permission.key}
+                  checked={selected.has(permission.key)}
+                  label={permission.label}
+                  onToggle={() => onToggle(permission.key)}
+                />
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /**
- * « Gérer mon hôtel » — l'admin de l'établissement invite, règle les droits et
- * révoque les accès, **borné à son seul hôtel**. L'admin Pierre (ou une
- * assistance) choisit explicitement l'hôtel à administrer. Le serveur renvoie la
- * vue complète (collaborateurs, invitations, catalogue, journal) : cette page
- * n'est qu'une représentation fidèle de ces droits.
+ * « Gérer mon hôtel » — trois onglets (Collaborateurs, Invitations, Boîtes mail)
+ * sur les **mêmes** données et les **mêmes** appels que la vue serveur. L'admin
+ * de l'établissement invite, règle les droits et révoque les accès, **borné à son
+ * seul hôtel** ; l'admin Pierre (ou une assistance) choisit explicitement l'hôtel.
  */
 export default function HotelPage() {
   const { isAdmin } = useAuth();
@@ -47,6 +98,7 @@ export default function HotelPage() {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [tab, setTab] = useState(TABS[0].key);
 
   const flash = (message) => {
     setNotice(message);
@@ -90,6 +142,11 @@ export default function HotelPage() {
     load();
   };
 
+  const onChanged = (message) => {
+    refresh();
+    if (message) flash(message);
+  };
+
   return (
     <div className="flex h-full flex-col overflow-hidden bg-cream">
       <header className="flex items-center gap-3 border-b border-line bg-white px-6 py-4">
@@ -112,7 +169,7 @@ export default function HotelPage() {
       </header>
 
       <div className="scroll-thin flex-1 overflow-y-auto p-6">
-        <div className="mx-auto flex max-w-4xl flex-col gap-6">
+        <div className="mx-auto flex max-w-4xl flex-col gap-5">
           {error ? (
             <p className="rounded-input border border-status-err-bg bg-status-err-bg px-3 py-2 text-xs font-bold text-status-err">
               {error}
@@ -140,27 +197,57 @@ export default function HotelPage() {
 
           {data ? (
             <>
-              <Members
-                data={data}
-                orgId={isAdmin ? orgId : null}
-                onChanged={(message) => {
-                  refresh();
-                  if (message) flash(message);
-                }}
-                onError={setError}
-              />
-              <MailboxManager
-                key={isAdmin ? `org-${orgId}` : "self"}
-                collectionPath="/hotel/mailboxes"
-                scopeQuery={isAdmin ? `?org_id=${orgId}` : ""}
-                onChanged={(message) => {
-                  refresh();
-                  if (message) flash(message);
-                }}
-                onError={setError}
-              />
-              <Invitations data={data} orgId={isAdmin ? orgId : null} onChanged={refresh} onError={setError} />
-              <Journal events={data.audit} />
+              <div
+                role="tablist"
+                aria-label="Gérer mon hôtel"
+                className="flex flex-wrap gap-2"
+              >
+                {TABS.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === item.key}
+                    onClick={() => setTab(item.key)}
+                    className={`rounded-full px-4 py-2 text-[13px] font-bold tracking-[-0.015em] transition ${
+                      tab === item.key
+                        ? "bg-forest text-white shadow-primary"
+                        : "border border-line bg-white text-ink hover:border-forest"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {tab === "members" ? (
+                <Members
+                  data={data}
+                  orgId={isAdmin ? orgId : null}
+                  onChanged={onChanged}
+                  onError={setError}
+                />
+              ) : null}
+
+              {tab === "invitations" ? (
+                <Invitations
+                  data={data}
+                  orgId={isAdmin ? orgId : null}
+                  onChanged={refresh}
+                  onError={setError}
+                />
+              ) : null}
+
+              {tab === "mailboxes" ? (
+                <MailboxManager
+                  key={isAdmin ? `org-${orgId}` : "self"}
+                  collectionPath="/hotel/mailboxes"
+                  scopeQuery={isAdmin ? `?org_id=${orgId}` : ""}
+                  hideDescription
+                  onChanged={onChanged}
+                  onError={setError}
+                />
+              ) : null}
             </>
           ) : null}
         </div>
@@ -169,36 +256,68 @@ export default function HotelPage() {
   );
 }
 
+/** Compte administrateur de l'hôtel : une carte compacte, sans phrase de rôle. */
+function AdminCard({ member, isSelf }) {
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-input border border-line bg-cream px-3 py-3">
+      <span className="flex h-9 w-9 items-center justify-center rounded-full bg-soft text-forest-dark">
+        <Icon.User size={18} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-bold text-ink">{member.full_name || member.email}</p>
+        <p className="truncate text-xs text-muted">{member.email}</p>
+      </div>
+      <span className="rounded-full border border-line bg-white px-2.5 py-1 text-[11px] font-bold text-ink">
+        Administrateur
+      </span>
+      {isSelf ? (
+        <span className="rounded-full border border-line px-2.5 py-1 text-[11px] font-bold text-muted">
+          Toi
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function Members({ data, orgId, onChanged, onError }) {
   const mailboxes = data.mailboxes || [];
+  const admins = data.members.filter((member) => member.org_role === "admin");
+  const collaborators = data.members.filter((member) => member.org_role !== "admin");
+
   return (
     <section className={CARD}>
-      <h2 className="text-sm font-extrabold text-ink">Collaborateurs</h2>
-      <p className="mt-1 text-xs text-muted">
-        Le rôle d'administration de l'hôtel se distingue des droits de lecture et de
-        consultation des boîtes : il est désigné par l'administration Pierre.
-      </p>
-      {!mailboxes.length ? (
-        <p className="mt-3 rounded-input border border-line bg-cream px-3 py-2 text-xs font-bold text-muted">
-          Aucune boîte attribuée : cet hôtel n'a encore aucune adresse à confier.
-        </p>
-      ) : null}
-      <div className="mt-4 flex flex-col divide-y divide-line">
-        {data.members.map((member) => (
-          <MemberRow
-            key={member.id}
-            member={member}
-            mailboxes={mailboxes}
-            catalog={data.catalog}
-            isSelf={member.id === data.actor.id}
-            orgId={orgId}
-            onChanged={onChanged}
-            onError={onError}
-          />
-        ))}
-        {!data.members.length ? (
-          <p className="py-3 text-xs text-muted">Aucun collaborateur pour le moment.</p>
+      <div className="flex flex-col gap-4">
+        {admins.length ? (
+          <div className="flex flex-col gap-3">
+            {admins.map((admin) => (
+              <AdminCard key={admin.id} member={admin} isSelf={admin.id === data.actor.id} />
+            ))}
+          </div>
         ) : null}
+
+        {!mailboxes.length ? (
+          <p className="rounded-input border border-line bg-cream px-3 py-2 text-xs font-bold text-muted">
+            Aucune boîte attribuée : cet hôtel n'a encore aucune adresse à confier.
+          </p>
+        ) : null}
+
+        <div className="flex flex-col divide-y divide-line">
+          {collaborators.map((member) => (
+            <MemberRow
+              key={member.id}
+              member={member}
+              mailboxes={mailboxes}
+              catalog={data.catalog}
+              isSelf={member.id === data.actor.id}
+              orgId={orgId}
+              onChanged={onChanged}
+              onError={onError}
+            />
+          ))}
+          {!collaborators.length ? (
+            <p className="py-3 text-xs text-muted">Aucun collaborateur pour le moment.</p>
+          ) : null}
+        </div>
       </div>
     </section>
   );
@@ -214,7 +333,6 @@ function MemberRow({ member, mailboxes, catalog, isSelf, orgId, onChanged, onErr
     setBoxes(new Set(member.mailbox_ids));
   }, [member.id, member.permissions, member.mailbox_ids]);
 
-  const isHotelAdmin = member.org_role === "admin";
   const disabled = member.status === "disabled";
 
   // Admin Pierre : l'hôtel administré n'est pas déduit de sa session, il est
@@ -276,11 +394,6 @@ function MemberRow({ member, mailboxes, catalog, isSelf, orgId, onChanged, onErr
           <p className="truncate text-sm font-bold text-ink">{member.full_name || member.email}</p>
           <p className="truncate text-xs text-muted">{member.email}</p>
         </div>
-        {isHotelAdmin ? (
-          <span className="rounded-full bg-soft px-2.5 py-1 text-[11px] font-bold text-forest-dark">
-            Admin d'hôtel
-          </span>
-        ) : null}
         {isSelf ? (
           <span className="rounded-full border border-line px-2.5 py-1 text-[11px] font-bold text-muted">
             Toi
@@ -300,52 +413,53 @@ function MemberRow({ member, mailboxes, catalog, isSelf, orgId, onChanged, onErr
         ) : null}
       </div>
 
-      {isHotelAdmin ? (
-        <p className="text-xs text-muted">
-          Les droits d'un administrateur d'hôtel relèvent de l'administration Pierre.
-        </p>
-      ) : (
-        <>
-          <div>
+      <div className="grid gap-5 sm:grid-cols-2">
+        <div>
+          <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-ink">Droits</span>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {catalog.map((permission) => (
-                <Choice
-                  key={permission.key}
-                  checked={permissions.has(permission.key)}
-                  label={permission.label}
-                  onToggle={() => togglePermission(permission.key)}
-                />
-              ))}
-            </div>
+            <span className="text-[11px] font-bold text-muted">
+              {permissions.size}/{catalog.length}
+            </span>
           </div>
+          <div className="mt-2">
+            <PermissionChoices
+              catalog={catalog}
+              selected={permissions}
+              onToggle={togglePermission}
+            />
+          </div>
+        </div>
 
-          <div>
+        <div>
+          <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-ink">Boîtes attribuées</span>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {mailboxes.map((box) => (
-                <Choice
-                  key={box.id}
-                  checked={boxes.has(box.id)}
-                  label={box.address}
-                  onToggle={() => toggleBox(box.id)}
-                />
-              ))}
-            </div>
-            {!boxes.size ? (
-              <p className="mt-2 text-xs font-bold text-muted">Aucune boîte attribuée.</p>
-            ) : null}
+            <span className="text-[11px] font-bold text-muted">
+              {boxes.size}/{mailboxes.length}
+            </span>
           </div>
-        </>
-      )}
+          <div className="mt-2 flex flex-col gap-2">
+            {mailboxes.map((box) => (
+              <Choice
+                key={box.id}
+                checked={boxes.has(box.id)}
+                label={box.address}
+                onToggle={() => toggleBox(box.id)}
+              />
+            ))}
+          </div>
+          {!boxes.size ? (
+            <p className="mt-2 text-xs font-bold text-muted">Aucune boîte attribuée.</p>
+          ) : null}
+        </div>
+      </div>
 
-      {!isSelf && !isHotelAdmin ? (
-        <div className="flex flex-wrap gap-2">
-          <Button variant="ghost" onClick={save} disabled={busy || disabled}>
-            {busy ? "…" : "Enregistrer les droits"}
-          </Button>
+      {!isSelf ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <Button variant="quiet" onClick={toggleStatus} disabled={busy}>
             {disabled ? "Réactiver l'accès" : "Révoquer l'accès"}
+          </Button>
+          <Button onClick={save} disabled={busy || disabled}>
+            {busy ? "…" : "Enregistrer les droits"}
           </Button>
         </div>
       ) : null}
@@ -401,7 +515,6 @@ function emptyForm() {
     last_name: "",
     personal_email: "",
     login_local_part: "",
-    create_mailbox: false,
     email: "",
     full_name: "",
     duration_days: "",
@@ -411,22 +524,47 @@ function emptyForm() {
   };
 }
 
-/** Choix du type d'invitation : salarié de l'hôtel ou collaborateur externe. */
-function KindOption({ active, label, description, onClick }) {
+/**
+ * Choix du type d'invitation : un **bouton radio** aligné à gauche de son
+ * libellé, libellé **noir** même sélectionné — la sélection est portée par le
+ * fond vert pâle, la bordure et le bouton radio.
+ */
+function KindChoice({ checked, label, onSelect }) {
   return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={`flex flex-1 flex-col items-start gap-0.5 rounded-input border px-3 py-2 text-left transition ${
-        active ? "border-forest bg-soft" : "border-line bg-white hover:border-forest"
+    <label
+      className={`flex flex-1 cursor-pointer items-center gap-3 rounded-input border px-4 py-3 transition ${
+        checked ? "border-forest bg-soft" : "border-line bg-white hover:border-forest"
       }`}
     >
-      <span className={`text-xs font-bold ${active ? "text-forest-dark" : "text-ink"}`}>
-        {label}
-      </span>
-      <span className="text-[11px] text-muted">{description}</span>
-    </button>
+      <input
+        type="radio"
+        name="invite-kind"
+        className="accent-forest"
+        checked={checked}
+        onChange={onSelect}
+      />
+      <span className="text-sm font-bold text-ink">{label}</span>
+    </label>
+  );
+}
+
+/** Section repliable (« Droits », « Boîtes attribuées ») avec son compteur. */
+function Collapsible({ title, count, children }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-input border border-line bg-white">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full items-center gap-2 px-3 py-3 text-left"
+      >
+        <Icon.Chevron size={16} className={open ? "rotate-180 transition" : "transition"} />
+        <span className="text-xs font-bold text-ink">{title}</span>
+        <span className="ml-auto text-xs font-bold text-muted">{count}</span>
+      </button>
+      {open ? <div className="border-t border-line px-3 py-3">{children}</div> : null}
+    </div>
   );
 }
 
@@ -437,7 +575,6 @@ function Invitations({ data, orgId, onChanged, onError }) {
   const [form, setForm] = useState(emptyForm);
   const [busy, setBusy] = useState(false);
   const [delivery, setDelivery] = useState(null);
-  const [previewNote, setPreviewNote] = useState("");
 
   const update = (field, value) => setForm((current) => ({ ...current, [field]: value }));
   const toggle = (field, value) =>
@@ -451,47 +588,7 @@ function Invitations({ data, orgId, onChanged, onError }) {
   const selectKind = (value) => {
     if (value === kind) return;
     setKind(value);
-    setPreviewNote("");
     setDelivery(null);
-  };
-
-  // Aperçu **local** (immédiat) : ce que l'on s'apprête à envoyer et le login de
-  // connexion. Le serveur reste la référence et affine l'aperçu (homonymes).
-  const staffLocal = (
-    form.login_local_part.trim() || derivedLoginLocal(form.first_name, form.last_name)
-  ).toLowerCase();
-  const recipient = (kind === "staff" ? form.personal_email : form.email).trim().toLowerCase();
-  const login =
-    kind === "staff" ? (staffLocal && domain ? `${staffLocal}@${domain}` : "") : recipient;
-
-  const verify = async () => {
-    setPreviewNote("");
-    try {
-      const query = orgId ? `?org_id=${orgId}` : "";
-      const body =
-        kind === "staff"
-          ? {
-              kind,
-              email: form.personal_email.trim(),
-              first_name: form.first_name.trim(),
-              last_name: form.last_name.trim(),
-              login_local_part: form.login_local_part.trim(),
-            }
-          : { kind, email: form.email.trim() };
-      const result = await api.post(`/hotel/invitations/preview${query}`, body);
-      // Le login résolu côté serveur (domaine, accents, homonymes) devient la
-      // partie locale éditable : l'admin peut encore la corriger avant l'envoi.
-      if (kind === "staff" && result?.login_local_part) {
-        update("login_local_part", result.login_local_part);
-      }
-      setPreviewNote(
-        result?.adjusted
-          ? "Login ajusté côté serveur pour éviter un doublon."
-          : "Adresse et login vérifiés."
-      );
-    } catch (failure) {
-      setPreviewNote(failure?.detail || "Vérification impossible.");
-    }
   };
 
   const submit = async (event) => {
@@ -521,7 +618,9 @@ function Invitations({ data, orgId, onChanged, onError }) {
               first_name: form.first_name.trim(),
               last_name: form.last_name.trim(),
               login_local_part: form.login_local_part.trim(),
-              create_mailbox: form.create_mailbox,
+              // Aucune boîte n'est créée à l'activation : l'écran n'expose plus
+              // cette option, l'invitation suit le parcours existant sans boîte.
+              create_mailbox: false,
               permissions: [...form.permissions].sort(),
               mailbox_ids: [...form.mailbox_ids].sort((a, b) => a - b),
             }
@@ -538,7 +637,6 @@ function Invitations({ data, orgId, onChanged, onError }) {
       // Un échec d'envoi n'annule pas l'invitation : l'état est affiché fidèlement
       // et une relance reste possible sur la même invitation.
       setDelivery(created.delivery);
-      setPreviewNote("");
       setForm(emptyForm());
       onChanged();
     } catch (failure) {
@@ -565,212 +663,172 @@ function Invitations({ data, orgId, onChanged, onError }) {
 
   return (
     <section className={CARD}>
-      <h2 className="text-sm font-extrabold text-ink">Invitations</h2>
-      <p className="mt-1 text-xs text-muted">
-        Une invitation lie une personne à son hôtel et à ses droits. Un seul parcours
-        d'activation, par e-mail : le lien est à usage unique et expire. La durée de
-        validité du lien est indépendante de la durée d'accès d'un externe.
-      </p>
-
-      <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-        <KindOption
-          active={kind === "staff"}
-          label="Salarié de l'hôtel"
-          description="Login professionnel proposé, invitation reçue sur son adresse personnelle."
-          onClick={() => selectKind("staff")}
-        />
-        <KindOption
-          active={kind === "external"}
-          label="Collaborateur externe"
-          description="Son adresse sert de destination et de login, sans boîte mail."
-          onClick={() => selectKind("external")}
-        />
-      </div>
-
-      <form className="mt-4 flex flex-col gap-4" onSubmit={submit}>
-        {kind === "staff" ? (
-          <>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-bold text-ink">Prénom</span>
-                <input
-                  required
-                  value={form.first_name}
-                  onChange={(event) => update("first_name", event.target.value)}
-                  className={INPUT}
-                  placeholder="Camille"
+      <form className="flex flex-col gap-5" onSubmit={submit}>
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="flex flex-col gap-4">
+            <div>
+              <span className="pierre-eyebrow text-muted">Personne à inviter</span>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                <KindChoice
+                  checked={kind === "staff"}
+                  label="Salarié"
+                  onSelect={() => selectKind("staff")}
                 />
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-bold text-ink">Nom</span>
-                <input
-                  required
-                  value={form.last_name}
-                  onChange={(event) => update("last_name", event.target.value)}
-                  className={INPUT}
-                  placeholder="Dupont"
+                <KindChoice
+                  checked={kind === "external"}
+                  label="Collaborateur externe"
+                  onSelect={() => selectKind("external")}
                 />
-              </label>
-            </div>
-
-            <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-bold text-ink">Adresse e-mail personnelle</span>
-              <input
-                required
-                type="email"
-                value={form.personal_email}
-                onChange={(event) => update("personal_email", event.target.value)}
-                className={INPUT}
-                placeholder="camille.dupont@gmail.com"
-              />
-              <span className="text-[11px] text-muted">
-                L'invitation part uniquement vers cette adresse ; le mail rappelle le login
-                professionnel.
-              </span>
-            </label>
-
-            <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-bold text-ink">Login professionnel</span>
-              <div className="flex items-center gap-2">
-                <input
-                  value={form.login_local_part}
-                  onChange={(event) => update("login_local_part", event.target.value)}
-                  className={`${INPUT} flex-1`}
-                  placeholder={derivedLoginLocal(form.first_name, form.last_name) || "prenom.nom"}
-                />
-                <span className="text-sm font-bold text-muted">@{domain}</span>
               </div>
-              <span className="text-[11px] text-muted">
-                Le domaine est résolu côté serveur. Corrige la partie avant le @ en cas de doublon.
-              </span>
-            </label>
-
-            <label className="flex items-center gap-2 text-xs font-bold text-ink">
-              <input
-                type="checkbox"
-                className="accent-forest"
-                checked={form.create_mailbox}
-                onChange={(event) => update("create_mailbox", event.target.checked)}
-              />
-              Créer aussi une boîte mail @{domain} (comptée dans le quota de l'hôtel)
-            </label>
-          </>
-        ) : (
-          <>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-bold text-ink">Adresse e-mail</span>
-                <input
-                  required
-                  type="email"
-                  value={form.email}
-                  onChange={(event) => update("email", event.target.value)}
-                  className={INPUT}
-                  placeholder="collaborateur@exemple.com"
-                />
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-bold text-ink">Nom complet</span>
-                <input
-                  value={form.full_name}
-                  onChange={(event) => update("full_name", event.target.value)}
-                  className={INPUT}
-                  placeholder="Luca"
-                />
-              </label>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-bold text-ink">Durée d'accès (jours)</span>
-                <input
-                  type="number"
-                  min="0"
-                  max={MAX_DURATION_DAYS}
-                  value={form.duration_days}
-                  onChange={(event) => update("duration_days", event.target.value)}
-                  className={INPUT}
-                  placeholder="0"
-                />
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-bold text-ink">Durée d'accès (mois calendaires)</span>
-                <input
-                  type="number"
-                  min="0"
-                  max="24"
-                  value={form.duration_months}
-                  onChange={(event) => update("duration_months", event.target.value)}
-                  className={INPUT}
-                  placeholder="0"
-                />
-              </label>
-            </div>
-            <p className="text-[11px] text-muted">
-              Indique une durée positive (jours et/ou mois), dans la limite de 2 ans
-              ({MAX_DURATION_DAYS} jours, mois comptés 30 jours). Elle commence à l'activation du
-              compte et l'accès est refusé à l'échéance, y compris pour une session déjà ouverte.
-            </p>
-          </>
-        )}
+            {kind === "staff" ? (
+              <>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-ink">Prénom</span>
+                    <input
+                      required
+                      value={form.first_name}
+                      onChange={(event) => update("first_name", event.target.value)}
+                      className={INPUT}
+                      placeholder="Camille"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-ink">Nom</span>
+                    <input
+                      required
+                      value={form.last_name}
+                      onChange={(event) => update("last_name", event.target.value)}
+                      className={INPUT}
+                      placeholder="Dupont"
+                    />
+                  </label>
+                </div>
 
-        <div>
-          <span className="text-xs font-bold text-ink">Droits à l'activation</span>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {data.catalog.map((permission) => (
-              <Choice
-                key={permission.key}
-                checked={form.permissions.has(permission.key)}
-                label={permission.label}
-                onToggle={() => toggle("permissions", permission.key)}
-              />
-            ))}
-          </div>
-        </div>
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-bold text-ink">
+                    Adresse e-mail pour recevoir l'invitation
+                  </span>
+                  <input
+                    required
+                    type="email"
+                    value={form.personal_email}
+                    onChange={(event) => update("personal_email", event.target.value)}
+                    className={INPUT}
+                    placeholder="camille.dupont@gmail.com"
+                  />
+                </label>
 
-        <div>
-          <span className="text-xs font-bold text-ink">Boîtes attribuées</span>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {mailboxes.length ? (
-              mailboxes.map((box) => (
-                <Choice
-                  key={box.id}
-                  checked={form.mailbox_ids.has(box.id)}
-                  label={box.address}
-                  onToggle={() => toggle("mailbox_ids", box.id)}
-                />
-              ))
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-bold text-ink">
+                    Identifiant de connexion à Workspace
+                  </span>
+                  <span className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={form.login_local_part}
+                      onChange={(event) => update("login_local_part", event.target.value)}
+                      className={`${INPUT} flex-1`}
+                      placeholder={derivedLoginLocal(form.first_name, form.last_name) || "prenom.nom"}
+                    />
+                    <span className="text-sm font-bold text-muted">@{domain}</span>
+                  </span>
+                  <span className="text-[11px] text-muted">Le domaine est résolu côté serveur.</span>
+                </label>
+              </>
             ) : (
-              <p className="text-xs font-bold text-muted">Aucune boîte attribuée.</p>
+              <>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-ink">Adresse e-mail</span>
+                    <input
+                      required
+                      type="email"
+                      value={form.email}
+                      onChange={(event) => update("email", event.target.value)}
+                      className={INPUT}
+                      placeholder="collaborateur@exemple.com"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-ink">Nom complet</span>
+                    <input
+                      value={form.full_name}
+                      onChange={(event) => update("full_name", event.target.value)}
+                      className={INPUT}
+                      placeholder="Luca"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-ink">Durée d'accès (jours)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max={MAX_DURATION_DAYS}
+                      value={form.duration_days}
+                      onChange={(event) => update("duration_days", event.target.value)}
+                      className={INPUT}
+                      placeholder="0"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-ink">
+                      Durée d'accès (mois calendaires)
+                    </span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="24"
+                      value={form.duration_months}
+                      onChange={(event) => update("duration_months", event.target.value)}
+                      className={INPUT}
+                      placeholder="0"
+                    />
+                  </label>
+                </div>
+                <p className="text-[11px] text-muted">
+                  Indique une durée positive (jours et/ou mois), dans la limite de 2 ans
+                  ({MAX_DURATION_DAYS} jours, mois comptés 30 jours). Elle commence à l'activation
+                  du compte et l'accès est refusé à l'échéance, y compris pour une session déjà
+                  ouverte.
+                </p>
+              </>
             )}
           </div>
+
+          <div className="flex flex-col gap-3">
+            <span className="pierre-eyebrow text-muted">Accès à l'activation</span>
+            <Collapsible title="Droits" count={form.permissions.size}>
+              <PermissionChoices
+                catalog={data.catalog}
+                selected={form.permissions}
+                onToggle={(key) => toggle("permissions", key)}
+              />
+            </Collapsible>
+            <Collapsible title="Boîtes attribuées" count={form.mailbox_ids.size}>
+              {mailboxes.length ? (
+                <div className="flex flex-col gap-2">
+                  {mailboxes.map((box) => (
+                    <Choice
+                      key={box.id}
+                      checked={form.mailbox_ids.has(box.id)}
+                      label={box.address}
+                      onToggle={() => toggle("mailbox_ids", box.id)}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs font-bold text-muted">Aucune boîte attribuée.</p>
+              )}
+            </Collapsible>
+          </div>
         </div>
 
-        <div className="flex flex-col gap-1 rounded-input border border-line bg-cream px-3 py-3 text-xs">
-          <p className="text-ink">
-            Le message part vers :{" "}
-            <span className="font-bold">{recipient || "—"}</span>
-          </p>
-          <p className="text-ink">
-            Connexion avec : <span className="font-bold">{login || "—"}</span>
-          </p>
-          {kind === "external" ? (
-            <p className="text-muted">
-              Destination et login sont la même adresse ; l'invitation ne crée aucune boîte mail.
-            </p>
-          ) : null}
-          {previewNote ? <p className="font-bold text-muted">{previewNote}</p> : null}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <Button type="submit" disabled={busy}>
-            {busy ? "Envoi…" : "Envoyer l'invitation"}
-          </Button>
-          {kind === "staff" ? (
-            <Button type="button" variant="ghost" onClick={verify} disabled={busy}>
-              Vérifier l'adresse et le login
-            </Button>
-          ) : null}
+        <div className="flex flex-wrap items-center justify-end gap-3">
           {delivery ? (
             <span
               className={`text-xs font-bold ${
@@ -782,6 +840,9 @@ function Invitations({ data, orgId, onChanged, onError }) {
                 : `Invitation ${delivery.status === "sent" ? "envoyée" : "déposée dans la boîte de capture"}.`}
             </span>
           ) : null}
+          <Button type="submit" disabled={busy}>
+            {busy ? "Envoi…" : "Envoyer l'invitation"}
+          </Button>
         </div>
       </form>
 
@@ -803,9 +864,7 @@ function Invitations({ data, orgId, onChanged, onError }) {
                     : `Login ${inviteLogin}`}
                 </p>
                 {!isStaff && duration ? (
-                  <p className="truncate text-xs text-muted">
-                    Durée à l'activation : {duration}
-                  </p>
+                  <p className="truncate text-xs text-muted">Durée à l'activation : {duration}</p>
                 ) : null}
               </div>
               <span className="rounded-full border border-line px-2.5 py-1 text-[11px] font-bold text-muted">
@@ -813,7 +872,11 @@ function Invitations({ data, orgId, onChanged, onError }) {
               </span>
               {invitation.state === "pending" ? (
                 <>
-                  <Button variant="ghost" onClick={() => act(invitation, "resend")} disabled={busy}>
+                  <Button
+                    variant="ghost"
+                    onClick={() => act(invitation, "resend")}
+                    disabled={busy}
+                  >
                     Relancer
                   </Button>
                   <Button variant="quiet" onClick={() => act(invitation, "revoke")} disabled={busy}>
@@ -827,26 +890,6 @@ function Invitations({ data, orgId, onChanged, onError }) {
         {!(data.invitations || []).length ? (
           <p className="py-3 text-xs text-muted">Aucune invitation en cours.</p>
         ) : null}
-      </div>
-    </section>
-  );
-}
-
-function Journal({ events }) {
-  if (!events || !events.length) return null;
-  return (
-    <section className={CARD}>
-      <h2 className="text-sm font-extrabold text-ink">Journal des accès</h2>
-      <div className="mt-3 flex flex-col divide-y divide-line">
-        {events.map((event) => (
-          <div key={event.id} className="flex flex-wrap items-center gap-2 py-2 text-xs">
-            <span className="font-bold text-ink">{event.action}</span>
-            <span className="text-muted">{event.actor_email || "—"}</span>
-            <span className="ml-auto text-muted">
-              {event.created_at ? new Date(event.created_at).toLocaleString("fr-FR") : ""}
-            </span>
-          </div>
-        ))}
       </div>
     </section>
   );
