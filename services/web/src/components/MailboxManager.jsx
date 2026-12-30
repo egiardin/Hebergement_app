@@ -48,6 +48,30 @@ const DELETE_WARNING =
   "rattachements sont définitivement perdus. Les personnes qui y avaient accès ne " +
   "la voient plus. Cette action est irréversible.";
 
+/**
+ * Alias de boîte (partie locale) : 1 à 64 caractères parmi lettres, chiffres,
+ * points, tirets et soulignés. Le point sépare des groupes non vides — interdit
+ * au début, à la fin et répété. Contrôle **local**, aligné sur le serveur : il
+ * évite un aller-retour et n'est jamais la source de vérité.
+ */
+const MAILBOX_LOCAL_PATTERN = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/;
+const MAILBOX_LOCAL_MAX_LENGTH = 64;
+
+function mailboxLocalProblem(value) {
+  const local = (value || "").trim().toLowerCase();
+  if (!local) return "Saisis un alias de boîte (ex. contact).";
+  if (local.length > MAILBOX_LOCAL_MAX_LENGTH) {
+    return `L'alias de boîte ne peut pas dépasser ${MAILBOX_LOCAL_MAX_LENGTH} caractères.`;
+  }
+  if (!MAILBOX_LOCAL_PATTERN.test(local)) {
+    return (
+      "Alias invalide : lettres, chiffres, points, tirets ou soulignés, sans " +
+      "espace, sans @, sans point au début, à la fin ou répété."
+    );
+  }
+  return "";
+}
+
 function StateBadge({ state }) {
   const value = state || "active";
   return (
@@ -87,6 +111,7 @@ export default function MailboxManager({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ local_part: "", display_name: "" });
+  const [aliasError, setAliasError] = useState("");
   const [quotaInput, setQuotaInput] = useState("");
   const [pendingDelete, setPendingDelete] = useState(null);
 
@@ -137,6 +162,12 @@ export default function MailboxManager({
 
   const create = async (event) => {
     event.preventDefault();
+    // Contrôle **local** de l'alias : un refus lisible vaut mieux qu'un
+    // aller-retour, et rien n'est envoyé (aucune réservation de quota, aucun
+    // appel Stalwart) tant que l'alias est invalide.
+    const problem = mailboxLocalProblem(form.local_part);
+    setAliasError(problem);
+    if (problem) return;
     setBusy(true);
     callbacks.current.onError?.("");
     try {
@@ -260,14 +291,23 @@ export default function MailboxManager({
                 <input
                   required
                   value={form.local_part}
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, local_part: event.target.value }))
+                  onChange={(event) => {
+                    setAliasError("");
+                    setForm((current) => ({ ...current, local_part: event.target.value }));
+                  }}
+                  aria-invalid={aliasError ? "true" : undefined}
+                  className={
+                    aliasError
+                      ? `${INPUT} border-status-err focus:border-status-err focus:ring-status-err-bg`
+                      : INPUT
                   }
-                  className={INPUT}
                   placeholder="contact"
                 />
                 {domain ? <span className="text-sm font-bold text-muted">@{domain}</span> : null}
               </span>
+              {aliasError ? (
+                <span className="text-[11px] font-bold text-status-err">{aliasError}</span>
+              ) : null}
             </label>
             <label className="flex flex-col gap-1.5">
               <span className="text-xs font-bold text-ink">Nom affiché</span>

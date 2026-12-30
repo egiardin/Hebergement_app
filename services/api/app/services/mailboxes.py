@@ -232,13 +232,15 @@ def resolve_address(domain: str, local_part: str) -> str:
 
     Le domaine autorisé vient de l'**organisation** (jamais du formulaire) : un
     client ne peut donc pas déclarer un domaine hors périmètre. La partie locale
-    est normalisée en minuscules et refusée si elle contient un `@` ou un espace.
+    est normalisée (minuscules, espaces de bord retirés) puis **validée avant
+    toute réservation de quota ou appel Stalwart** : 1 à 64 caractères parmi
+    lettres, chiffres, points, tirets et soulignés ; un `@`, un espace interne,
+    un autre caractère ou un point au début, à la fin ou répété sont refusés.
     """
-    local = (local_part or "").strip().lower()
-    if not local or "@" in local or any(character.isspace() for character in local):
-        raise MailboxError(
-            422, "Saisis uniquement la partie avant l'arobase (ex. contact)."
-        )
+    local = validation.normalize_mailbox_local(local_part)
+    problem = validation.mailbox_local_error(local)
+    if problem:
+        raise MailboxError(422, problem)
     address = f"{local}@{domain}"
     if validation.email_error(address):
         raise MailboxError(422, "L'adresse de boîte est invalide.")

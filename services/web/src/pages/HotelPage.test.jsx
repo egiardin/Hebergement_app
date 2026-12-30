@@ -297,6 +297,43 @@ describe("HotelPage — gestion des boîtes mail", () => {
     );
   });
 
+  it("refuse un alias invalide sous le champ sans appeler le serveur", async () => {
+    mockHotel();
+
+    render(<HotelPage />);
+    await openTab("Boîtes mail");
+
+    // Points consécutifs : refusé localement, avant tout envoi.
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "resa..2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    expect(await screen.findByText(/Alias invalide/)).toBeTruthy();
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it("accepte un alias valide (minuscules, points, chiffres) et l'envoie au serveur", async () => {
+    mockHotel();
+    apiMock.post.mockResolvedValue({ id: 3, address: "resa.2026@hotel-a.localhost" });
+
+    render(<HotelPage />);
+    await openTab("Boîtes mail");
+
+    fireEvent.change(await screen.findByPlaceholderText("contact"), {
+      target: { value: "resa.2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Créer la boîte/ }));
+
+    await waitFor(() =>
+      expect(apiMock.post).toHaveBeenCalledWith("/hotel/mailboxes", {
+        local_part: "resa.2026",
+        display_name: "",
+      })
+    );
+    expect(screen.queryByText(/Alias invalide/)).toBeNull();
+  });
+
   it("affiche un refus de quota (409) lisible sans toucher aux boîtes existantes", async () => {
     mockHotel();
     apiMock.post.mockRejectedValue({
