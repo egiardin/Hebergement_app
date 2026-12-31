@@ -270,11 +270,23 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
   l'application publique ; `INVITE_MAIL_MODE=smtp` active l'**envoi réel** (au lieu
   de la boîte de capture `outbox` de développement) via le **relais SMTP sortant de
   Stalwart** : `SMTP_HOST=stalwart`, `SMTP_PORT=587`, `SMTP_STARTTLS=true`,
-  `SMTP_FROM=invitations@hotel-pilote.pierre-ai.fr`, `SMTP_USER` /
-  `SMTP_PASSWORD` **requis**. Le relais écoute sur **587 (submission + STARTTLS)**
+  `SMTP_FROM=invitations@pierre-ai.fr` (expéditeur **historique** des hôtels **non
+  activés**), `SMTP_USER` / `SMTP_PASSWORD` **requis** — l'adresse du **pilote**
+  `invitations@hotel-pilote.pierre-ai.fr` provient d'`INVITE_SENDER_DOMAINS`
+  (voir ci-dessous et §7.7). Le relais écoute sur **587 (submission + STARTTLS)**
   à l'intérieur du réseau Compose : **aucun port 587 n'est publié sur l'hôte**.
   L'écouteur 587 est **créé par le provisionnement du pilote** (§1) — Stalwart ne
   l'ouvre pas par défaut — puis activé par un **redémarrage** de Stalwart.
+- **Expéditeur d'invitation par hôtel — résolu côté serveur.** `INVITE_SENDER_DOMAINS`
+  (CSV, vide par défaut) liste les domaines des hôtels **explicitement activés** :
+  eux seuls envoient sous **leur** adresse
+  `<INVITE_SENDER_LOCAL_PART>@<domaine>` (`INVITE_SENDER_LOCAL_PART` défaut
+  `invitations` → `invitations@hotel-pilote.pierre-ai.fr`). **Tout autre hôtel**
+  garde l'expéditeur **historique** (`SMTP_FROM`, défaut `invitations@pierre-ai.fr`) :
+  une invitation de l'hôtel A n'est **jamais** émise sous l'identité d'un autre. Le
+  choix est appliqué au **premier admin**, aux **invitations d'équipe** et aux
+  **relances**, **entièrement côté serveur** (aucun champ d'expéditeur dans l'API).
+  Voir §7.7.
 - Caddy obtient et **renouvelle automatiquement** les certificats Let's Encrypt
   dès que le DNS public pointe vers la machine et que 80/443 sont joignables.
 
@@ -1290,3 +1302,64 @@ le prestataire (From/Return-Path à faire whitelister).
 >   `/messagerie`, `/invitation/<jeton>` après connexion) — le clic mesuré a été
 >   validé localement (§1) ; le pilotage navigateur reste manuel (aucun outil
 >   d'automatisation navigateur dans le projet).
+
+### 7.7 Brevo SMTP — variables VM et recette Gmail/Outlook
+
+Brevo est **sélectionnable par configuration SMTP** : le relais sortant (§7.4) est
+un prestataire SMTP `587` **STARTTLS** dont le **certificat et le nom** sont
+**validés** (`ssl.create_default_context`), et l'**expéditeur des invitations** est
+**résolu côté serveur** à partir de l'organisation (§2). Le mode `outbox` reste le
+défaut de développement ; l'envoi réel s'active par `INVITE_MAIL_MODE=smtp`.
+
+**Variables à renseigner sur la VM** (fichier d'environnement, **hors dépôt**) :
+
+| Variable | Rôle | Valeur attendue (Brevo) |
+| --- | --- | --- |
+| `PREPROD_RELAY_HOST` | serveur SMTP de Brevo | `smtp-relay.brevo.com` |
+| `PREPROD_RELAY_PORT` | port authentifié | `587` |
+| `PREPROD_RELAY_IMPLICIT_TLS` | STARTTLS sur 587 | `false` |
+| `PREPROD_RELAY_USER` | identifiant SMTP Brevo | *(compte Brevo)* |
+| `PREPROD_RELAY_PASSWORD_VAR` | **nom** du secret lu par Stalwart | `PIERRE_RELAY_PASSWORD` |
+| `PREPROD_RELAY_PASSWORD` | valeur du secret (jamais affichée) | *(hors dépôt)* |
+| `PREPROD_RELAY_NAME` | nom de la route sortante | `smarthost` |
+| `INVITE_MAIL_MODE` | envoi réel (sinon `outbox`) | `smtp` |
+| `INVITE_BASE_URL` | liens d'activation **en préprod** | `https://app-test.pierre-ai.fr` |
+| `INVITE_SENDER_DOMAINS` | hôtels **explicitement activés** (CSV) | `hotel-pilote.pierre-ai.fr` |
+| `INVITE_SENDER_LOCAL_PART` | partie locale de l'expéditeur activé | `invitations` |
+| `SMTP_HOST` / `SMTP_PORT` | relais **interne** de soumission (§7.4, trajet 2) | `stalwart` / `587` |
+| `SMTP_STARTTLS` | STARTTLS + validation du certificat | `true` |
+| `SMTP_FROM` | expéditeur **historique** (hôtels non activés) | `invitations@pierre-ai.fr` |
+| `SMTP_USER` / `SMTP_PASSWORD` | compte de soumission du relais interne | *(hors dépôt)* |
+
+**Cloisonnement des expéditeurs.** Seuls les domaines listés dans
+`INVITE_SENDER_DOMAINS` envoient sous **leur** adresse
+`<INVITE_SENDER_LOCAL_PART>@<domaine>` (`invitations@hotel-pilote.pierre-ai.fr` pour
+le pilote) ; **tout autre hôtel** garde l'expéditeur **historique** (`SMTP_FROM`,
+`invitations@pierre-ai.fr` par défaut). Le choix vaut pour le **premier admin**, les
+**invitations d'équipe** et les **relances**, et il est **côté serveur** : l'API ne
+porte **aucun** champ d'expéditeur. Une invitation de l'hôtel A **ne part jamais**
+sous l'identité d'un autre hôtel.
+
+**Restauration de la route sortante.** La stratégie `MtaOutboundStrategy` est lue par
+son **identifiant** (`singleton`, `StalwartAdmin`), puis mise à jour : la **remise
+locale** reste dans les boîtes et la **route MX directe** reste disponible. Après
+sélection d'un relais, `StalwartAdmin.restore_outbound_route` réinstalle
+**explicitement** la règle d'origine (`is_local_domain` → `local`, sinon `mx`).
+
+**Recette Gmail / Outlook (réception).** À jouer après §7.1/§7.4 :
+
+1. **Inviter une adresse Gmail** puis une adresse **Outlook** (`POST
+   /api/hotel/invitations`). **Contrôler** pour chacune :
+   - le message **arrive** (boîte de réception, ou **indésirables/spam** au premier
+     envoi) ;
+   - l'**expéditeur affiché** est `invitations@hotel-pilote.pierre-ai.fr` ;
+   - le **lien** ouvre `https://app-test.pierre-ai.fr/invitation/<jeton>` et
+     **active** le compte (`POST` d'acceptation → `201`).
+2. **Authentification du domaine chez Brevo** : dans la console Brevo, le domaine
+   `hotel-pilote.pierre-ai.fr` est **authentifié** ; publier les enregistrements
+   **DKIM** fournis et l'`include` **SPF** correspondant dans la zone DNS (§3). Sans
+   cet alignement, Gmail et Outlook classent en **spam**.
+3. **Résultat attendu** : les en-têtes du message reçu portent `spf=pass` **et**
+   `dkim=pass` ; après propagation DNS, le message **ne tombe pas en spam**. Un
+   message **resté en file** côté Stalwart s'inspecte par §7.6 (code SMTP et rejet du
+   prestataire).

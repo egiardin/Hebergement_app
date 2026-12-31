@@ -334,6 +334,11 @@ class FakeAdmin:
 
     async def ensure_outbound_relay(self, **options):
         self.relays.append(options)
+        # Le singleton réel porte une règle sortante **précédente** : on la restitue
+        # à l'appelant comme le ferait Stalwart (capture **avant** écriture).
+        on_previous = options.get("on_previous")
+        if on_previous is not None:
+            on_previous({"else": "'mx'"})
         return True
 
 
@@ -544,6 +549,11 @@ def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     relay_log = next(line for line in journal if "Relais sortant" in line)
     assert "présent" in relay_log
     assert "PIERRE_RELAY_PASSWORD" in relay_log  # le nom, pas la valeur
+    # La règle sortante **précédente** est conservée pour une restauration explicite :
+    # la route MX directe reste disponible après la sélection du relais.
+    restore_log = next(line for line in journal if "précédente" in line)
+    assert "restore_outbound_route" in restore_log
+    assert "'mx'" in restore_log
 
 
 # --- Raccordement du super-admin à l'organisation Pierre ---------------------------
@@ -718,8 +728,9 @@ def _admin_with(objects_by_type, record=None):
     """`StalwartAdmin` dont l'API de gestion est remplacée par des doublures.
 
     `objects_by_type` associe un type d'objet JMAP (`NetworkListener`, `MtaRoute`,
-    `MtaOutboundStrategy`…) à la liste d'objets rendue par `_objects`. `record`
-    retient les appels `x:<Type>/set`.
+    `MtaOutboundStrategy`…) à la liste d'objets rendue par `_objects`. Le singleton
+    `MtaOutboundStrategy` est lu par `/get` (jamais `/query`, qui répondrait
+    `unknownMethod`). `record` retient les appels `x:<Type>/get` et `x:<Type>/set`.
     """
     from app.services.stalwart_admin import StalwartAdmin
 
@@ -731,6 +742,8 @@ def _admin_with(objects_by_type, record=None):
 
     async def fake_call(method, **arguments):
         record.append((method, arguments))
+        if method == "x:MtaOutboundStrategy/get":
+            return {"list": objects_by_type.get("MtaOutboundStrategy", [])}
         return {}
 
     admin._objects = fake_objects
@@ -1322,3 +1335,112 @@ def test_ensure_outbound_relay_requires_host_and_name():
         asyncio.run(
             admin.ensure_outbound_relay(host="h.test", password_variable="X", name="")
         )
+
+
+def test_outbound_strategy_is_read_by_get_never_by_query():
+    """Le singleton est lu par `/get` sur `singleton` : `/query` répondrait `unknownMethod`.
+
+    C'est la correction du bug `unknownMethod` : la **lecture précède** toujours la
+    mise à jour et vise l'identifiant fixe, jamais une interrogation de liste.
+    """
+    record: list = []
+    admin = _admin_with(
+        {"MtaRoute": [], "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}]},
+        record,
+    )
+    asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp.relay.test", password_variable="PIERRE_RELAY_PASSWORD", name="smarthost"
+        )
+    )
+    reads = [args for method, args in record if method == "x:MtaOutboundStrategy/get"]
+    assert reads and reads[0]["ids"] == ["singleton"]
+    # Aucune interrogation par `/query` du singleton (méthode inexistante).
+    assert all("MtaOutboundStrategy/query" not in method for method, _ in record)
+
+
+def test_ensure_outbound_relay_captures_the_previous_route():
+    """`on_previous` reçoit la règle `route` **d'avant** la sélection du relais.
+
+    C'est cette règle que l'appelant conserve pour une restauration explicite : la
+    remise MX directe redevient alors sélectionnable.
+    """
+    previous: list = []
+    admin = _admin_with(
+        {
+            "MtaRoute": [],
+            "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+        }
+    )
+    asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp.relay.test",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+            on_previous=previous.append,
+        )
+    )
+    assert previous == [{"else": "'mx'"}]
+
+
+def test_ensure_outbound_relay_reports_the_default_previous_route_when_missing():
+    """Sans stratégie préexistante, `on_previous` reçoit la règle **d'origine**."""
+    from app.services.stalwart_admin import DEFAULT_OUTBOUND_ROUTE
+
+    previous: list = []
+    admin = _admin_with({"MtaRoute": [], "MtaOutboundStrategy": []})
+    asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp.relay.test",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+            on_previous=previous.append,
+        )
+    )
+    assert previous == [DEFAULT_OUTBOUND_ROUTE]
+
+
+def test_restore_outbound_route_reinstalls_local_then_direct_mx():
+    """La restauration réinstalle la remise **locale** puis la route **MX directe**."""
+    from app.services.stalwart_admin import DEFAULT_OUTBOUND_ROUTE
+
+    record: list = []
+    admin = _admin_with(
+        {
+            "MtaOutboundStrategy": [
+                {"id": "singleton", "route": {"else": "'smarthost'", "match": {}}}
+            ]
+        },
+        record,
+    )
+    asyncio.run(admin.restore_outbound_route())
+    call = next(args for method, args in record if method == "x:MtaOutboundStrategy/set")
+    expression = call["update"]["singleton"]["route"]
+    assert expression == DEFAULT_OUTBOUND_ROUTE
+    assert expression["else"] == "'mx'"
+    assert expression["match"]["0"] == {
+        "if": "is_local_domain(rcpt_domain)",
+        "then": "'local'",
+    }
+
+
+def test_restore_outbound_route_accepts_an_explicit_expression():
+    """La restauration peut réinstaller une expression **explicite** conservée."""
+    record: list = []
+    admin = _admin_with(
+        {"MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'smarthost'"}}]},
+        record,
+    )
+    expression = {"else": "'mx'"}
+    asyncio.run(admin.restore_outbound_route(expression))
+    call = next(args for method, args in record if method == "x:MtaOutboundStrategy/set")
+    assert call["update"]["singleton"]["route"] == expression
+
+
+def test_restore_outbound_route_requires_the_singleton():
+    """Sans stratégie lisible, la restauration **échoue** au lieu d'écrire à l'aveugle."""
+    from app.services.jmap_client import JMAPError
+
+    admin = _admin_with({"MtaOutboundStrategy": []})
+    with pytest.raises(JMAPError):
+        asyncio.run(admin.restore_outbound_route())

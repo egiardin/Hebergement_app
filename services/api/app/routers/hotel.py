@@ -389,7 +389,12 @@ async def create_invitation(
     # L'envoi (SMTP **bloquant** en mode relais) est sorti de la boucle
     # d'événements : une requête API concurrente reste servie pendant l'envoi.
     # Le délai d'attente est **borné** côté `mailer` (`SMTP_TIMEOUT_SECONDS`).
-    delivery = await run_in_threadpool(mailer.deliver, repo, recipient, subject, message)
+    # L'expéditeur est **résolu côté serveur à partir de l'organisation** : une
+    # invitation de l'hôtel A part sous l'expéditeur autorisé de A, jamais un autre.
+    sender = mailer.sender_for_org(org)
+    delivery = await run_in_threadpool(
+        mailer.deliver, repo, recipient, subject, message, sender=sender
+    )
     repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
 
     # Aligné sur la console Pierre : la réponse ne porte **aucun lien ni jeton**
@@ -505,7 +510,9 @@ def resend_invitation(
     # Une relance repart vers la **bonne adresse** (personnelle pour un salarié,
     # le login lui-même pour un externe) sans créer de doublon.
     recipient = invitation.get("delivery_email") or invitation["email"]
-    delivery = mailer.deliver(repo, recipient, subject, message)
+    delivery = mailer.deliver(
+        repo, recipient, subject, message, sender=mailer.sender_for_org(org)
+    )
     repo.mark_invitation_delivery(invitation_id, delivery.status, delivery.error)
     repo.log_access_event(
         scope, actor["id"], "invitation_resent", None, {"invitation_id": invitation_id}

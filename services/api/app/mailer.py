@@ -22,6 +22,7 @@ import logging
 import os
 import secrets
 import smtplib
+import ssl
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -34,6 +35,11 @@ MODE_SMTP = "smtp"
 TOKEN_BYTES = 32
 INVITATION_TTL_HOURS = int(os.environ.get("INVITE_TTL_HOURS", "72"))
 DEFAULT_INVITE_BASE_URL = "http://localhost:5173"
+
+# Expéditeur **historique**, conservé pour toute configuration non activée :
+# un hôtel qui n'est pas explicitement activé envoie ses invitations depuis lui.
+HISTORICAL_SENDER = "invitations@pierre-ai.fr"
+DEFAULT_SENDER_LOCAL_PART = "invitations"
 
 
 def mail_mode() -> str:
@@ -58,6 +64,54 @@ def smtp_timeout() -> float:
 
 def invite_base_url() -> str:
     return (os.environ.get("INVITE_BASE_URL") or DEFAULT_INVITE_BASE_URL).rstrip("/")
+
+
+# --- Expéditeur par organisation -------------------------------------------
+def default_sender() -> str:
+    """Expéditeur **historique** de la configuration actuelle.
+
+    Un hôtel non explicitement activé (et tout appel sans organisation) envoie
+    depuis cette adresse ; elle est réglée par `SMTP_FROM`.
+    """
+    return (os.environ.get("SMTP_FROM") or HISTORICAL_SENDER).strip()
+
+
+def activated_domains() -> set[str]:
+    """Domaines des hôtels **explicitement activés** (`INVITE_SENDER_DOMAINS`)."""
+    raw = os.environ.get("INVITE_SENDER_DOMAINS") or ""
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def sender_for_domain(domain: str) -> str:
+    """Expéditeur **résolu côté serveur** à partir du domaine de l'organisation.
+
+    Un hôtel **explicitement activé** (`INVITE_SENDER_DOMAINS`) envoie ses
+    invitations depuis **sa** propre adresse `<partie-locale>@<domaine>`
+    (`invitations@hotel-pilote.pierre-ai.fr` pour le pilote). Tout autre hôtel
+    garde l'expéditeur **historique** : aucune organisation ne peut donc envoyer
+    sous l'identité d'une autre.
+    """
+    normalized = (domain or "").strip().lower()
+    if normalized and normalized in activated_domains():
+        local_part = (
+            os.environ.get("INVITE_SENDER_LOCAL_PART") or DEFAULT_SENDER_LOCAL_PART
+        ).strip()
+        return f"{local_part}@{normalized}"
+    return default_sender()
+
+
+def sender_for_org(org: dict | None) -> str:
+    """Expéditeur autorisé de l'organisation (`default_sender` si absente)."""
+    return sender_for_domain((org or {}).get("domain") or "")
+
+
+def starttls_context() -> ssl.SSLContext:
+    """Contexte TLS qui **valide** le certificat et le nom du relais (STARTTLS, 587).
+
+    Passé explicitement à `starttls`, il empêche un relais usurpé ou un certificat
+    invalide d'être accepté : c'est la configuration attendue pour Brevo sur 587.
+    """
+    return ssl.create_default_context()
 
 
 # --- Jetons ----------------------------------------------------------------
@@ -135,9 +189,14 @@ class Delivery:
         }
 
 
-def deliver(repo, to_address: str, subject: str, body: str) -> Delivery:
+def deliver(repo, to_address: str, subject: str, body: str, *, sender: str | None = None) -> Delivery:
     """Remet le message par le canal configuré, sans jamais lever d'exception :
-    l'état est renvoyé à l'appelant, qui le persiste sur l'invitation."""
+    l'état est renvoyé à l'appelant, qui le persiste sur l'invitation.
+
+    ``sender`` porte l'expéditeur **résolu côté serveur** à partir de
+    l'organisation (voir `sender_for_org`) ; absent, l'expéditeur **historique**
+    est utilisé (configuration actuelle, mode `outbox`).
+    """
     mode = mail_mode()
     if mode == MODE_OUTBOX:
         try:
@@ -149,28 +208,32 @@ def deliver(repo, to_address: str, subject: str, body: str) -> Delivery:
 
     recipient = capture_address() or to_address
     try:
-        _send_smtp(recipient, subject, body)
+        _send_smtp(recipient, subject, body, sender=sender)
     except Exception as exc:  # noqa: BLE001 — pas de secret dans le message d'erreur
         logger.warning("Envoi SMTP de l'invitation en échec (%s)", type(exc).__name__)
         return Delivery(MODE_SMTP, "failed", recipient, type(exc).__name__)
     return Delivery(MODE_SMTP, "sent", recipient)
 
 
-def _send_smtp(recipient: str, subject: str, body: str) -> None:
+def _send_smtp(recipient: str, subject: str, body: str, *, sender: str | None = None) -> None:
     host = os.environ.get("SMTP_HOST", "")
     if not host:
         raise RuntimeError("SMTP_HOST absent")
     port = int(os.environ.get("SMTP_PORT", "25"))
-    sender = os.environ.get("SMTP_FROM", "invitations@pierre-ai.fr")
+    # Brevo est sélectionnable par configuration (`SMTP_HOST`/`SMTP_PORT=587`),
+    # l'expéditeur par organisation primant sur l'expéditeur historique.
+    origin = (sender or "").strip() or default_sender()
     message = EmailMessage()
-    message["From"] = sender
+    message["From"] = origin
     message["To"] = recipient
     message["Subject"] = subject
     message.set_content(body)
 
     with smtplib.SMTP(host, port, timeout=smtp_timeout()) as client:
         if os.environ.get("SMTP_STARTTLS", "").lower() in ("1", "true", "yes"):
-            client.starttls()
+            # STARTTLS **avec validation du certificat** (contexte par défaut) :
+            # un certificat invalide ou un relais usurpé est refusé.
+            client.starttls(context=starttls_context())
         user = os.environ.get("SMTP_USER", "")
         if user:
             client.login(user, os.environ.get("SMTP_PASSWORD", ""))

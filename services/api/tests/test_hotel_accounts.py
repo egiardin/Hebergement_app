@@ -1102,3 +1102,180 @@ def test_staff_invitation_refuses_when_stalwart_fails(client, fake_repo, monkeyp
     assert resp.status_code == 502
     assert fake_repo.outbox == []
     assert fake_repo.invitations == {}
+
+
+# --- Expéditeur d'invitation par organisation (Brevo SMTP) ------------------
+def _capture_senders(monkeypatch) -> list:
+    """Enveloppe `mailer.deliver` pour relever l'expéditeur **résolu côté serveur**.
+
+    Le mode `outbox` ne stocke pas l'expéditeur : c'est l'argument passé à
+    `deliver` qui porte le choix, on l'observe donc au passage.
+    """
+    captured: list = []
+    original = mailer.deliver
+
+    def wrapped(repo, to_address, subject, body, *, sender=None):
+        captured.append(sender)
+        return original(repo, to_address, subject, body, sender=sender)
+
+    monkeypatch.setattr(mailer, "deliver", wrapped)
+    return captured
+
+
+def test_sender_defaults_to_the_historical_address(monkeypatch):
+    """Un hôtel **non activé** garde l'expéditeur historique de la configuration."""
+    monkeypatch.delenv("INVITE_SENDER_DOMAINS", raising=False)
+    monkeypatch.delenv("SMTP_FROM", raising=False)
+    assert (
+        mailer.sender_for_org({"domain": "hotel-a.localhost"})
+        == "invitations@pierre-ai.fr"
+    )
+    # Sans organisation du tout, même repli (mode `outbox` de la config actuelle).
+    assert mailer.sender_for_org(None) == "invitations@pierre-ai.fr"
+
+
+def test_sender_uses_the_activated_domain_and_local_part(monkeypatch):
+    """Un hôtel **explicitement activé** envoie sous `<partie-locale>@<domaine>`."""
+    monkeypatch.setenv("INVITE_SENDER_DOMAINS", "hotel-pilote.pierre-ai.fr")
+    monkeypatch.delenv("INVITE_SENDER_LOCAL_PART", raising=False)
+    assert (
+        mailer.sender_for_org({"domain": "hotel-pilote.pierre-ai.fr"})
+        == "invitations@hotel-pilote.pierre-ai.fr"
+    )
+    # Un domaine **non listé** retombe sur l'expéditeur historique.
+    assert (
+        mailer.sender_for_org({"domain": "hotel-a.localhost"})
+        == "invitations@pierre-ai.fr"
+    )
+
+
+def test_every_invitation_path_uses_the_hotel_sender(
+    client, fake_repo, admin_user, monkeypatch
+):
+    """Les **trois parcours** d'un hôtel activé partent sous son adresse autorisée.
+
+    Premier admin (console Pierre), invitation d'équipe (espace hôtel) et relance :
+    tous résolvent l'expéditeur côté serveur à partir de l'organisation.
+    """
+    monkeypatch.setenv("INVITE_SENDER_DOMAINS", "hotel-a.localhost")
+    senders = _capture_senders(monkeypatch)
+    expected = "invitations@hotel-a.localhost"
+
+    # 1) Invitation du **premier admin** → organizations.invite_member.
+    assert client.post(
+        "/api/admin/organizations/1/users",
+        headers=_header(admin_user),
+        json={
+            "email": "premier-admin@hotel-a.localhost",
+            "full_name": "Premier Admin",
+            "org_role": "admin",
+        },
+    ).status_code == 201
+
+    # 2) Invitation d'**équipe** → hotel.create_invitation.
+    created = client.post(
+        "/api/hotel/invitations",
+        headers=_header(fake_repo.get_user_by_id(2)),
+        json=_external("equipe@hotel-a.localhost"),
+    )
+    assert created.status_code == 201
+
+    # 3) **Relance** → hotel.resend_invitation.
+    assert client.post(
+        f"/api/hotel/invitations/{created.json()['id']}/resend",
+        headers=_header(fake_repo.get_user_by_id(2)),
+    ).status_code == 200
+
+    assert senders == [expected, expected, expected]
+
+
+def test_invitation_senders_are_isolated_between_hotels(client, fake_repo, monkeypatch):
+    """Une invitation de l'hôtel A n'utilise que **son** expéditeur autorisé.
+
+    A est activé (sa propre adresse) ; B ne l'est pas (expéditeur historique) :
+    aucun hôtel ne peut envoyer sous l'identité d'un autre.
+    """
+    monkeypatch.setenv("INVITE_SENDER_DOMAINS", "hotel-a.localhost")
+    senders = _capture_senders(monkeypatch)
+    admin_a = fake_repo.get_user_by_id(2)  # direction@hotel-a.localhost
+    admin_b = _member(
+        fake_repo, 20, 2, org_role="admin", email="direction@resto-b.localhost"
+    )
+
+    assert client.post(
+        "/api/hotel/invitations",
+        headers=_header(admin_a),
+        json=_external("nouveau@hotel-a.localhost"),
+    ).status_code == 201
+    assert client.post(
+        "/api/hotel/invitations",
+        headers=_header(admin_b),
+        json=_external("nouveau@resto-b.localhost"),
+    ).status_code == 201
+
+    assert senders == [
+        "invitations@hotel-a.localhost",
+        "invitations@pierre-ai.fr",
+    ]
+
+
+def test_starttls_context_validates_the_certificate():
+    """Le contexte STARTTLS **valide** le certificat et le nom du relais."""
+    import ssl
+
+    context = mailer.starttls_context()
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+
+
+def test_smtp_transport_selects_brevo_on_587_with_starttls(monkeypatch):
+    """Brevo est sélectionnable par configuration : 587 + STARTTLS + login.
+
+    L'expéditeur **résolu côté serveur** prime sur l'expéditeur historique ; le
+    contexte STARTTLS est bien transmis (validation du certificat).
+    """
+    import ssl
+
+    calls: dict = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            calls["host"] = host
+            calls["port"] = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def starttls(self, context=None):
+            calls["starttls"] = context
+
+        def login(self, user, password):
+            calls["login"] = (user, password)
+
+        def send_message(self, message):
+            calls["sender"] = message["From"]
+
+    monkeypatch.setattr("smtplib.SMTP", FakeSMTP)
+    monkeypatch.setenv("SMTP_HOST", "smtp-relay.brevo.com")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_STARTTLS", "1")
+    monkeypatch.setenv("SMTP_USER", "brevo-user")
+    monkeypatch.setenv("SMTP_PASSWORD", "secret")
+
+    mailer._send_smtp(
+        "dest@example.com",
+        "Sujet",
+        "Corps",
+        sender="invitations@hotel-pilote.pierre-ai.fr",
+    )
+
+    assert calls["host"] == "smtp-relay.brevo.com"
+    assert calls["port"] == 587
+    assert calls["sender"] == "invitations@hotel-pilote.pierre-ai.fr"
+    assert isinstance(calls["starttls"], ssl.SSLContext)
+    assert calls["starttls"].verify_mode == ssl.CERT_REQUIRED
+    assert calls["login"] == ("brevo-user", "secret")

@@ -372,7 +372,10 @@ def invite_member(
 
     url = mailer.invitation_url(token)
     subject, message = mailer.invitation_email(org["name"], url, expires_at)
-    delivery = mailer.deliver(repo, email, subject, message)
+    # Expéditeur **résolu côté serveur à partir de l'organisation** : l'invitation
+    # du premier admin comme celle d'un membre part sous l'expéditeur autorisé de
+    # **cette** organisation (hôtel non activé : expéditeur historique).
+    delivery = mailer.deliver(repo, email, subject, message, sender=mailer.sender_for_org(org))
     repo.mark_invitation_delivery(created["id"], delivery.status, delivery.error)
 
     # Aucun secret d'activation dans la réponse : le jeton/lien reste dans le

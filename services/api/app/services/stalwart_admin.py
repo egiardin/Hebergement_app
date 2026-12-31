@@ -26,6 +26,20 @@ LISTENER = "NetworkListener"
 MTA_ROUTE = "MtaRoute"
 MTA_OUTBOUND_STRATEGY = "MtaOutboundStrategy"
 
+# Identifiant **fixe** du singleton `MtaOutboundStrategy`. Les singletons Stalwart
+# ne répondent **pas** à `/query` (`unknownMethod`) : on les lit par `/get` sur cet
+# identifiant, puis on met à jour l'objet lu.
+SINGLETON_ID = "singleton"
+
+# Règle sortante **d'origine** de Stalwart : la remise **locale** reste dans les
+# boîtes du serveur, **tout le reste** part par la route MX directe (`mx`). C'est
+# l'expression que `restore_outbound_route` réinstalle — la « route MX directe »
+# reste donc disponible après la sélection d'un relais sortant.
+DEFAULT_OUTBOUND_ROUTE: dict[str, Any] = {
+    "match": {"0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}},
+    "else": "'mx'",
+}
+
 # Permissions Stalwart coupées par une **suspension** (`permissions` du compte).
 # `authenticate` ferme toute connexion (JMAP, IMAP, SMTP de soumission) ; les deux
 # suivantes coupent la **réception** et l'**émission** SMTP, y compris pour une
@@ -346,9 +360,47 @@ class StalwartAdmin(JMAPClient):
         return True
 
     async def _outbound_strategy(self) -> dict[str, Any] | None:
-        """Le singleton de stratégie sortante, s'il existe."""
-        strategies = await self._objects(MTA_OUTBOUND_STRATEGY)
+        """Le singleton de stratégie sortante, lu **directement** par son identifiant.
+
+        Les singletons Stalwart (dont `MtaOutboundStrategy`) ne sont **pas**
+        interrogeables par `/query` : le serveur répond `unknownMethod`. On lit donc
+        l'objet par `/get` sur l'identifiant fixe (`singleton`) — **la lecture
+        précède toujours la mise à jour**, jamais une création à l'aveugle.
+        """
+        result = await self.admin_call(
+            f"x:{MTA_OUTBOUND_STRATEGY}/get", ids=[SINGLETON_ID]
+        )
+        strategies = result.get("list") or []
         return strategies[0] if strategies else None
+
+    async def outbound_route_expression(self) -> dict[str, Any] | None:
+        """Expression `route` **actuelle** de la stratégie sortante (`None` si absente).
+
+        Lue **avant** toute sélection de relais : c'est la « règle précédente » que
+        `restore_outbound_route` sait réinstaller.
+        """
+        strategy = await self._outbound_strategy()
+        if strategy is None:
+            return None
+        route = strategy.get("route")
+        return copy.deepcopy(route) if isinstance(route, dict) else None
+
+    async def restore_outbound_route(self, expression: dict[str, Any] | None = None) -> None:
+        """Rétablit **explicitement** une expression `route` sur le singleton.
+
+        Sans argument, la règle **d'origine** de Stalwart est réinstallée
+        (`DEFAULT_OUTBOUND_ROUTE` : remise locale puis route MX directe) — c'est la
+        « restauration » qui rend la remise MX directe de nouveau effective après
+        qu'un relais sortant a été sélectionné.
+        """
+        strategy = await self._outbound_strategy()
+        if strategy is None:
+            raise JMAPError("outboundStrategyMissing")
+        restored = copy.deepcopy(expression) if expression is not None else copy.deepcopy(DEFAULT_OUTBOUND_ROUTE)
+        await self.admin_call(
+            f"x:{MTA_OUTBOUND_STRATEGY}/set",
+            update={strategy["id"]: {"route": restored}},
+        )
 
     async def ensure_outbound_relay(
         self,
@@ -359,6 +411,7 @@ class StalwartAdmin(JMAPClient):
         port: int = SUBMISSION_PORT,
         username: str = "",
         implicit_tls: bool = False,
+        on_previous: Callable[[dict], None] | None = None,
     ) -> bool:
         """Garantit la route sortante `Relay` vers un prestataire SMTP authentifié.
 
@@ -377,7 +430,13 @@ class StalwartAdmin(JMAPClient):
            pour **tout** courrier **distant** (`else`), le courrier **local**
            restant remis dans les boîtes du serveur (`is_local_domain`) — le
            courrier déjà hébergé (`pierre-ai.fr` et ses sous-domaines) n'est donc
-           pas dévié.
+           pas dévié. La route **MX directe** reste disponible : la règle
+           précédente est capturée avant l'écriture et `restore_outbound_route`
+           la réinstalle.
+
+        ``on_previous`` reçoit la règle `route` **d'avant** la sélection (ou la
+        règle d'origine si la stratégie était absente) : l'appelant peut la
+        **conserver** pour une restauration explicite ultérieure.
 
         Renvoie `True` si la route a été **créée** (`False` si elle existait déjà
         et a seulement été mise à jour).
@@ -408,6 +467,10 @@ class StalwartAdmin(JMAPClient):
             ),
         }
 
+        # Règle sortante **précédente** capturée **avant** toute écriture : c'est
+        # elle que l'appelant restaure pour revenir à la remise MX directe.
+        previous = await self.outbound_route_expression()
+
         existing = {route.get("name"): route for route in await self._objects(MTA_ROUTE)}
         route = existing.get(name)
         created = route is None
@@ -417,6 +480,10 @@ class StalwartAdmin(JMAPClient):
             await self.admin_call(f"x:{MTA_ROUTE}/set", update={route["id"]: dict(fields)})
 
         await self._select_route(name)
+        if on_previous is not None:
+            on_previous(
+                previous if previous is not None else copy.deepcopy(DEFAULT_OUTBOUND_ROUTE)
+            )
         return created
 
     async def _select_route(self, name: str) -> None:
@@ -425,7 +492,8 @@ class StalwartAdmin(JMAPClient):
         Le courrier d'un domaine **hébergé** reste `local` ; **tout le reste**
         (courrier distant, dont la boîte externe du membre) est remis via la route
         `name` — c'est le rôle d'un « smart host ». La stratégie est un singleton :
-        on met à jour l'objet existant, ou on le crée s'il manque.
+        on la **lit** par son identifiant, puis on la **met à jour** (jamais une
+        interrogation par `/query`, qui répondrait `unknownMethod`).
         """
         route_expression: dict[str, Any] = {
             "else": f"'{name}'",

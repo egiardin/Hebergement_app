@@ -169,8 +169,12 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
     # prestataire. Renseigné, il est garanti (idempotent) — le mot de passe n'est
     # **jamais** transmis ici : Stalwart lit **sa** variable d'environnement
     # (`relay["password_var"]`, injectée dans le service Stalwart par Compose),
-    # dont on ne journalise que la **présence**.
+    # dont on ne journalise que la **présence**. La règle sortante **précédente**
+    # est conservée pour une **restauration explicite**
+    # (`StalwartAdmin.restore_outbound_route`) : la remise MX directe reste
+    # disponible.
     if relay is not None:
+        previous: list[dict] = []
         created = await admin.ensure_outbound_relay(
             host=relay["host"],
             port=relay["port"],
@@ -178,12 +182,18 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
             password_variable=relay["password_var"],
             name=relay["name"],
             implicit_tls=relay["implicit_tls"],
+            on_previous=previous.append,
         )
         log(
             f"🔀 Relais sortant {'créé' if created else 'mis à jour'} : "
             f"{relay['host']}:{relay['port']} (route « {relay['name']} », "
             f"secret référencé « {relay['password_var']} » présent)"
         )
+        if previous:
+            log(
+                "↩️ Règle sortante précédente conservée (restauration : "
+                f"StalwartAdmin.restore_outbound_route) : {previous[0]}"
+            )
     log("✅ Pilote prêt — rejeu idempotent, mots de passe existants préservés")
 
 
