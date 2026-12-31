@@ -789,9 +789,15 @@ def _admin_with(
                         strategy.update(patch)
             return {"updated": {target: None for target in update}}
         if method == "x:MtaRoute/set":
+            update = arguments.get("update") or {}
             if refuse_route_update:
-                update = arguments.get("update") or {}
                 return {"notUpdated": {target: {"type": "serverFail"} for target in update}}
+            # `name` est en **lecture seule** chez Stalwart : un `update` qui le
+            # renvoie est refusé en bloc (`invalidPatch`). La doublure reproduit ce
+            # refus, sans quoi un patch interdit passerait inaperçu.
+            for target, patch in update.items():
+                if "name" in patch:
+                    return {"notUpdated": {target: {"type": "invalidPatch"}}}
             return {"created": {}, "updated": {}}
         return {}
 
@@ -1365,7 +1371,7 @@ def test_outbound_route_expression_keeps_one_branch_per_domain():
     expression = StalwartAdmin._relay_route_expression(
         "smarthost",
         domains=["hotel-pilote.pierre-ai.fr", "autre-hotel.pierre-ai.fr"],
-        fallback="'mx'",
+        previous_route=None,
     )
     assert expression["match"]["0"]["then"] == "'local'"
     assert expression["match"]["1"] == {
@@ -1385,7 +1391,7 @@ def test_outbound_route_expression_refuses_a_malformed_domain():
 
     with pytest.raises(ValueError):
         StalwartAdmin._relay_route_expression(
-            "smarthost", domains=["hotel pilote"], fallback="'mx'"
+            "smarthost", domains=["hotel pilote"], previous_route=None
         )
 
 
@@ -1427,7 +1433,7 @@ def _pilot_route_expression():
     from app.services.stalwart_admin import StalwartAdmin
 
     return StalwartAdmin._relay_route_expression(
-        "smarthost", domains=["hotel-pilote.pierre-ai.fr"], fallback="'mx'"
+        "smarthost", domains=["hotel-pilote.pierre-ai.fr"], previous_route=None
     )
 
 
@@ -1491,6 +1497,176 @@ def test_route_ignores_an_unauthenticated_sender():
         ) == "'mx'"
 
 
+def _branch_for(expression, holds):
+    """Route **sélectionnée** : première branche dont ``holds(condition)`` est vraie.
+
+    Généralise ``_route_for`` : ``holds`` reçoit la **chaîne** de condition, ce qui
+    permet d'évaluer aussi les règles **personnalisées** d'une stratégie reprise.
+    Une condition absente de ``holds`` lève (le test échoue au lieu de deviner).
+    """
+    branches = sorted(expression["match"].items(), key=lambda item: int(item[0]))
+    for _, branch in branches:
+        if holds(branch["if"]):
+            return branch["then"]
+    return expression["else"]
+
+
+def _previous_route_with_custom_rules():
+    return {
+        "match": {
+            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"},
+            "1": {
+                "if": "sender_domain == 'partenaire.test'",
+                "then": "'route-partenaire'",
+            },
+            "2": {"if": "rcpt_domain == 'groupe.test'", "then": "'route-groupe'"},
+        },
+        "else": "'passerelle-fallback'",
+    }
+
+
+def test_ensure_outbound_relay_preserves_custom_rules_for_out_of_scope_messages():
+    """Régression : l'activation **n'écrase pas** une stratégie personnalisée.
+
+    Une stratégie qui porte **plusieurs règles conditionnelles** et un `else` **non
+    standard** doit continuer à sélectionner **ces mêmes routes** tant que Brevo est
+    actif, pour tout message **hors** du périmètre Brevo — la remise locale reste
+    prioritaire et le relais ne prend que le pilote **authentifié** vers
+    l'extérieur. Ce test **échoue sur `e25726b`**, dont l'activation ne conservait
+    que le `else` et faisait disparaître les règles conditionnelles d'origine.
+    """
+    record: list = []
+    admin = _admin_with(
+        {
+            "MtaRoute": [],
+            "MtaOutboundStrategy": [
+                {"id": "singleton", "route": _previous_route_with_custom_rules()}
+            ],
+        },
+        record,
+    )
+    asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp.relay.test",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
+        )
+    )
+    call = next(args for method, args in record if method == "x:MtaOutboundStrategy/set")
+    expression = call["update"]["singleton"]["route"]
+
+    # Ordre des branches : locale, Brevo, **puis** les règles d'origine telles quelles.
+    ordered = [
+        branch
+        for _, branch in sorted(expression["match"].items(), key=lambda item: int(item[0]))
+    ]
+    assert [branch["then"] for branch in ordered] == [
+        "'local'",
+        "'smarthost'",
+        "'route-partenaire'",
+        "'route-groupe'",
+    ]
+    assert expression["else"] == "'passerelle-fallback'"
+
+    base = {
+        "is_local_domain(rcpt_domain)": False,
+        "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'": False,
+        "sender_domain == 'partenaire.test'": False,
+        "rcpt_domain == 'groupe.test'": False,
+    }
+    # Hors périmètre Brevo → la route **d'avant** est toujours retenue.
+    assert _branch_for(
+        expression, {**base, "sender_domain == 'partenaire.test'": True}.__getitem__
+    ) == "'route-partenaire'"
+    assert _branch_for(
+        expression, {**base, "rcpt_domain == 'groupe.test'": True}.__getitem__
+    ) == "'route-groupe'"
+    assert _branch_for(expression, base.__getitem__) == "'passerelle-fallback'"
+    # Remise locale prioritaire, et pilote authentifié vers l'extérieur → Brevo.
+    assert _branch_for(
+        expression, {**base, "is_local_domain(rcpt_domain)": True}.__getitem__
+    ) == "'local'"
+    assert _branch_for(
+        expression,
+        {
+            **base,
+            "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'": True,
+        }.__getitem__,
+    ) == "'smarthost'"
+
+
+def test_relay_route_expression_replaces_a_stale_brevo_branch():
+    """Réactivation : une **seule** série de branches Brevo, sans toucher à l'opérateur.
+
+    La branche Brevo d'un **ancien** domaine (liste changée) est remplacée ; les
+    règles conditionnelles de l'opérateur restent **intactes**.
+    """
+    from app.services.stalwart_admin import StalwartAdmin
+
+    previous = {
+        "match": {
+            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"},
+            "1": {
+                "if": "source == 'authenticated' && sender_domain == 'ancien.pierre-ai.fr'",
+                "then": "'smarthost'",
+            },
+            "2": {
+                "if": "sender_domain == 'partenaire.test'",
+                "then": "'route-partenaire'",
+            },
+        },
+        "else": "'mx'",
+    }
+    expression = StalwartAdmin._relay_route_expression(
+        "smarthost", domains=["hotel-pilote.pierre-ai.fr"], previous_route=previous
+    )
+    ordered = [
+        branch
+        for _, branch in sorted(expression["match"].items(), key=lambda item: int(item[0]))
+    ]
+    # Une **seule** branche Brevo, sur le domaine courant : l'ancienne a disparu.
+    assert [branch["if"] for branch in ordered if branch["then"] == "'smarthost'"] == [
+        "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'"
+    ]
+    # La règle de l'opérateur est conservée.
+    assert [branch["then"] for branch in ordered] == [
+        "'local'",
+        "'smarthost'",
+        "'route-partenaire'",
+    ]
+
+
+def test_relay_route_expression_keeps_a_branch_reusing_the_relay_name():
+    """Une règle **opérateur** qui réutilise le nom du relais est **préservée**.
+
+    Seules les branches portant **notre** condition Brevo sont remplacées : une
+    règle personnalisée pointant vers le **même nom de route** avec une autre
+    condition reste en place.
+    """
+    from app.services.stalwart_admin import StalwartAdmin
+
+    previous = {
+        "match": {
+            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"},
+            "1": {"if": "sender_domain == 'partenaire.test'", "then": "'smarthost'"},
+        },
+        "else": "'mx'",
+    }
+    expression = StalwartAdmin._relay_route_expression(
+        "smarthost", domains=["hotel-pilote.pierre-ai.fr"], previous_route=previous
+    )
+    ordered = [
+        branch
+        for _, branch in sorted(expression["match"].items(), key=lambda item: int(item[0]))
+    ]
+    assert [branch["then"] for branch in ordered] == ["'local'", "'smarthost'", "'smarthost'"]
+    assert ordered[1]["if"] == (
+        "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'"
+    )
+    assert ordered[2]["if"] == "sender_domain == 'partenaire.test'"
+
+
 def test_ensure_outbound_relay_updates_existing_route():
     record: list = []
     admin = _admin_with(
@@ -1514,6 +1690,43 @@ def test_ensure_outbound_relay_updates_existing_route():
     assert route_call["update"]["r1"]["host"] == "nouveau.test"
     # Sans identifiant, l'authentification est explicitement `None`.
     assert route_call["update"]["r1"]["auth"] == {"@type": "None"}
+
+
+def test_ensure_outbound_relay_reactivation_never_rewrites_the_read_only_name():
+    """Régression : réactiver un relais **existant** ne réécrit pas `name`.
+
+    Côté Stalwart, `MtaRoute.name` est en **lecture seule** : un `update` qui le
+    renvoie est refusé **en bloc** (`invalidPatch: Cannot modify read-only
+    property`) et la réactivation échoue alors qu'elle devait seulement remplacer
+    les réglages. Le patch ne porte donc que les champs **mutables** ; la route
+    réutilisée — y compris si une **autre** route de l'opérateur portait déjà ce
+    nom — garde le sien. Ce test **échoue sur `e25726b`**, dont le patch incluait
+    `name` et se faisait refuser.
+    """
+    record: list = []
+    admin = _admin_with(
+        {
+            "MtaRoute": [{"id": "r1", "name": "smarthost", "host": "ancien.test"}],
+            "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+        },
+        record,
+    )
+    created = asyncio.run(
+        admin.ensure_outbound_relay(
+            host="nouveau.test",
+            username="",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
+        )
+    )
+    assert created is False
+    route_call = next(args for method, args in record if method == "x:MtaRoute/set")
+    patch = route_call["update"]["r1"]
+    # Le nom (lecture seule) n'est **jamais** renvoyé : sinon Stalwart refuse le patch.
+    assert "name" not in patch
+    # Les champs **mutables**, eux, sont bien appliqués.
+    assert patch["host"] == "nouveau.test"
 
 
 def test_ensure_outbound_relay_requires_host_name_and_domains():
@@ -1659,8 +1872,10 @@ def test_restore_outbound_route_requires_the_singleton():
 
 
 def test_restore_outbound_route_reinstalls_the_captured_custom_rule():
-    """La règle **personnalisée** capturée est réinstallée **exactement**."""
-    strategy = {"id": "singleton", "route": {"else": "'relais-maison'"}}
+    """La règle **personnalisée** capturée (règles conditionnelles **et** `else`) est
+    réinstallée **exactement**, sans normalisation."""
+    original_route = _previous_route_with_custom_rules()
+    strategy = {"id": "singleton", "route": original_route}
     objects = {"MtaRoute": [], "MtaOutboundStrategy": [strategy]}
     admin = _admin_with(objects)
 
@@ -1674,10 +1889,10 @@ def test_restore_outbound_route_reinstalls_the_captured_custom_rule():
             on_previous=previous.append,
         )
     )
-    assert previous == [{"else": "'relais-maison'"}]
+    assert previous == [original_route]
     asyncio.run(admin.restore_outbound_route(previous[0]))
     # L'expression restaurée est **celle conservée**, sans normalisation.
-    assert objects["MtaOutboundStrategy"][0]["route"] == previous[0]
+    assert objects["MtaOutboundStrategy"][0]["route"] == original_route
 
 
 def test_select_route_stops_when_the_singleton_is_missing():

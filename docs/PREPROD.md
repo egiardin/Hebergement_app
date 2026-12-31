@@ -1268,6 +1268,32 @@ sauts ci-dessus, la validation **n'est pas désactivée** :
 > `check_hostname=False` ni `CERT_NONE`. Consigner ici le résultat des deux
 > vérifications (`openssl s_client -starttls smtp -connect stalwart:587` côté interne,
 > et `-connect smtp-relay.brevo.com:587` côté Brevo).
+>
+> **Résultat de recette — trajet API → Stalwart `587` (pile isolée, validé).** Pile de
+> test : PostgreSQL 16 + **Stalwart réel** + **API du dépôt**. Le nom résolu en interne
+> est **`stalwart`** ; le certificat de la pile **couvre `stalwart`** et son **AC de
+> recette** est approuvée par le processus API (`SSL_CERT_FILE`) — la validation
+> **reste active** (aucun `CERT_NONE`/`check_hostname=False`). Constaté depuis le
+> **conteneur API** :
+> - **Sonde STARTTLS** : `EHLO` annonce `starttls` ; `STARTTLS` → **`220 2.0.0 Ready
+>   to start TLS`** ; handshake `ssl.create_default_context(cafile=<AC recette>)`
+>   **réussi** ⇒ **chaîne *et* nom `stalwart`** validés ; session suivante en
+>   **`TLSv1_3`** (`tls.handshake` dans le journal Stalwart).
+> - **Chemin réel du mailer** (`mailer.deliver`, `INVITE_MAIL_MODE=smtp`,
+>   `SMTP_HOST=stalwart`, `SMTP_PORT=587`, `SMTP_STARTTLS=true`,
+>   `SMTP_USER=invitations@hotel-pilote.pierre-ai.fr`) : **authentification réussie**
+>   (`auth.success`, `accountName = "invitations@hotel-pilote.pierre-ai.fr"`), message
+>   **soumis** puis **ingéré localement** (`message-ingest.ham`, `queueName = "local"`
+>   vers `direction@hotel-pilote.pierre-ai.fr`) ⇒ `status: sent`.
+> - **Permission d'expédition** : un `From` **non autorisé** (`intrus@pirate.test`) est
+>   **refusé** — **`501 5.5.4 You are not allowed to send from this address.`** ⇒ le
+>   compte ne peut **pas** usurper une autre adresse ; l'`invitations@…` est bien
+>   **autorisée**.
+>
+> **Trajet Stalwart → Brevo `587`.** `smtp-relay.brevo.com:587` est **joignable** depuis
+> la pile de test ; la validation **certificat + nom** y est vérifiée (cf. §7.7). La
+> livraison **réelle** vers Gmail/Outlook n'a **pas** pu être confirmée : **prérequis
+> absents** (cf. §7.7, « Résultat de recette — Gmail/Outlook »).
 
 Le prestataire doit **autoriser** : les **expéditeurs d'invitation**
 (`invitations@hotel-pilote.pierre-ai.fr`) **et** les **adresses des boîtes du
@@ -1459,3 +1485,25 @@ secrets, **liens d'activation complets** et données personnelles.
 > accès aux boîtes Gmail/Outlook) : terminer les vérifications **possibles** et
 > **marquer précisément** les scénarios **bloqués**, en distinguant les tests
 > **simulés** des livraisons **réelles confirmées**.
+
+**Résultat de recette — Gmail/Outlook (état au lot de revue).**
+
+Prérequis **absents** dans l'environnement de recette : **clé SMTP Brevo de test**,
+**domaine `hotel-pilote.pierre-ai.fr` authentifié** chez Brevo, et **deux boîtes de
+test autorisées** (Gmail + Outlook). `smtp-relay.brevo.com:587` est **joignable**
+(TCP), mais sans **clé** aucune authentification n'est possible ; le port **25**
+sortant direct est en outre **refusé** depuis la pile de test
+(`ConnectionRefusedError`, Gmail comme Outlook). La **livraison réelle** vers
+Gmail/Outlook est donc **BLOQUÉE**.
+
+| Scénario | Test local (pile isolée) | Livraison réelle Gmail/Outlook |
+| --- | --- | --- |
+| Invitation **premier admin / équipe / relance** | **soumission interne validée** (`587` STARTTLS, `status: sent`, ingéré local) | **BLOQUÉ** (clé/domaine/boîtes absents) |
+| **Stalwart choisit Brevo** (message d'un domaine activé) | **vérifié** : route `Relay` **réellement sélectionnée** (relais de test) pour l'expéditeur authentifié du domaine activé | **BLOQUÉ** (relais réel non joignable sans clé) |
+| **Remise locale** (`reservation@ → direction@`) | **vérifiée** : `message-ingest.ham`, `queueName = "local"` | n/a |
+| **Hôtel non activé** (domaine hors `PREPROD_RELAY_DOMAINS`) | **vérifié** : route **d'origine** conservée (règle conditionnelle / `else` d'origine) | à confirmer sur VM |
+
+Les scénarios ci-dessus (routes sélectionnées, priorité locale, `else` d'origine
+préservé, restauration exacte) sont **vérifiés localement** ; les **livraisons
+Gmail/Outlook** restent **non confirmées** et doivent être rejouées dès que la clé,
+le domaine authentifié et les boîtes de test seront disponibles.

@@ -48,6 +48,34 @@ _RELAY_DOMAIN_PATTERN = re.compile(
     r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
 )
 
+# Règle de **remise locale** canonique : un destinataire hébergé est livré dans les
+# boîtes du serveur, **toujours** en premier.
+_LOCAL_RULE: dict[str, Any] = {
+    "if": "is_local_domain(rcpt_domain)",
+    "then": "'local'",
+}
+
+# Forme des branches **générées** par l'activation Brevo : « expéditeur authentifié
+# côté serveur **et** domaine d'enveloppe donné ». Sert uniquement à **reconnaître**
+# nos propres branches lors d'une réactivation (pour en remplacer une série obsolète)
+# — jamais à écarter une règle de l'opérateur, dont la condition diffère.
+_RELAY_BRANCH_PATTERN = re.compile(
+    r"^source == 'authenticated' && sender_domain == '[^']+'$"
+)
+
+
+def _match_key_order(key: Any) -> tuple[int, Any]:
+    """Ordre des clés de `match` : numérique croissant, puis clés non numériques.
+
+    Stalwart évalue les branches de `match` dans l'ordre de leurs clés : on préserve
+    donc l'**ordre relatif d'origine** des règles existantes lors de la reprise.
+    """
+    try:
+        return (0, int(key))
+    except (TypeError, ValueError):
+        return (1, str(key))
+
+
 # Permissions Stalwart coupées par une **suspension** (`permissions` du compte).
 # `authenticate` ferme toute connexion (JMAP, IMAP, SMTP de soumission) ; les deux
 # suivantes coupent la **réception** et l'**émission** SMTP, y compris pour une
@@ -457,9 +485,11 @@ class StalwartAdmin(JMAPClient):
            (remise dans les boîtes du serveur, **en priorité**) ; un courrier
            **distant** n'est remis au relais que si l'**expéditeur est authentifié
            côté serveur** (`source == 'authenticated'`) **et** que le domaine de
-           l'**enveloppe** (`sender_domain`) est **activé** (`domains`). **Tout
-           autre cas** garde le comportement antérieur (règle `else` précédente,
-           par défaut la route **MX directe**). Un simple en-tête `From` ou un
+           l'**enveloppe** (`sender_domain`) est **activé** (`domains`). Les
+           **règles conditionnelles existantes** de la stratégie sont **conservées à
+           l'identique**, dans leur ordre d'origine, suivies de leur `else`
+           d'origine : pour tout message **hors** du périmètre Brevo, la route
+           sélectionnée reste **celle d'avant**. Un simple en-tête `From` ou un
            message entrant non authentifié ne peut donc **pas** sélectionner le
            relais ; la règle précédente est capturée avant l'écriture et
            `restore_outbound_route` la réinstalle.
@@ -491,13 +521,8 @@ class StalwartAdmin(JMAPClient):
         # une règle personnalisée déjà en place).
         current_route = strategy.get("route")
         previous = copy.deepcopy(current_route) if isinstance(current_route, dict) else None
-        fallback = (
-            previous["else"]
-            if isinstance(previous, dict) and isinstance(previous.get("else"), str)
-            else "'mx'"
-        )
         route_expression = self._relay_route_expression(
-            name, domains=active_domains, fallback=fallback
+            name, domains=active_domains, previous_route=previous
         )
 
         fields: dict[str, Any] = {
@@ -528,7 +553,14 @@ class StalwartAdmin(JMAPClient):
             written = await self._set(MTA_ROUTE, create={"new": fields})
             _reject_refusals(written, create="new")
         else:
-            written = await self._set(MTA_ROUTE, update={route["id"]: dict(fields)})
+            # `name` est **en lecture seule** côté Stalwart : le renvoyer dans un
+            # `update` fait refuser **tout** le patch (`invalidPatch: Cannot modify
+            # read-only property`). On ne met à jour que les champs **mutables** ;
+            # la route **réutilisée** garde son nom — une réactivation remplace donc
+            # ses réglages sans recréer la route, y compris si une **autre** route de
+            # l'opérateur portait déjà ce nom.
+            update_fields = {key: value for key, value in fields.items() if key != "name"}
+            written = await self._set(MTA_ROUTE, update={route["id"]: update_fields})
             _reject_refusals(written, update=route["id"])
 
         # Activation : peut échouer **après** l'écriture de la route. L'état effectif
@@ -549,21 +581,35 @@ class StalwartAdmin(JMAPClient):
 
     @staticmethod
     def _relay_route_expression(
-        name: str, *, domains: Iterable[str], fallback: str
+        name: str, *, domains: Iterable[str], previous_route: dict[str, Any] | None
     ) -> dict[str, Any]:
-        """Expression `route` restrictive : **locale** d'abord, **relais activé** ensuite.
+        """Expression `route` **additive** : locale d'abord, relais Brevo, puis les
+        règles **existantes** dans leur ordre d'origine.
 
-        L'ordre des `match` est décisif : la **remise locale** (`is_local_domain`)
-        est évaluée en premier, donc un destinataire hébergé reste livré dans les
-        boîtes du serveur. Le relais n'est sélectionné que pour un expéditeur
-        **authentifié côté serveur** (`source == 'authenticated'`) dont le domaine
-        d'**enveloppe** (`sender_domain`) est l'un des domaines **activés**.
-        ``fallback`` est la règle précédente conservée pour tout autre cas.
+        Ordre de construction — décisif, car Stalwart retient la **première**
+        branche dont la condition est vraie :
+
+        1. **Remise locale** (`is_local_domain`) : un destinataire hébergé reste
+           livré dans les boîtes du serveur, en priorité.
+        2. **Relais Brevo** : le courrier distant d'un expéditeur **authentifié
+           côté serveur** (`source == 'authenticated'`) dont le domaine
+           d'**enveloppe** (`sender_domain`) est **activé** est remis au relais.
+        3. **Règles conditionnelles existantes** de ``previous_route``, recopiées
+           **à l'identique** dans leur **ordre relatif d'origine**, suivies de leur
+           `else` d'origine.
+
+        L'activation **n'écrase donc pas** une stratégie personnalisée : pour tout
+        message **hors** du périmètre Brevo, la route sélectionnée reste **celle
+        d'avant**. Une **réactivation** ne remplace que les branches Brevo
+        (`_RELAY_BRANCH_PATTERN`) : une règle devenue **obsolète** (liste de domaines
+        changée) disparaît, **sans** affecter les règles de l'opérateur — y compris
+        une branche qui réutiliserait le nom du relais avec une autre condition.
         """
-        match: dict[str, Any] = {
-            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}
-        }
+        match: dict[str, Any] = {}
+        # 1) Remise locale, **toujours** en premier.
+        match["0"] = copy.deepcopy(_LOCAL_RULE)
         index = 1
+        # 2) Relais Brevo — une branche par domaine activé.
         for domain in domains:
             normalized = (domain or "").strip().lower()
             if not _RELAY_DOMAIN_PATTERN.fullmatch(normalized):
@@ -573,6 +619,31 @@ class StalwartAdmin(JMAPClient):
                 "then": f"'{name}'",
             }
             index += 1
+        # 3) Règles **existantes** reprises à l'identique, dans leur ordre d'origine,
+        #    en écartant la remise locale (déjà placée) et les branches Brevo
+        #    **obsolètes** (remplacées à l'étape 2). Les règles de l'opérateur sont
+        #    préservées telles quelles.
+        previous_match = previous_route.get("match") if isinstance(previous_route, dict) else None
+        if isinstance(previous_match, dict):
+            for key in sorted(previous_match, key=_match_key_order):
+                branch = previous_match[key]
+                if branch == _LOCAL_RULE:
+                    continue
+                if (
+                    isinstance(branch, dict)
+                    and branch.get("then") == f"'{name}'"
+                    and isinstance(branch.get("if"), str)
+                    and _RELAY_BRANCH_PATTERN.fullmatch(branch["if"])
+                ):
+                    continue
+                match[str(index)] = copy.deepcopy(branch)
+                index += 1
+        fallback = (
+            previous_route.get("else")
+            if isinstance(previous_route, dict)
+            and isinstance(previous_route.get("else"), str)
+            else "'mx'"
+        )
         return {"match": match, "else": fallback}
 
     async def _safe_outbound_route(self) -> dict[str, Any] | None:
@@ -605,13 +676,10 @@ class StalwartAdmin(JMAPClient):
         if strategy is None:
             raise JMAPError("outboundStrategyMissing")
         current_route = strategy.get("route")
-        previous_else = (
-            current_route.get("else")
-            if isinstance(current_route, dict) and isinstance(current_route.get("else"), str)
-            else "'mx'"
-        )
         route_expression = self._relay_route_expression(
-            name, domains=domains, fallback=previous_else
+            name,
+            domains=domains,
+            previous_route=current_route if isinstance(current_route, dict) else None,
         )
         target_id = strategy.get("id") or SINGLETON_ID
         result = await self._set(
