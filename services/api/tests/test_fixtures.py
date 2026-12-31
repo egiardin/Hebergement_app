@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -535,6 +536,7 @@ def test_pilot_replay_preserves_direction_grants(pilot_env):
 def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
     monkeypatch.setattr(settings, "RELAY_USER", "pierre")
+    monkeypatch.setattr(settings, "RELAY_DOMAINS", ("hotel-pilote.pierre-ai.fr",))
     cur = RecordingCursor(
         rows=[(1,), (5,), (6,), None, None, None, (10,), None, None, (11,), None, (None,)]
     )
@@ -546,9 +548,13 @@ def test_pilot_provision_configures_outbound_relay(pilot_env, monkeypatch):
     assert admin.relays and admin.relays[0]["host"] == "smtp.relay.test"
     # La route référence le **nom** de la variable, jamais une valeur de secret.
     assert admin.relays[0]["password_variable"] == "PIERRE_RELAY_PASSWORD"
+    # Le relais est **limité aux domaines activés** (distincts de l'expéditeur des
+    # invitations) : ils sont transmis au provisionnement.
+    assert admin.relays[0]["domains"] == ("hotel-pilote.pierre-ai.fr",)
     relay_log = next(line for line in journal if "Relais sortant" in line)
     assert "présent" in relay_log
     assert "PIERRE_RELAY_PASSWORD" in relay_log  # le nom, pas la valeur
+    assert "hotel-pilote.pierre-ai.fr" in relay_log  # domaines activés journalisés
     # La règle sortante **précédente** est conservée pour une restauration explicite :
     # la route MX directe reste disponible après la sélection du relais.
     restore_log = next(line for line in journal if "précédente" in line)
@@ -695,6 +701,7 @@ def test_relay_env_returns_aligned_config(monkeypatch):
     monkeypatch.setattr(settings, "RELAY_PASSWORD_VAR", "PIERRE_RELAY_PASSWORD")
     monkeypatch.setattr(settings, "RELAY_NAME", "smarthost")
     monkeypatch.setattr(settings, "RELAY_IMPLICIT_TLS", True)
+    monkeypatch.setattr(settings, "RELAY_DOMAINS", ("hotel-pilote.pierre-ai.fr",))
     assert settings.relay_env() == {
         "host": "smtp.relay.test",
         "port": 465,
@@ -702,7 +709,24 @@ def test_relay_env_returns_aligned_config(monkeypatch):
         "password_var": "PIERRE_RELAY_PASSWORD",
         "name": "smarthost",
         "implicit_tls": True,
+        "domains": ("hotel-pilote.pierre-ai.fr",),
     }
+
+
+def test_relay_env_requires_the_activated_domains(monkeypatch):
+    """Un relais configuré **sans domaine activé** arrête l'opérateur.
+
+    Sans liste `RELAY_DOMAINS` (`PREPROD_RELAY_DOMAINS`), la stratégie sortante
+    enverrait **tout** le courrier distant au relais — la validation refuse donc
+    cette configuration avant toute écriture.
+    """
+    monkeypatch.setattr(settings, "RELAY_HOST", "smtp.relay.test")
+    monkeypatch.setattr(settings, "RELAY_USER", "pierre")
+    monkeypatch.setattr(settings, "RELAY_PASSWORD_VAR", "PIERRE_RELAY_PASSWORD")
+    monkeypatch.setattr(settings, "RELAY_DOMAINS", ())
+    with pytest.raises(SystemExit) as exception:
+        settings.relay_env()
+    assert "PREPROD_RELAY_DOMAINS" in str(exception.value)
 
 
 def test_relay_secret_name_matches_preprod_injection(monkeypatch):
@@ -724,13 +748,24 @@ def test_relay_secret_name_matches_preprod_injection(monkeypatch):
     assert f"{referenced}: ${{PREPROD_RELAY_PASSWORD" in stalwart
 
 
-def _admin_with(objects_by_type, record=None):
+def _admin_with(
+    objects_by_type,
+    record=None,
+    *,
+    refuse_route_update=False,
+    refuse_strategy_update=False,
+):
     """`StalwartAdmin` dont l'API de gestion est remplacée par des doublures.
 
     `objects_by_type` associe un type d'objet JMAP (`NetworkListener`, `MtaRoute`,
     `MtaOutboundStrategy`…) à la liste d'objets rendue par `_objects`. Le singleton
     `MtaOutboundStrategy` est lu par `/get` (jamais `/query`, qui répondrait
-    `unknownMethod`). `record` retient les appels `x:<Type>/get` et `x:<Type>/set`.
+    `unknownMethod`) et **modifié en place** par `/set update`, comme le ferait
+    Stalwart : la **relecture de confirmation** voit donc la règle réellement
+    écrite. `record` retient les appels `x:<Type>/get` et `x:<Type>/set` ;
+    `refuse_route_update` fait refuser l'écriture de la **route** (`MtaRoute`) et
+    `refuse_strategy_update` celle de la **stratégie sortante** — l'un comme l'autre
+    renvoie un `notUpdated` (refus **certain**, traité comme un échec).
     """
     from app.services.stalwart_admin import StalwartAdmin
 
@@ -744,6 +779,20 @@ def _admin_with(objects_by_type, record=None):
         record.append((method, arguments))
         if method == "x:MtaOutboundStrategy/get":
             return {"list": objects_by_type.get("MtaOutboundStrategy", [])}
+        if method == "x:MtaOutboundStrategy/set":
+            update = arguments.get("update") or {}
+            if refuse_strategy_update:
+                return {"notUpdated": {target: {"type": "serverFail"} for target in update}}
+            for target, patch in update.items():
+                for strategy in objects_by_type.setdefault("MtaOutboundStrategy", []):
+                    if strategy.get("id") == target:
+                        strategy.update(patch)
+            return {"updated": {target: None for target in update}}
+        if method == "x:MtaRoute/set":
+            if refuse_route_update:
+                update = arguments.get("update") or {}
+                return {"notUpdated": {target: {"type": "serverFail"} for target in update}}
+            return {"created": {}, "updated": {}}
         return {}
 
     admin._objects = fake_objects
@@ -1272,6 +1321,7 @@ def test_ensure_outbound_relay_creates_route_and_selects_it():
             username="pierre",
             password_variable="PIERRE_RELAY_PASSWORD",
             name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
         )
     )
     assert created is True
@@ -1294,11 +1344,151 @@ def test_ensure_outbound_relay_creates_route_and_selects_it():
         args for method, args in record if method == "x:MtaOutboundStrategy/set"
     )
     expression = strategy_call["update"]["singleton"]["route"]
-    assert expression["else"] == "'smarthost'"
+    # La remise **locale** reste prioritaire ; le relais n'est sélectionné que pour
+    # un expéditeur **authentifié** d'un domaine **activé** ; tout autre cas suit la
+    # règle précédente (`else` = route MX directe).
     assert expression["match"]["0"] == {
         "if": "is_local_domain(rcpt_domain)",
         "then": "'local'",
     }
+    assert expression["match"]["1"] == {
+        "if": "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'",
+        "then": "'smarthost'",
+    }
+    assert expression["else"] == "'mx'"
+
+
+def test_outbound_route_expression_keeps_one_branch_per_domain():
+    """Chaque domaine activé porte **sa** branche ; la locale reste en tête."""
+    from app.services.stalwart_admin import StalwartAdmin
+
+    expression = StalwartAdmin._relay_route_expression(
+        "smarthost",
+        domains=["hotel-pilote.pierre-ai.fr", "autre-hotel.pierre-ai.fr"],
+        fallback="'mx'",
+    )
+    assert expression["match"]["0"]["then"] == "'local'"
+    assert expression["match"]["1"] == {
+        "if": "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'",
+        "then": "'smarthost'",
+    }
+    assert expression["match"]["2"] == {
+        "if": "source == 'authenticated' && sender_domain == 'autre-hotel.pierre-ai.fr'",
+        "then": "'smarthost'",
+    }
+    assert expression["else"] == "'mx'"
+
+
+def test_outbound_route_expression_refuses_a_malformed_domain():
+    """Un domaine hors forme est refusé **avant** d'être inséré dans l'expression."""
+    from app.services.stalwart_admin import StalwartAdmin
+
+    with pytest.raises(ValueError):
+        StalwartAdmin._relay_route_expression(
+            "smarthost", domains=["hotel pilote"], fallback="'mx'"
+        )
+
+
+# --- Routage sortant : la route **sélectionnée** selon le contexte d'enveloppe -------
+# La règle de relais est une **expression** Stalwart évaluée par le serveur : on la
+# vérifie ici en évaluant ses branches pour chaque contexte — remise **locale**,
+# domaine **activé** (relais), autre hôtel (règle précédente), expéditeur **non
+# authentifié**. Le relais n'est retenu que sur l'**identité SMTP validée côté
+# serveur** (`source == 'authenticated'`) **et** le domaine de l'**enveloppe**.
+
+
+def _route_for(expression, *, rcpt_domain, sender_domain, source, local_domains):
+    """Route **sélectionnée** par une expression sortante, pour un contexte donné.
+
+    Reproduit l'évaluation Stalwart : la **première** branche dont la condition est
+    vraie l'emporte, sinon la règle `else`. Seules les deux formes de condition
+    produites par `_relay_route_expression` sont reconnues — une condition inconnue
+    fait **échouer** le test plutôt que de passer silencieusement.
+    """
+
+    def holds(condition: str) -> bool:
+        if condition == "is_local_domain(rcpt_domain)":
+            return rcpt_domain in local_domains
+        match = re.fullmatch(
+            r"source == '([^']*)' && sender_domain == '([^']*)'", condition
+        )
+        if match is None:
+            raise AssertionError(f"condition de route inconnue : {condition!r}")
+        return source == match.group(1) and sender_domain == match.group(2)
+
+    branches = sorted(expression["match"].items(), key=lambda item: int(item[0]))
+    for _, branch in branches:
+        if holds(branch["if"]):
+            return branch["then"]
+    return expression["else"]
+
+
+def _pilot_route_expression():
+    from app.services.stalwart_admin import StalwartAdmin
+
+    return StalwartAdmin._relay_route_expression(
+        "smarthost", domains=["hotel-pilote.pierre-ai.fr"], fallback="'mx'"
+    )
+
+
+def test_route_selects_the_relay_for_the_activated_hotel():
+    """Hôtel **activé** vers l'extérieur → relais Brevo."""
+    expression = _pilot_route_expression()
+    assert _route_for(
+        expression,
+        rcpt_domain="gmail.com",
+        sender_domain="hotel-pilote.pierre-ai.fr",
+        source="authenticated",
+        local_domains={"hotel-pilote.pierre-ai.fr"},
+    ) == "'smarthost'"
+
+
+def test_route_keeps_the_previous_rule_for_another_hotel():
+    """Autre hôtel vers l'extérieur → règle précédente (MX direct), jamais le relais.
+
+    On vérifie la route **sélectionnée** par l'expression, **indépendamment** de la
+    possibilité de livrer en direct sur le port 25.
+    """
+    expression = _pilot_route_expression()
+    selected = _route_for(
+        expression,
+        rcpt_domain="outlook.com",
+        sender_domain="hotel-b.localhost",
+        source="authenticated",
+        local_domains={"hotel-pilote.pierre-ai.fr", "hotel-b.localhost"},
+    )
+    assert selected == "'mx'"
+
+
+def test_route_keeps_local_delivery_first():
+    """Destinataire **hébergé** → remise locale, même pour l'hôtel activé."""
+    expression = _pilot_route_expression()
+    assert _route_for(
+        expression,
+        rcpt_domain="hotel-pilote.pierre-ai.fr",
+        sender_domain="hotel-pilote.pierre-ai.fr",
+        source="authenticated",
+        local_domains={"hotel-pilote.pierre-ai.fr"},
+    ) == "'local'"
+
+
+def test_route_ignores_an_unauthenticated_sender():
+    """Un expéditeur **non authentifié** ne sélectionne **pas** le relais.
+
+    Un simple en-tête `From` — ou un message entrant usurpant le domaine pilote
+    (`source` ≠ `authenticated` : `unauthenticated`, `dmarc_pass`, `unknown`…) —
+    reste sur la règle précédente. Seul un expéditeur SMTP **validé côté serveur**
+    ouvre le relais.
+    """
+    expression = _pilot_route_expression()
+    for source in ("unauthenticated", "dmarc_pass", "unknown", "autogenerated"):
+        assert _route_for(
+            expression,
+            rcpt_domain="gmail.com",
+            sender_domain="hotel-pilote.pierre-ai.fr",
+            source=source,
+            local_domains={"hotel-pilote.pierre-ai.fr"},
+        ) == "'mx'"
 
 
 def test_ensure_outbound_relay_updates_existing_route():
@@ -1316,6 +1506,7 @@ def test_ensure_outbound_relay_updates_existing_route():
             username="",
             password_variable="PIERRE_RELAY_PASSWORD",
             name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
         )
     )
     assert created is False
@@ -1325,15 +1516,26 @@ def test_ensure_outbound_relay_updates_existing_route():
     assert route_call["update"]["r1"]["auth"] == {"@type": "None"}
 
 
-def test_ensure_outbound_relay_requires_host_and_name():
+def test_ensure_outbound_relay_requires_host_name_and_domains():
     admin = _admin_with({"MtaRoute": [], "MtaOutboundStrategy": []})
     with pytest.raises(ValueError):
         asyncio.run(
-            admin.ensure_outbound_relay(host="", password_variable="X", name="smarthost")
+            admin.ensure_outbound_relay(
+                host="", password_variable="X", name="smarthost", domains=["a.test"]
+            )
         )
     with pytest.raises(ValueError):
         asyncio.run(
-            admin.ensure_outbound_relay(host="h.test", password_variable="X", name="")
+            admin.ensure_outbound_relay(
+                host="h.test", password_variable="X", name="", domains=["a.test"]
+            )
+        )
+    # Sans domaine **activé**, aucun relais : sinon tout le distant partirait au relais.
+    with pytest.raises(ValueError):
+        asyncio.run(
+            admin.ensure_outbound_relay(
+                host="h.test", password_variable="X", name="smarthost", domains=[]
+            )
         )
 
 
@@ -1350,7 +1552,10 @@ def test_outbound_strategy_is_read_by_get_never_by_query():
     )
     asyncio.run(
         admin.ensure_outbound_relay(
-            host="smtp.relay.test", password_variable="PIERRE_RELAY_PASSWORD", name="smarthost"
+            host="smtp.relay.test",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
         )
     )
     reads = [args for method, args in record if method == "x:MtaOutboundStrategy/get"]
@@ -1377,27 +1582,34 @@ def test_ensure_outbound_relay_captures_the_previous_route():
             host="smtp.relay.test",
             password_variable="PIERRE_RELAY_PASSWORD",
             name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
             on_previous=previous.append,
         )
     )
     assert previous == [{"else": "'mx'"}]
 
 
-def test_ensure_outbound_relay_reports_the_default_previous_route_when_missing():
-    """Sans stratégie préexistante, `on_previous` reçoit la règle **d'origine**."""
-    from app.services.stalwart_admin import DEFAULT_OUTBOUND_ROUTE
+def test_ensure_outbound_relay_stops_when_the_singleton_is_missing():
+    """Sans stratégie lisible, l'activation **s'arrête** avant toute route créée.
 
-    previous: list = []
-    admin = _admin_with({"MtaRoute": [], "MtaOutboundStrategy": []})
-    asyncio.run(
-        admin.ensure_outbound_relay(
-            host="smtp.relay.test",
-            password_variable="PIERRE_RELAY_PASSWORD",
-            name="smarthost",
-            on_previous=previous.append,
+    Le singleton est un prérequis : son absence lève une erreur **explicite** et
+    aucune route `MtaRoute` n'est écrite — rien n'est laissé à moitié posé.
+    """
+    from app.services.jmap_client import JMAPError
+
+    record: list = []
+    admin = _admin_with({"MtaRoute": [], "MtaOutboundStrategy": []}, record)
+    with pytest.raises(JMAPError):
+        asyncio.run(
+            admin.ensure_outbound_relay(
+                host="smtp.relay.test",
+                password_variable="PIERRE_RELAY_PASSWORD",
+                name="smarthost",
+                domains=["hotel-pilote.pierre-ai.fr"],
+                on_previous=lambda *_: None,
+            )
         )
-    )
-    assert previous == [DEFAULT_OUTBOUND_ROUTE]
+    assert all(method != "x:MtaRoute/set" for method, _ in record)
 
 
 def test_restore_outbound_route_reinstalls_local_then_direct_mx():
@@ -1444,3 +1656,138 @@ def test_restore_outbound_route_requires_the_singleton():
     admin = _admin_with({"MtaOutboundStrategy": []})
     with pytest.raises(JMAPError):
         asyncio.run(admin.restore_outbound_route())
+
+
+def test_restore_outbound_route_reinstalls_the_captured_custom_rule():
+    """La règle **personnalisée** capturée est réinstallée **exactement**."""
+    strategy = {"id": "singleton", "route": {"else": "'relais-maison'"}}
+    objects = {"MtaRoute": [], "MtaOutboundStrategy": [strategy]}
+    admin = _admin_with(objects)
+
+    previous: list = []
+    asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp.relay.test",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="smarthost",
+            domains=["hotel-pilote.pierre-ai.fr"],
+            on_previous=previous.append,
+        )
+    )
+    assert previous == [{"else": "'relais-maison'"}]
+    asyncio.run(admin.restore_outbound_route(previous[0]))
+    # L'expression restaurée est **celle conservée**, sans normalisation.
+    assert objects["MtaOutboundStrategy"][0]["route"] == previous[0]
+
+
+def test_select_route_stops_when_the_singleton_is_missing():
+    """Sans singleton, `_select_route` échoue **sans** écrire de règle."""
+    from app.services.jmap_client import JMAPError
+
+    record: list = []
+    admin = _admin_with({"MtaOutboundStrategy": []}, record)
+    with pytest.raises(JMAPError):
+        asyncio.run(
+            admin._select_route(
+                "smarthost", domains=["hotel-pilote.pierre-ai.fr"], strategy=None
+            )
+        )
+    assert all(method != "x:MtaOutboundStrategy/set" for method, _ in record)
+
+
+def test_select_route_confirms_by_reading_back():
+    """L'activation **relit** la stratégie et vérifie la règle effective."""
+    record: list = []
+    strategy = {"id": "singleton", "route": {"else": "'mx'"}}
+    admin = _admin_with({"MtaOutboundStrategy": [strategy]}, record)
+    asyncio.run(
+        admin._select_route(
+            "smarthost", domains=["hotel-pilote.pierre-ai.fr"], strategy=strategy
+        )
+    )
+    # Une écriture unique, puis une **relecture** de confirmation.
+    assert [m for m, _ in record].count("x:MtaOutboundStrategy/set") == 1
+    assert "x:MtaOutboundStrategy/get" in [m for m, _ in record]
+    assert strategy["route"]["match"]["1"]["then"] == "'smarthost'"
+
+
+def test_select_route_treats_a_refused_update_as_failure():
+    """`notUpdated` est un **échec** : la règle refusée n'est pas confirmée."""
+    from app.services.jmap_client import JMAPError
+
+    strategy = {"id": "singleton", "route": {"else": "'mx'"}}
+    admin = _admin_with(
+        {"MtaOutboundStrategy": [strategy]}, refuse_strategy_update=True
+    )
+    with pytest.raises(JMAPError) as excinfo:
+        asyncio.run(
+            admin._select_route(
+                "smarthost", domains=["hotel-pilote.pierre-ai.fr"], strategy=strategy
+            )
+        )
+    assert "notUpdated" in str(excinfo.value)
+    # La règle effective reste inchangée (aucune modification annoncée).
+    assert strategy["route"] == {"else": "'mx'"}
+
+
+def test_ensure_outbound_relay_reports_a_refused_route_write():
+    """Une écriture de **route** refusée est traitée comme un échec explicite."""
+    from app.services.jmap_client import JMAPError
+
+    admin = _admin_with(
+        {
+            "MtaRoute": [{"id": "r1", "name": "smarthost", "host": "ancien.test"}],
+            "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+        },
+        refuse_route_update=True,
+    )
+    with pytest.raises(JMAPError) as excinfo:
+        asyncio.run(
+            admin.ensure_outbound_relay(
+                host="smtp.relay.test",
+                password_variable="PIERRE_RELAY_PASSWORD",
+                name="smarthost",
+                domains=["hotel-pilote.pierre-ai.fr"],
+            )
+        )
+    assert "notUpdated" in str(excinfo.value)
+
+
+def test_ensure_outbound_relay_signals_a_leftover_route_when_activation_fails():
+    """Route écrite mais activation refusée : l'état effectif est **signalé**.
+
+    La route a été écrite, mais la stratégie n'a pas été confirmée : le message
+    distingue explicitement ce qui **reste en place** (`relayLeftoverRoute`).
+    """
+    from app.services.jmap_client import JMAPError
+
+    admin = _admin_with(
+        {
+            "MtaRoute": [],
+            "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+        },
+        refuse_strategy_update=True,
+    )
+    with pytest.raises(JMAPError) as excinfo:
+        asyncio.run(
+            admin.ensure_outbound_relay(
+                host="smtp.relay.test",
+                password_variable="PIERRE_RELAY_PASSWORD",
+                name="smarthost",
+                domains=["hotel-pilote.pierre-ai.fr"],
+            )
+        )
+    assert "relayLeftoverRoute" in str(excinfo.value)
+
+
+def test_restore_outbound_route_reports_a_refused_write():
+    """Une restauration refusée (`notUpdated`) lève, au lieu d'annoncer un succès."""
+    from app.services.jmap_client import JMAPError
+
+    admin = _admin_with(
+        {"MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}]},
+        refuse_strategy_update=True,
+    )
+    with pytest.raises(JMAPError) as excinfo:
+        asyncio.run(admin.restore_outbound_route())
+    assert "notUpdated" in str(excinfo.value)

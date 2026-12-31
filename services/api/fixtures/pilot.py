@@ -169,10 +169,14 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
     # prestataire. Renseigné, il est garanti (idempotent) — le mot de passe n'est
     # **jamais** transmis ici : Stalwart lit **sa** variable d'environnement
     # (`relay["password_var"]`, injectée dans le service Stalwart par Compose),
-    # dont on ne journalise que la **présence**. La règle sortante **précédente**
-    # est conservée pour une **restauration explicite**
-    # (`StalwartAdmin.restore_outbound_route`) : la remise MX directe reste
-    # disponible.
+    # dont on ne journalise que la **présence**. Le relais n'est **pas** appliqué à
+    # tout le courrier distant : seuls les domaines **activés**
+    # (`PREPROD_RELAY_DOMAINS`, distincts d'`INVITE_SENDER_DOMAINS`) et un expéditeur
+    # **authentifié** y sont acheminés ; la remise **locale** reste prioritaire et
+    # tout autre cas garde la règle sortante précédente (MX direct par défaut). La
+    # règle sortante **précédente** est conservée pour une **restauration
+    # explicite** (`StalwartAdmin.restore_outbound_route`) : la remise MX directe
+    # reste disponible.
     if relay is not None:
         previous: list[dict] = []
         created = await admin.ensure_outbound_relay(
@@ -182,12 +186,14 @@ async def provision(conn, admin: StalwartAdmin, *, log=print) -> None:
             password_variable=relay["password_var"],
             name=relay["name"],
             implicit_tls=relay["implicit_tls"],
+            domains=relay["domains"],
             on_previous=previous.append,
         )
         log(
             f"🔀 Relais sortant {'créé' if created else 'mis à jour'} : "
             f"{relay['host']}:{relay['port']} (route « {relay['name']} », "
-            f"secret référencé « {relay['password_var']} » présent)"
+            f"secret référencé « {relay['password_var']} » présent, "
+            f"domaines activés : {', '.join(relay['domains'])})"
         )
         if previous:
             log(

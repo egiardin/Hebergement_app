@@ -244,10 +244,15 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
 - **Relais sortant Stalwart → prestataire SMTP** — `PREPROD_RELAY_HOST` (vide =
   route MX par défaut **intacte**), `PREPROD_RELAY_PORT` (défaut `587`),
   `PREPROD_RELAY_IMPLICIT_TLS` (défaut `false` = STARTTLS), `PREPROD_RELAY_USER`,
-  `PREPROD_RELAY_PASSWORD_VAR` (défaut `PIERRE_RELAY_PASSWORD`) et
-  `PREPROD_RELAY_NAME` (défaut `smarthost`). **Aucun secret dans le dépôt** : le mot
-  de passe est lu par **Stalwart** dans sa **propre** variable
-  d'environnement (`PIERRE_RELAY_PASSWORD`), renseignée au déploiement. Voir §7.4.
+  `PREPROD_RELAY_PASSWORD_VAR` (défaut `PIERRE_RELAY_PASSWORD`),
+  `PREPROD_RELAY_NAME` (défaut `smarthost`) et `PREPROD_RELAY_DOMAINS` (CSV, vide par
+  défaut). **Aucun secret dans le dépôt** : le mot de passe est lu par **Stalwart**
+  dans sa **propre** variable d'environnement (`PIERRE_RELAY_PASSWORD`), renseignée
+  au déploiement. Le relais n'est **pas** appliqué à **tout** le courrier distant :
+  seuls les **domaines activés** (`PREPROD_RELAY_DOMAINS`) **et** un expéditeur
+  **authentifié côté serveur** y sont acheminés ; la remise **locale** reste
+  prioritaire et **tout autre cas** garde la règle précédente (route MX directe par
+  défaut). Voir §7.4.
 - **Build React depuis un clone propre** : même service `web-build` que §1
   (image dédiée, `dist/` publié dans le volume `web_dist`), Caddy ne démarre
   qu'après succès du build. Aucun `npm run build` manuel n'est nécessaire.
@@ -351,35 +356,39 @@ Les enregistrements ci-dessous ne concernent **que** le sous-domaine de recette 
 
 | Type | Nom | Valeur | Rôle |
 | --- | --- | --- | --- |
-| MX | `hotel-pilote.pierre-ai.fr` | `mail.hotel-pilote.pierre-ai.fr` (priorité 10) | réception SMTP du sous-domaine |
+| MX | `hotel-pilote.pierre-ai.fr` | `mail.hotel-pilote.pierre-ai.fr` (priorité 10) | réception SMTP du sous-domaine (**maintenue vers Stalwart**) |
 | A | `mail.hotel-pilote.pierre-ai.fr` | `IP_PUBLIQUE` | serveur SMTP/IMAP Stalwart |
-| TXT | `hotel-pilote.pierre-ai.fr` | `v=spf1 include:<relais> mx -all` | SPF (**voir ci-dessous**) |
-| TXT | `_dmarc.hotel-pilote.pierre-ai.fr` | `v=DMARC1; p=quarantine; rua=mailto:admin@pierre-ai.fr` | DMARC |
-| TXT | `<sélecteur>._domainkey.hotel-pilote.pierre-ai.fr` | clé DKIM **publique** publiée par Stalwart | DKIM |
+| TXT | `hotel-pilote.pierre-ai.fr` | `v=spf1 include:<spf-brevo> mx -all` | SPF — `include` = valeur **générée par Brevo** (**voir ci-dessous**) |
+| TXT | `_dmarc.hotel-pilote.pierre-ai.fr` | valeur DMARC **générée par Brevo** (défaut `v=DMARC1; p=quarantine; rua=mailto:…`) | DMARC |
+| TXT | `<sélecteur-brevo>._domainkey.hotel-pilote.pierre-ai.fr` | clé DKIM **publique générée par Brevo** | DKIM |
 
-**SPF adapté au relais sortant retenu.** Le sortant ne part plus des IP de
-`IP_PUBLIQUE` : il part du **prestataire SMTP** (§7.4). Deux cas :
+**Valeurs DNS : reprendre celles générées par Brevo, une par une.** Pour le
+domaine `hotel-pilote.pierre-ai.fr`, la console Brevo (Senders & IP ›
+Domaines › *authentifier un domaine*) génère trois enregistrements **à recopier
+tels quels** dans la zone du sous-domaine — il ne s'agit **pas** de valeurs
+génériques :
 
-- **Le prestataire ne réécrit pas l'expéditeur d'enveloppe** (`Return-Path` reste
-  `…@hotel-pilote.pierre-ai.fr`) : ajouter son **`include:`** dans le SPF du
-  sous-domaine — `v=spf1 include:<spf-du-prestataire> mx -all` (la valeur de
-  l'`include` est fournie par le prestataire). `mx` couvre l'entrant ; l'`include`
-  couvre le sortant.
-- **Le prestataire réécrit l'expéditeur** vers son propre domaine de rebond :
-  l'`include` est **inutile** (la vérification porte sur le domaine du
-  prestataire), et l'alignement DMARC repose alors sur **DKIM** — d'où la
-  nécessité de la clé DKIM ci-dessous.
+1. le **code d'authentification** Brevo (souvent un `TXT` de vérification à publier
+   d'abord) ;
+2. la clé **DKIM** publique et **son sélecteur** propres au domaine ;
+3. l'`include` **SPF** que Brevo fournit pour **ce** domaine — c'est **cette**
+   valeur qui remplace `<spf-brevo>` ci-dessus.
 
-**DKIM.** Stalwart signe le courrier du sous-domaine avec un sélecteur ; sa clé
-**publique** se publie en `TXT <sélecteur>._domainkey.hotel-pilote.pierre-ai.fr`
-(la clé **privée** reste côté Stalwart). Un alignement DKIM `pass` suffit à
-satisfaire DMARC même si SPF n'est pas aligné après réécriture par le relais.
+Ne **pas** ajouter d'`include` SPF générique « relais » : l'ancienne instruction
+`v=spf1 include:<relais> mx -all` (un `include` indifférencié) ne correspond à
+aucune valeur Brevo et est **retirée**. `mx` couvre la **réception** du
+sous-domaine ; l'`include` Brevo couvre son **émission**. Le **MX du pilote reste
+dirigé vers Stalwart** (`mail.hotel-pilote.pierre-ai.fr`) : Brevo n'intervient
+qu'en **émission** (`587`, §7.4), jamais en réception.
 
-**DMARC.** `p=quarantine` suffit pour la recette ; `p=none` peut être utilisé le
-temps de la mise au point (pour **observer** les résultats avec `rua`, sans
-bloquer). Ces entrées ne concernent **que** le sous-domaine de recette
-`hotel-pilote.pierre-ai.fr` : le SPF/DKIM/DMARC de `pierre-ai.fr` (courrier
-**existant**) n'est **pas** modifié.
+**DKIM / DMARC.** Brevo **signe** le courrier du domaine : sa clé **publique** se
+publie en `TXT <sélecteur-brevo>._domainkey.hotel-pilote.pierre-ai.fr` (la clé
+**privée** reste chez Brevo). Publier aussi la **politique DMARC** fournie par
+Brevo. L'**alignement** repose sur DKIM : un `dkim=pass` aligné satisfait DMARC
+même lorsque le `Return-Path` est réécrit par le relais. Ces entrées ne concernent
+**que** le sous-domaine de recette `hotel-pilote.pierre-ai.fr` : le SPF/DKIM/DMARC
+de `pierre-ai.fr` (courrier **existant**) n'est **pas** modifié — l'`include` Brevo
+**n'est pas** ajouté à la zone racine.
 
 ### Ports Azure nécessaires (groupe de sécurité réseau / NSG)
 
@@ -1161,10 +1170,12 @@ deux sens sur le sous-domaine de recette — l'entrant par la **réception 25**
 
 Le trajet **Stalwart → boîte externe** passe par le **prestataire SMTP authentifié**
 retenu. Le provisionnement du pilote **crée la route `Relay`** et **sélectionne**
-cette route pour le courrier **distant** (le courrier **local**, lui, reste remis
-dans les boîtes du serveur) — `StalwartAdmin.ensure_outbound_relay`, **idempotent**.
-**Aucune valeur de secret n'est affichée ici** : renseigner les variables dans
-`PATH_TO_ENV` sur la **machine serveur** (§2), jamais dans le dépôt.
+cette route pour le courrier **distant des domaines activés**
+(`PREPROD_RELAY_DOMAINS`) dont l'expéditeur est **authentifié côté serveur** ; le
+courrier **local** reste remis dans les boîtes du serveur, et **tout le reste** garde
+la règle précédente (MX direct) — `StalwartAdmin.ensure_outbound_relay`,
+**idempotent**. **Aucune valeur de secret n'est affichée ici** : renseigner les
+variables dans `PATH_TO_ENV` sur la **machine serveur** (§2), jamais dans le dépôt.
 
 | Champ (variable) | À renseigner | Exemple / défaut |
 | --- | --- | --- |
@@ -1174,6 +1185,7 @@ dans les boîtes du serveur) — `StalwartAdmin.ensure_outbound_relay`, **idempo
 | **Utilisateur SMTP** (`PREPROD_RELAY_USER`) | identifiant du relais fourni par le prestataire | — |
 | **Mot de passe — variable** (`PREPROD_RELAY_PASSWORD_VAR`) | **nom** de la variable d'environnement lue par Stalwart | `PIERRE_RELAY_PASSWORD` |
 | **Nom de la route** (`PREPROD_RELAY_NAME`) | nom de la route `Relay` côté Stalwart | `smarthost` |
+| **Domaines relayés** (`PREPROD_RELAY_DOMAINS`) | domaines dont le courrier distant passe par le prestataire (CSV) | `hotel-pilote.pierre-ai.fr` (**vide = aucun relais**) |
 
 Deux secrets **côté serveur** (jamais dans le dépôt) :
 
@@ -1220,17 +1232,49 @@ route n'est **jamais** déclarée utilisable à tort. Un relais **non** configur
 (`PREPROD_RELAY_HOST` vide, recette **locale** sans relais) laisse la route MX par
 défaut **intacte**.
 
-**Trois trajets distincts** — à ne pas confondre :
+**Les deux trajets réellement utilisés par la préprod** — à ne pas confondre :
 
-1. **25 entrant** : Internet → Stalwart (courrier du sous-domaine, §7.1) ;
-2. **587 interne** : Pierre → Stalwart (soumission STARTTLS des invitations) ;
-3. **Stalwart → prestataire externe** : la route `Relay` ci-dessus, authentifiée.
+1. **API → Stalwart (interne, `587`) → Brevo** — *invitations*. L'API (`SMTP_HOST=stalwart`,
+   `SMTP_PORT=587`, `SMTP_STARTTLS=true`) ouvre une session **STARTTLS** vers Stalwart,
+   s'authentifie (`SMTP_USER`/`SMTP_PASSWORD`), puis Stalwart **router** le message
+   distant vers **Brevo** par la route `Relay` (§2, `PREPROD_RELAY_DOMAINS`). Seul le
+   **premier** saut est fait par l'API ; le second est fait par Stalwart.
+2. **Stalwart → Brevo (`587`, sortant authentifié)** — *courrier des boîtes du pilote*
+   (`reservation@`, `direction@`, …). Stalwart ouvre une session **STARTTLS** vers
+   `smtp-relay.brevo.com:587` avec le secret du relais (`PIERRE_RELAY_PASSWORD`) et
+   remet le message distant à Brevo.
+
+Le trajet **25 entrant** (`Internet → Stalwart`) reste **indépendant** : il porte la
+**réception** du sous-domaine (§7.1) et ne passe **jamais** par Brevo.
+
+**STARTTLS : certificat ET nom d'hôte validés, sur les deux trajets.** Pour les deux
+sauts ci-dessus, la validation **n'est pas désactivée** :
+
+- **API → Stalwart** : `mailer.starttls_context()` construit un contexte
+  `ssl.create_default_context()` — `CERT_REQUIRED` **et** `check_hostname=True` par
+  défaut. L'API vérifie donc le **certificat** présenté par Stalwart **et** que son
+  **nom** couvre bien l'hôte utilisé (`SMTP_HOST=stalwart`). Un certificat auto-signé
+  ou un nom non couvert fait **échouer** l'envoi (jamais de repli silencieux en
+  clair) : c'est le comportement attendu, à confirmer en recette.
+- **Stalwart → Brevo** : Stalwart valide de même le certificat **et** le nom
+  `smtp-relay.brevo.com` sur la session `587` (Brevo présente un certificat valide
+  pour ce nom). Une erreur de nom/hôte ou un certificat non couvert laisse le message
+  **en file** (§7.6), avec le code SMTP correspondant.
+
+> **À vérifier en recette (bloquant si absent).** Sur la pile de test, contrôler le
+> **nom présenté par Stalwart** sur `587` contre `SMTP_HOST` : si le certificat
+> présenté **ne couvre pas** ce nom, la règle est de **corriger le nom** (et, si
+> besoin, le certificat de la pile de test) **sans désactiver la validation** — jamais
+> `check_hostname=False` ni `CERT_NONE`. Consigner ici le résultat des deux
+> vérifications (`openssl s_client -starttls smtp -connect stalwart:587` côté interne,
+> et `-connect smtp-relay.brevo.com:587` côté Brevo).
 
 Le prestataire doit **autoriser** : les **expéditeurs d'invitation**
 (`invitations@hotel-pilote.pierre-ai.fr`) **et** les **adresses des boîtes du
 pilote** (`reservation@`, `direction@`, …) en `From`/`Return-Path`. Une fois le
-relais posé, un **courrier distant** doit ressortir par le prestataire : la route
-`Relay` remplace la remise MX directe.
+relais posé, un **courrier distant d'un domaine activé** (`PREPROD_RELAY_DOMAINS`,
+expéditeur authentifié) doit ressortir par le prestataire : la route `Relay` prend
+alors le pas sur la remise MX directe — **et seulement dans ce cas**.
 
 ### 7.5 Recette rejouée (A → E)
 
@@ -1305,11 +1349,11 @@ le prestataire (From/Return-Path à faire whitelister).
 
 ### 7.7 Brevo SMTP — variables VM et recette Gmail/Outlook
 
-Brevo est **sélectionnable par configuration SMTP** : le relais sortant (§7.4) est
-un prestataire SMTP `587` **STARTTLS** dont le **certificat et le nom** sont
-**validés** (`ssl.create_default_context`), et l'**expéditeur des invitations** est
-**résolu côté serveur** à partir de l'organisation (§2). Le mode `outbox` reste le
-défaut de développement ; l'envoi réel s'active par `INVITE_MAIL_MODE=smtp`.
+Brevo est **sélectionnable par configuration SMTP** : c'est le prestataire du relais
+sortant (§7.4), un SMTP `587` **STARTTLS** dont le **certificat et le nom** sont
+**validés** (`ssl.create_default_context`). Le mode `outbox` reste le **défaut de
+développement** (le message est écrit en base, lisible par l'API) ; l'envoi réel
+s'active par `INVITE_MAIL_MODE=smtp`.
 
 **Variables à renseigner sur la VM** (fichier d'environnement, **hors dépôt**) :
 
@@ -1322,44 +1366,96 @@ défaut de développement ; l'envoi réel s'active par `INVITE_MAIL_MODE=smtp`.
 | `PREPROD_RELAY_PASSWORD_VAR` | **nom** du secret lu par Stalwart | `PIERRE_RELAY_PASSWORD` |
 | `PREPROD_RELAY_PASSWORD` | valeur du secret (jamais affichée) | *(hors dépôt)* |
 | `PREPROD_RELAY_NAME` | nom de la route sortante | `smarthost` |
+| **`PREPROD_RELAY_DOMAINS`** | **domaines dont le courrier distant passe par Brevo** (CSV) | `hotel-pilote.pierre-ai.fr` |
 | `INVITE_MAIL_MODE` | envoi réel (sinon `outbox`) | `smtp` |
 | `INVITE_BASE_URL` | liens d'activation **en préprod** | `https://app-test.pierre-ai.fr` |
-| `INVITE_SENDER_DOMAINS` | hôtels **explicitement activés** (CSV) | `hotel-pilote.pierre-ai.fr` |
+| `INVITE_SENDER_DOMAINS` | hôtels **explicitement activés** pour **choisir l'expéditeur** d'invitation (CSV) | `hotel-pilote.pierre-ai.fr` |
 | `INVITE_SENDER_LOCAL_PART` | partie locale de l'expéditeur activé | `invitations` |
-| `SMTP_HOST` / `SMTP_PORT` | relais **interne** de soumission (§7.4, trajet 2) | `stalwart` / `587` |
+| `SMTP_HOST` / `SMTP_PORT` | relais **interne** de soumission (§7.4, trajet 1) | `stalwart` / `587` |
 | `SMTP_STARTTLS` | STARTTLS + validation du certificat | `true` |
 | `SMTP_FROM` | expéditeur **historique** (hôtels non activés) | `invitations@pierre-ai.fr` |
 | `SMTP_USER` / `SMTP_PASSWORD` | compte de soumission du relais interne | *(hors dépôt)* |
 
-**Cloisonnement des expéditeurs.** Seuls les domaines listés dans
-`INVITE_SENDER_DOMAINS` envoient sous **leur** adresse
-`<INVITE_SENDER_LOCAL_PART>@<domaine>` (`invitations@hotel-pilote.pierre-ai.fr` pour
-le pilote) ; **tout autre hôtel** garde l'expéditeur **historique** (`SMTP_FROM`,
-`invitations@pierre-ai.fr` par défaut). Le choix vaut pour le **premier admin**, les
-**invitations d'équipe** et les **relances**, et il est **côté serveur** : l'API ne
-porte **aucun** champ d'expéditeur. Une invitation de l'hôtel A **ne part jamais**
-sous l'identité d'un autre hôtel.
+**Deux réglages distincts — ne pas les confondre.**
+
+- **`PREPROD_RELAY_DOMAINS` — « quels domaines passent par Brevo ».** C'est le seul
+  réglage qui **active le relais** : le provisionnement du pilote construit la route
+  sortante pour **ces** domaines. Un courrier distant n'est remis à Brevo **que** si
+  le **domaine de l'enveloppe de l'expéditeur** y figure **et** que l'expéditeur est
+  **authentifié côté serveur** (§2, §7.4). Tout le reste — remise **locale** d'abord,
+  puis **route précédente** (MX direct) — reste sur le comportement antérieur, y
+  compris les **routes personnalisées** déjà configurées. Sans cette variable
+  (vide), **aucun** courrier distant ne part par Brevo.
+- **`INVITE_SENDER_DOMAINS` — « qui a le droit d'envoyer sous quel expéditeur ».** Ce
+  réglage ne concerne **que le `From` des invitations** : seuls les domaines listés
+  envoient depuis `<INVITE_SENDER_LOCAL_PART>@<domaine>`
+  (`invitations@hotel-pilote.pierre-ai.fr`) ; **tout autre hôtel** garde l'expéditeur
+  **historique** (`SMTP_FROM`). Il **ne** décide **pas** si le courrier passe par
+  Brevo : c'est `PREPROD_RELAY_DOMAINS` qui le décide.
+
+> **Sécurité du routage.** La décision s'appuie sur l'**identité SMTP validée côté
+> serveur** (`source == 'authenticated'`) **et** le **domaine de l'enveloppe**
+> (`sender_domain`) — **pas** sur l'en-tête `From` visible. Un message **entrant**
+> usurpant `@hotel-pilote.pierre-ai.fr` (donc **non authentifié**) n'est **jamais**
+> routé vers Brevo : il retombe sur la règle précédente. L'envoi **direct par MX**
+> reste disponible pour tout ce qui n'est pas explicitement activé.
+
+**Cloisonnement des expéditeurs d'invitation.** `INVITE_SENDER_DOMAINS` pilote le
+`From` des invitations pour les **trois parcours** — **premier admin**, **invitation
+d'équipe** et **relance** —, **entièrement côté serveur** (l'API ne porte **aucun**
+champ d'expéditeur) :
+
+| Parcours | Domaine activé (`invitations@hotel-pilote.pierre-ai.fr`) | Autre hôtel (historique `SMTP_FROM`) |
+| --- | --- | --- |
+| **Premier admin** | expéditeur du pilote | `invitations@pierre-ai.fr` |
+| **Invitation d'équipe** | expéditeur du pilote | `invitations@pierre-ai.fr` |
+| **Relance** | expéditeur du pilote | `invitations@pierre-ai.fr` |
+
+Une invitation de l'hôtel A **ne part jamais** sous l'identité d'un autre hôtel.
+**Liens d'activation** : `INVITE_BASE_URL=https://app-test.pierre-ai.fr` en préprod
+(un lien reçu pointe donc sur l'**environnement de recette** qui a créé
+l'invitation) ; le mode `outbox` reste le défaut **de développement**.
 
 **Restauration de la route sortante.** La stratégie `MtaOutboundStrategy` est lue par
-son **identifiant** (`singleton`, `StalwartAdmin`), puis mise à jour : la **remise
-locale** reste dans les boîtes et la **route MX directe** reste disponible. Après
-sélection d'un relais, `StalwartAdmin.restore_outbound_route` réinstalle
-**explicitement** la règle d'origine (`is_local_domain` → `local`, sinon `mx`).
+son **identifiant** (`singleton`, via `x:MtaOutboundStrategy/get`,
+`ids=["singleton"]`), puis mise à jour par `/set update` sur ce même identifiant
+(**jamais** par `/set create`). Le provisionnement **relit** la stratégie après
+écriture (un `notUpdated` est un **échec**) et conserve une **copie de la règle
+précédente** : `StalwartAdmin.restore_outbound_route` réinstalle **exactement**
+cette expression — **y compris une règle personnalisée** déjà en place, pas seulement
+le défaut `is_local_domain` → `local` / `mx`. Si la **lecture** échoue ou ne renvoie
+pas l'objet, l'activation s'arrête **avant toute modification des routes** ; si une
+écriture a eu lieu puis que l'activation échoue, l'état **effectif** est relu et tout
+**reliquat** est signalé explicitement.
 
-**Recette Gmail / Outlook (réception).** À jouer après §7.1/§7.4 :
+**Recette Gmail / Outlook — à jouer depuis la pile de test.** Domaine
+`hotel-pilote.pierre-ai.fr` **déjà authentifié** chez Brevo (§3 : code, DKIM, DMARC
+fournis par Brevo — **pas** d'`include` SPF générique), **clé SMTP de test**
+disponible et **deux boîtes de test autorisées** (Gmail et Outlook), avec des
+**comptes fictifs**. Chaque étape relève : **boîte de réception / indésirables /
+rejet / absence**, puis les résultats **SPF / DKIM / DMARC** lus dans les en-têtes
+**et l'alignement DMARC avec le `From` visible**.
 
-1. **Inviter une adresse Gmail** puis une adresse **Outlook** (`POST
-   /api/hotel/invitations`). **Contrôler** pour chacune :
-   - le message **arrive** (boîte de réception, ou **indésirables/spam** au premier
-     envoi) ;
-   - l'**expéditeur affiché** est `invitations@hotel-pilote.pierre-ai.fr` ;
-   - le **lien** ouvre `https://app-test.pierre-ai.fr/invitation/<jeton>` et
-     **active** le compte (`POST` d'acceptation → `201`).
-2. **Authentification du domaine chez Brevo** : dans la console Brevo, le domaine
-   `hotel-pilote.pierre-ai.fr` est **authentifié** ; publier les enregistrements
-   **DKIM** fournis et l'`include` **SPF** correspondant dans la zone DNS (§3). Sans
-   cet alignement, Gmail et Outlook classent en **spam**.
-3. **Résultat attendu** : les en-têtes du message reçu portent `spf=pass` **et**
-   `dkim=pass` ; après propagation DNS, le message **ne tombe pas en spam**. Un
-   message **resté en file** côté Stalwart s'inspecte par §7.6 (code SMTP et rejet du
-   prestataire).
+| Scénario | Boîte | À contrôler | SPF / DKIM / DMARC | Alignement DMARC |
+| --- | --- | --- | --- | --- |
+| **Invitation — premier admin** | Gmail | reçue sous `invitations@hotel-pilote.pierre-ai.fr` ; le lien ouvre `app-test` et **active** le compte | à relever | à confirmer avec le `From` |
+| **Invitation — équipe** | Outlook | idem, compte d'équipe | à relever | à confirmer |
+| **Invitation — relance** | les deux (**répartir**) | idem, même adresse ré-invitée | à relever | à confirmer |
+| **Message depuis la messagerie Pierre** (`reservation@`) | Gmail / Outlook | reçu ; **passage par Stalwart puis Brevo** confirmé | à relever | à confirmer |
+| **Remise locale** (`reservation@ → direction@`) | interne | reçue **sans** quitter Stalwart | n/a | n/a |
+| **Hôtel non activé** (domaine hors `PREPROD_RELAY_DOMAINS`) | externe | part par **MX direct**, **pas** Brevo | à relever | à confirmer |
+
+**Distinguer acceptation Brevo ≠ réception boîte.** Le `status: accepted` renvoyé par
+l'API **(ou par Stalwart)** prouve seulement que Brevo a **accepté** la soumission
+(§7.5, note D) : la **preuve finale** est la **réception effective dans la boîte
+destinataire** (tableau ci-dessus). Un message **resté en file** côté Stalwart
+s'inspecte par §7.6 (code SMTP et rejet du prestataire).
+
+Utiliser des **objets de test** distincts (un objet unique par scénario) pour
+retrouver les messages. **Hors des sorties, du dépôt et de la PR** : clés SMTP,
+secrets, **liens d'activation complets** et données personnelles.
+
+> **Si un prérequis manque** (clé SMTP de test, domaine authentifié, certificat ou
+> accès aux boîtes Gmail/Outlook) : terminer les vérifications **possibles** et
+> **marquer précisément** les scénarios **bloqués**, en distinguant les tests
+> **simulés** des livraisons **réelles confirmées**.

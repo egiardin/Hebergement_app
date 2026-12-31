@@ -96,6 +96,21 @@ RELAY_PASSWORD_VAR = (
 ).strip()
 RELAY_NAME = (os.environ.get("PREPROD_RELAY_NAME") or "smarthost").strip()
 
+# **Activation du relais Brevo** — distincte de `INVITE_SENDER_DOMAINS` (voir
+# `app.mailer`) : la seconde ne limite que le **choix de l'expéditeur** des
+# invitations, celle-ci énumère les **domaines dont le courrier distant** passe par
+# le relais sortant. Le relais n'est sélectionné que pour un expéditeur
+# **authentifié côté serveur** (`source == 'authenticated'`) dont le domaine
+# d'**enveloppe** figure dans cette liste ; la remise **locale** reste prioritaire
+# et tout autre cas garde la règle sortante précédente (route MX directe par
+# défaut). Vide = aucune activation : un relais configuré sans domaine activé
+# **arrête** l'opérateur (voir `relay_env`).
+RELAY_DOMAINS = tuple(
+    part.strip().lower()
+    for part in (os.environ.get("PREPROD_RELAY_DOMAINS") or "").split(",")
+    if part.strip()
+)
+
 
 def pilot_env() -> dict[str, str]:
     """Identifiants propres au pilote, ou arrêt nommant précisément ce qui manque."""
@@ -132,8 +147,10 @@ def relay_env() -> dict[str, object] | None:
     Renvoie `None` quand aucun relais n'est demandé (`RELAY_HOST` vide) : la
     recette locale tourne alors sans relais, route MX par défaut intacte. Dès
     qu'un hôte est renseigné, le relais **doit** être complet : un relais
-    configuré sans identifiants **arrête** l'opérateur maintenant, avec le nom de
-    ce qui manque, plutôt que de déclarer une route inutilisable.
+    configuré sans identifiants **ou sans domaine activé** (`RELAY_DOMAINS`,
+    `PREPROD_RELAY_DOMAINS`) **arrête** l'opérateur maintenant, avec le nom de ce
+    qui manque, plutôt que de déclarer une route inutilisable ou d'envoyer **tout**
+    le courrier distant au relais.
 
     Le mot de passe lui-même n'est **jamais** lu ici : seul le **nom** de la
     variable d'environnement de Stalwart est transmis (`password_var`), et
@@ -146,6 +163,8 @@ def relay_env() -> dict[str, object] | None:
         missing.append("PREPROD_RELAY_USER")
     if not RELAY_PASSWORD_VAR:
         missing.append("PREPROD_RELAY_PASSWORD_VAR (nom de la variable du secret)")
+    if not RELAY_DOMAINS:
+        missing.append("PREPROD_RELAY_DOMAINS (domaines dont le courrier passe par le relais)")
     if missing:
         raise SystemExit(
             f"Relais sortant configuré ({RELAY_HOST}) mais identifiants manquants — "
@@ -158,6 +177,7 @@ def relay_env() -> dict[str, object] | None:
         "password_var": RELAY_PASSWORD_VAR,
         "name": RELAY_NAME,
         "implicit_tls": RELAY_IMPLICIT_TLS,
+        "domains": RELAY_DOMAINS,
     }
 
 
@@ -226,6 +246,7 @@ __all__ = [
     "RELAY_USER",
     "RELAY_PASSWORD_VAR",
     "RELAY_NAME",
+    "RELAY_DOMAINS",
     "mask_dsn",
     "pilot_env",
     "pierre_env",

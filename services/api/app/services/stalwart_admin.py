@@ -14,7 +14,8 @@ complet même en fonctionnement normal et doit être retiré en production.
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable
+import re
+from typing import Any, Callable, Iterable
 
 from .jmap_client import CORE, MAIL, JMAP_ID, JMAPClient, JMAPError
 
@@ -39,6 +40,13 @@ DEFAULT_OUTBOUND_ROUTE: dict[str, Any] = {
     "match": {"0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}},
     "else": "'mx'",
 }
+
+# Forme **normale** d'un domaine de relais retenu pour Brevo. Le domaine est inséré
+# dans l'expression Stalwart (entre guillemets simples) : le contrôle refuse tout ce
+# qui pourrait sortir de la chaîne (guillemets, espaces, opérateurs) avant écriture.
+_RELAY_DOMAIN_PATTERN = re.compile(
+    r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+)
 
 # Permissions Stalwart coupées par une **suspension** (`permissions` du compte).
 # `authenticate` ferme toute connexion (JMAP, IMAP, SMTP de soumission) ; les deux
@@ -391,16 +399,33 @@ class StalwartAdmin(JMAPClient):
         Sans argument, la règle **d'origine** de Stalwart est réinstallée
         (`DEFAULT_OUTBOUND_ROUTE` : remise locale puis route MX directe) — c'est la
         « restauration » qui rend la remise MX directe de nouveau effective après
-        qu'un relais sortant a été sélectionné.
+        qu'un relais sortant a été sélectionné. Avec une expression **conservée**
+        (capturée par `on_previous`), c'est **exactement** elle qui est réinstallée,
+        y compris une règle **personnalisée** d'origine.
+
+        La lecture précède l'écriture (singleton lu par son identifiant ; absent ⇒
+        erreur) ; la modification est **confirmée** (`notUpdated` traité comme un
+        échec, identifiant visé absent de `updated` ⇒ non confirmé) puis la
+        stratégie est **relue** pour vérifier la règle effective avant de rendre
+        la main.
         """
         strategy = await self._outbound_strategy()
         if strategy is None:
             raise JMAPError("outboundStrategyMissing")
-        restored = copy.deepcopy(expression) if expression is not None else copy.deepcopy(DEFAULT_OUTBOUND_ROUTE)
-        await self.admin_call(
-            f"x:{MTA_OUTBOUND_STRATEGY}/set",
-            update={strategy["id"]: {"route": restored}},
+        restored = (
+            copy.deepcopy(expression)
+            if expression is not None
+            else copy.deepcopy(DEFAULT_OUTBOUND_ROUTE)
         )
+        target_id = strategy.get("id") or SINGLETON_ID
+        result = await self._set(
+            MTA_OUTBOUND_STRATEGY, update={target_id: {"route": restored}}
+        )
+        _reject_refusals(result, update=target_id)
+        _confirm_updated(result, target_id)
+        confirmed = await self._outbound_strategy()
+        if confirmed is None or confirmed.get("route") != restored:
+            raise JMAPError("outboundRouteUnconfirmed", uncertain=True)
 
     async def ensure_outbound_relay(
         self,
@@ -408,6 +433,7 @@ class StalwartAdmin(JMAPClient):
         host: str,
         password_variable: str,
         name: str,
+        domains: Iterable[str],
         port: int = SUBMISSION_PORT,
         username: str = "",
         implicit_tls: bool = False,
@@ -426,16 +452,20 @@ class StalwartAdmin(JMAPClient):
            passe est **lu par Stalwart** dans **sa propre** variable
            d'environnement `password_variable` — aucun secret n'est transmis ici,
            ni écrit en base ni en dépôt ;
-        2. l'expression `route` de la stratégie sortante sélectionne cette route
-           pour **tout** courrier **distant** (`else`), le courrier **local**
-           restant remis dans les boîtes du serveur (`is_local_domain`) — le
-           courrier déjà hébergé (`pierre-ai.fr` et ses sous-domaines) n'est donc
-           pas dévié. La route **MX directe** reste disponible : la règle
-           précédente est capturée avant l'écriture et `restore_outbound_route`
-           la réinstalle.
+        2. l'expression `route` de la stratégie sortante applique la règle
+           **restrictive** : le courrier d'un domaine **hébergé** reste `local`
+           (remise dans les boîtes du serveur, **en priorité**) ; un courrier
+           **distant** n'est remis au relais que si l'**expéditeur est authentifié
+           côté serveur** (`source == 'authenticated'`) **et** que le domaine de
+           l'**enveloppe** (`sender_domain`) est **activé** (`domains`). **Tout
+           autre cas** garde le comportement antérieur (règle `else` précédente,
+           par défaut la route **MX directe**). Un simple en-tête `From` ou un
+           message entrant non authentifié ne peut donc **pas** sélectionner le
+           relais ; la règle précédente est capturée avant l'écriture et
+           `restore_outbound_route` la réinstalle.
 
         ``on_previous`` reçoit la règle `route` **d'avant** la sélection (ou la
-        règle d'origine si la stratégie était absente) : l'appelant peut la
+        règle d'origine si la stratégie n'en portait pas) : l'appelant peut la
         **conserver** pour une restauration explicite ultérieure.
 
         Renvoie `True` si la route a été **créée** (`False` si elle existait déjà
@@ -445,6 +475,30 @@ class StalwartAdmin(JMAPClient):
             raise ValueError("Un relais sortant exige un hôte.")
         if not name:
             raise ValueError("Un relais sortant exige un nom de route.")
+        active_domains = tuple(domains or ())
+        if not active_domains:
+            raise ValueError("Un relais sortant exige au moins un domaine activé.")
+
+        # La stratégie est **lue avant toute écriture** : sans singleton lisible,
+        # l'activation s'arrête **ici**, avant même de créer la route — rien n'est
+        # laissé à moitié posé.
+        strategy = await self._outbound_strategy()
+        if strategy is None:
+            raise JMAPError("outboundStrategyMissing")
+
+        # Règle sortante **précédente** capturée **avant** toute écriture : c'est
+        # elle que l'appelant restaure pour revenir à la remise MX directe (ou à
+        # une règle personnalisée déjà en place).
+        current_route = strategy.get("route")
+        previous = copy.deepcopy(current_route) if isinstance(current_route, dict) else None
+        fallback = (
+            previous["else"]
+            if isinstance(previous, dict) and isinstance(previous.get("else"), str)
+            else "'mx'"
+        )
+        route_expression = self._relay_route_expression(
+            name, domains=active_domains, fallback=fallback
+        )
 
         fields: dict[str, Any] = {
             "@type": "Relay",
@@ -467,59 +521,107 @@ class StalwartAdmin(JMAPClient):
             ),
         }
 
-        # Règle sortante **précédente** capturée **avant** toute écriture : c'est
-        # elle que l'appelant restaure pour revenir à la remise MX directe.
-        previous = await self.outbound_route_expression()
-
         existing = {route.get("name"): route for route in await self._objects(MTA_ROUTE)}
         route = existing.get(name)
         created = route is None
         if created:
-            await self.admin_call(f"x:{MTA_ROUTE}/set", create={"new": fields})
+            written = await self._set(MTA_ROUTE, create={"new": fields})
+            _reject_refusals(written, create="new")
         else:
-            await self.admin_call(f"x:{MTA_ROUTE}/set", update={route["id"]: dict(fields)})
+            written = await self._set(MTA_ROUTE, update={route["id"]: dict(fields)})
+            _reject_refusals(written, update=route["id"])
 
-        await self._select_route(name)
+        # Activation : peut échouer **après** l'écriture de la route. L'état effectif
+        # est alors relu pour signaler clairement ce qui reste en place.
+        try:
+            await self._select_route(name, domains=active_domains, strategy=strategy)
+        except JMAPError as exc:
+            effective = await self._safe_outbound_route()
+            if effective == route_expression:
+                raise JMAPError("relayActivatedDespiteError", uncertain=True) from exc
+            raise JMAPError("relayLeftoverRoute", uncertain=True) from exc
+
         if on_previous is not None:
             on_previous(
                 previous if previous is not None else copy.deepcopy(DEFAULT_OUTBOUND_ROUTE)
             )
         return created
 
-    async def _select_route(self, name: str) -> None:
-        """Fait pointer la stratégie sortante vers la route `name`.
+    @staticmethod
+    def _relay_route_expression(
+        name: str, *, domains: Iterable[str], fallback: str
+    ) -> dict[str, Any]:
+        """Expression `route` restrictive : **locale** d'abord, **relais activé** ensuite.
 
-        Le courrier d'un domaine **hébergé** reste `local` ; **tout le reste**
-        (courrier distant, dont la boîte externe du membre) est remis via la route
-        `name` — c'est le rôle d'un « smart host ». La stratégie est un singleton :
-        on la **lit** par son identifiant, puis on la **met à jour** (jamais une
-        interrogation par `/query`, qui répondrait `unknownMethod`).
+        L'ordre des `match` est décisif : la **remise locale** (`is_local_domain`)
+        est évaluée en premier, donc un destinataire hébergé reste livré dans les
+        boîtes du serveur. Le relais n'est sélectionné que pour un expéditeur
+        **authentifié côté serveur** (`source == 'authenticated'`) dont le domaine
+        d'**enveloppe** (`sender_domain`) est l'un des domaines **activés**.
+        ``fallback`` est la règle précédente conservée pour tout autre cas.
         """
-        route_expression: dict[str, Any] = {
-            "else": f"'{name}'",
-            "match": {
-                "0": {
-                    "if": "is_local_domain(rcpt_domain)",
-                    "then": "'local'",
-                }
-            },
+        match: dict[str, Any] = {
+            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}
         }
-        strategy = await self._outbound_strategy()
+        index = 1
+        for domain in domains:
+            normalized = (domain or "").strip().lower()
+            if not _RELAY_DOMAIN_PATTERN.fullmatch(normalized):
+                raise ValueError(f"Domaine de relais invalide : {domain!r}")
+            match[str(index)] = {
+                "if": f"source == 'authenticated' && sender_domain == '{normalized}'",
+                "then": f"'{name}'",
+            }
+            index += 1
+        return {"match": match, "else": fallback}
+
+    async def _safe_outbound_route(self) -> dict[str, Any] | None:
+        """Expression `route` effective, ou `None` si la relecture échoue.
+
+        Sert à **signaler l'état réel** après une activation qui a échoué : la
+        relecture ne doit jamais masquer l'erreur d'origine par une seconde erreur.
+        """
+        try:
+            return await self.outbound_route_expression()
+        except JMAPError:
+            return None
+
+    async def _select_route(
+        self, name: str, *, domains: Iterable[str], strategy: dict[str, Any] | None = None
+    ) -> None:
+        """Fait pointer la stratégie sortante vers la route `name` (règle **restrictive**).
+
+        Le domaine **hébergé** reste `local` ; le relais n'est sélectionné que pour
+        un expéditeur **authentifié** d'un domaine **activé** ; tout autre cas garde
+        la règle `else` précédente. La stratégie est un **singleton** : on la **lit**
+        par son identifiant (jamais une interrogation par `/query`, qui répondrait
+        `unknownMethod`), puis on la **met à jour** par `/set update`. Un singleton
+        absent **arrête** l'activation (erreur explicite) plutôt que d'être recréé à
+        l'aveugle ; la modification est **confirmée** puis la stratégie **relue**
+        pour vérifier la règle effective avant d'annoncer un succès.
+        """
         if strategy is None:
-            await self.admin_call(
-                f"x:{MTA_OUTBOUND_STRATEGY}/set",
-                create={
-                    "new": {
-                        "@type": MTA_OUTBOUND_STRATEGY,
-                        "route": route_expression,
-                    }
-                },
-            )
-            return
-        await self.admin_call(
-            f"x:{MTA_OUTBOUND_STRATEGY}/set",
-            update={strategy["id"]: {"route": route_expression}},
+            strategy = await self._outbound_strategy()
+        if strategy is None:
+            raise JMAPError("outboundStrategyMissing")
+        current_route = strategy.get("route")
+        previous_else = (
+            current_route.get("else")
+            if isinstance(current_route, dict) and isinstance(current_route.get("else"), str)
+            else "'mx'"
         )
+        route_expression = self._relay_route_expression(
+            name, domains=domains, fallback=previous_else
+        )
+        target_id = strategy.get("id") or SINGLETON_ID
+        result = await self._set(
+            MTA_OUTBOUND_STRATEGY, update={target_id: {"route": route_expression}}
+        )
+        _reject_refusals(result, update=target_id)
+        _confirm_updated(result, target_id)
+        confirmed = await self._outbound_strategy()
+        if confirmed is None or confirmed.get("route") != route_expression:
+            raise JMAPError("outboundRouteUnconfirmed", uncertain=True)
 
     async def suspend_account(
         self,
