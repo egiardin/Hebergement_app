@@ -13,6 +13,7 @@ import urllib.parse
 from cryptography.fernet import Fernet
 
 from app.config import DATABASE_URL
+from app.services.stalwart_admin import DEFAULT_RELAY_NAME
 
 # Mots de passe déterministes des boîtes de test (le corpus doit être rejouable).
 MAILBOX_PASSWORD = os.environ.get("FIXTURE_MAILBOX_PASSWORD", "HotelTest123!")
@@ -94,7 +95,9 @@ RELAY_USER = (os.environ.get("PREPROD_RELAY_USER") or "").strip()
 RELAY_PASSWORD_VAR = (
     os.environ.get("PREPROD_RELAY_PASSWORD_VAR") or "PIERRE_RELAY_PASSWORD"
 ).strip()
-RELAY_NAME = (os.environ.get("PREPROD_RELAY_NAME") or "smarthost").strip()
+RELAY_NAME = (
+    os.environ.get("PREPROD_RELAY_NAME") or DEFAULT_RELAY_NAME
+).strip()
 
 # **Activation du relais Brevo** — distincte de `INVITE_SENDER_DOMAINS` (voir
 # `app.mailer`) : la seconde ne limite que le **choix de l'expéditeur** des

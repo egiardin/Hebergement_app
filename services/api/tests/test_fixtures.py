@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import re
 from pathlib import Path
@@ -16,7 +17,10 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
-from app.services.stalwart_admin import AccountConflict
+from app.services.stalwart_admin import (
+    RELAY_ROUTE_DESCRIPTION,
+    AccountConflict,
+)
 from fixtures import assets, corpus, dataset, mailboxes, pilot, settings
 
 SESSION_URL = "http://jmap.test/jmap/session"
@@ -753,6 +757,7 @@ def _admin_with(
     record=None,
     *,
     refuse_route_update=False,
+    refuse_route_create=False,
     refuse_strategy_update=False,
 ):
     """`StalwartAdmin` dont l'API de gestion est remplacée par des doublures.
@@ -763,9 +768,10 @@ def _admin_with(
     `unknownMethod`) et **modifié en place** par `/set update`, comme le ferait
     Stalwart : la **relecture de confirmation** voit donc la règle réellement
     écrite. `record` retient les appels `x:<Type>/get` et `x:<Type>/set` ;
-    `refuse_route_update` fait refuser l'écriture de la **route** (`MtaRoute`) et
-    `refuse_strategy_update` celle de la **stratégie sortante** — l'un comme l'autre
-    renvoie un `notUpdated` (refus **certain**, traité comme un échec).
+    `refuse_route_update` fait refuser l'écriture de la **route** (`MtaRoute`),
+    `refuse_route_create` sa **création** (nom pris entre la lecture et l'écriture)
+    et `refuse_strategy_update` celle de la **stratégie sortante** — l'un comme
+    l'autre renvoie un `notUpdated`/`notCreated` (refus **certain**, échec).
     """
     from app.services.stalwart_admin import StalwartAdmin
 
@@ -789,7 +795,19 @@ def _admin_with(
                         strategy.update(patch)
             return {"updated": {target: None for target in update}}
         if method == "x:MtaRoute/set":
+            create = arguments.get("create") or {}
             update = arguments.get("update") or {}
+            if create:
+                # Le nom a pu être pris **entre** la lecture et l'écriture : Stalwart
+                # refuse alors la création (`notCreated`), route existante intacte.
+                if refuse_route_create:
+                    return {"notCreated": {key: {"type": "serverFail"} for key in create}}
+                # La création **matérialise** la route : une réactivation ultérieure
+                # la relit et la met à jour sans doublon.
+                for key, fields in create.items():
+                    route = {"id": f"created-{key}", **fields}
+                    objects_by_type.setdefault("MtaRoute", []).append(route)
+                return {"created": {key: {"id": f"created-{key}"} for key in create}}
             if refuse_route_update:
                 return {"notUpdated": {target: {"type": "serverFail"} for target in update}}
             # `name` est en **lecture seule** chez Stalwart : un `update` qui le
@@ -798,7 +816,11 @@ def _admin_with(
             for target, patch in update.items():
                 if "name" in patch:
                     return {"notUpdated": {target: {"type": "invalidPatch"}}}
-            return {"created": {}, "updated": {}}
+            for target, patch in update.items():
+                for route in objects_by_type.setdefault("MtaRoute", []):
+                    if route.get("id") == target:
+                        route.update(patch)
+            return {"created": {}, "updated": {target: None for target in update}}
         return {}
 
     admin._objects = fake_objects
@@ -1671,7 +1693,14 @@ def test_ensure_outbound_relay_updates_existing_route():
     record: list = []
     admin = _admin_with(
         {
-            "MtaRoute": [{"id": "r1", "name": "smarthost", "host": "ancien.test"}],
+            "MtaRoute": [
+                {
+                    "id": "r1",
+                    "name": "smarthost",
+                    "host": "ancien.test",
+                    "description": RELAY_ROUTE_DESCRIPTION,
+                }
+            ],
             "MtaOutboundStrategy": [{"id": "singleton"}],
         },
         record,
@@ -1706,7 +1735,14 @@ def test_ensure_outbound_relay_reactivation_never_rewrites_the_read_only_name():
     record: list = []
     admin = _admin_with(
         {
-            "MtaRoute": [{"id": "r1", "name": "smarthost", "host": "ancien.test"}],
+            "MtaRoute": [
+                {
+                    "id": "r1",
+                    "name": "smarthost",
+                    "host": "ancien.test",
+                    "description": RELAY_ROUTE_DESCRIPTION,
+                }
+            ],
             "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
         },
         record,
@@ -1951,7 +1987,14 @@ def test_ensure_outbound_relay_reports_a_refused_route_write():
 
     admin = _admin_with(
         {
-            "MtaRoute": [{"id": "r1", "name": "smarthost", "host": "ancien.test"}],
+            "MtaRoute": [
+                {
+                    "id": "r1",
+                    "name": "smarthost",
+                    "host": "ancien.test",
+                    "description": RELAY_ROUTE_DESCRIPTION,
+                }
+            ],
             "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
         },
         refuse_route_update=True,
@@ -1966,6 +2009,247 @@ def test_ensure_outbound_relay_reports_a_refused_route_write():
             )
         )
     assert "notUpdated" in str(excinfo.value)
+
+
+def test_ensure_outbound_relay_stops_on_a_name_collision():
+    """Régression : une route **opérateur** homonyme arrête l'activation **avant tout `/set`**.
+
+    L'opérateur peut avoir une route **nommée comme celle que Brevo réclame** (ici
+    `brevo-hotel-pilote`), pointant vers un **autre** hôte SMTP, avec une règle qui
+    y envoie du courrier. Sans le marqueur de gestion (`description`), cette route
+    ne doit **jamais** être réutilisée : sinon la règle continuerait de **nommer**
+    la route tout en voyant son courrier partir vers Brevo. L'activation
+    **s'arrête** donc sur une erreur qui **nomme** la collision, et la route
+    **complète** comme la stratégie sortante restent **exactement** dans leur état
+    initial. Ce test **échoue sur `8feaa3e`**, dont l'activation mettait à jour la
+    route homonyme (et redirigeait ce courrier).
+    """
+    from app.services.stalwart_admin import RelayNameConflict
+
+    operator_route = {
+        "id": "r-op",
+        "name": "brevo-hotel-pilote",
+        "host": "smtp.operateur.test",
+        "port": 25,
+        "protocol": "smtp",
+        "description": None,
+        "auth": {"@type": "None"},
+    }
+    operator_route_snapshot = copy.deepcopy(operator_route)
+    strategy_route = {
+        "match": {
+            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"},
+            "1": {
+                "if": "rcpt_domain == 'client.test'",
+                "then": "'brevo-hotel-pilote'",
+            },
+        },
+        "else": "'mx'",
+    }
+    objects = {
+        "MtaRoute": [operator_route],
+        "MtaOutboundStrategy": [
+            {"id": "singleton", "route": copy.deepcopy(strategy_route)}
+        ],
+    }
+    record: list = []
+    admin = _admin_with(objects, record)
+
+    with pytest.raises(RelayNameConflict) as excinfo:
+        asyncio.run(
+            admin.ensure_outbound_relay(
+                host="smtp-relay.brevo.com",
+                username="pierre",
+                password_variable="PIERRE_RELAY_PASSWORD",
+                name="brevo-hotel-pilote",
+                domains=["hotel-pilote.pierre-ai.fr"],
+            )
+        )
+    # L'erreur **nomme** la route en collision.
+    assert "brevo-hotel-pilote" in str(excinfo.value)
+    # Aucune écriture : ni route, ni stratégie sortante.
+    assert all(method != "x:MtaRoute/set" for method, _ in record)
+    assert all(method != "x:MtaOutboundStrategy/set" for method, _ in record)
+    # Route **complète** et stratégie sortante **identiques** à l'état initial.
+    assert objects["MtaRoute"] == [operator_route_snapshot]
+    assert objects["MtaOutboundStrategy"][0]["route"] == strategy_route
+
+
+def test_ensure_outbound_relay_keeps_the_route_when_creation_is_refused():
+    """Nom pris **entre** la lecture et l'écriture : l'erreur est **gardée**.
+
+    La lecture ne voit aucune route au nom demandé (⇒ création), mais Stalwart
+    refuserait la création (`notCreated`) parce que le nom a été pris
+    **entre-temps** : on **propage** l'erreur, sans toucher la stratégie sortante
+    (aucune activation n'a lieu).
+    """
+    from app.services.jmap_client import JMAPError
+
+    objects = {
+        "MtaRoute": [],
+        "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+    }
+    record: list = []
+    admin = _admin_with(objects, record, refuse_route_create=True)
+
+    with pytest.raises(JMAPError) as excinfo:
+        asyncio.run(
+            admin.ensure_outbound_relay(
+                host="smtp-relay.brevo.com",
+                username="pierre",
+                password_variable="PIERRE_RELAY_PASSWORD",
+                name="brevo-hotel-pilote",
+                domains=["hotel-pilote.pierre-ai.fr"],
+            )
+        )
+    assert "notCreated" in str(excinfo.value)
+    # La route créée entre-temps n'est **pas** touchée par ce provisioning.
+    assert objects["MtaRoute"] == []
+    assert all(method != "x:MtaOutboundStrategy/set" for method, _ in record)
+    assert objects["MtaOutboundStrategy"][0]["route"] == {"else": "'mx'"}
+
+
+def test_ensure_outbound_relay_under_a_distinct_name_keeps_the_smarthost_relay():
+    """Activer `brevo-hotel-pilote` **à côté** d'un relais `smarthost` existant.
+
+    Le relais `smarthost` de l'opérateur (route **et** règle) reste **intact** :
+    seul le courrier du domaine pilote, expéditeur **authentifié**, emprunte la
+    route Brevo. La règle existante continue de joindre `smarthost`, avec
+    **exactement** la même condition.
+    """
+    smarthost_route = {
+        "id": "r-smart",
+        "name": "smarthost",
+        "host": "smtp.smart.test",
+        "description": None,
+    }
+    smarthost_snapshot = copy.deepcopy(smarthost_route)
+    previous_route = {
+        "match": {
+            "0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"},
+            "1": {"if": "sender_domain == 'partenaire.test'", "then": "'smarthost'"},
+        },
+        "else": "'mx'",
+    }
+    objects = {
+        "MtaRoute": [smarthost_route],
+        "MtaOutboundStrategy": [
+            {"id": "singleton", "route": copy.deepcopy(previous_route)}
+        ],
+    }
+    record: list = []
+    admin = _admin_with(objects, record)
+
+    created = asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp-relay.brevo.com",
+            username="pierre",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="brevo-hotel-pilote",
+            domains=["hotel-pilote.pierre-ai.fr"],
+        )
+    )
+    assert created is True
+    # Le relais `smarthost` de l'opérateur n'est **pas** modifié.
+    assert smarthost_route == smarthost_snapshot
+    route_updates = [
+        args["update"]
+        for method, args in record
+        if method == "x:MtaRoute/set" and "update" in args
+    ]
+    assert all("r-smart" not in update for update in route_updates)
+
+    expression = objects["MtaOutboundStrategy"][0]["route"]
+    base = {
+        "is_local_domain(rcpt_domain)": False,
+        "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'": False,
+        "sender_domain == 'partenaire.test'": False,
+    }
+    # Courrier **pilote authentifié** → route Brevo dédiée.
+    assert _branch_for(
+        expression,
+        {
+            **base,
+            "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'": True,
+        }.__getitem__,
+    ) == "'brevo-hotel-pilote'"
+    # La règle existante joint toujours `smarthost`.
+    assert _branch_for(
+        expression, {**base, "sender_domain == 'partenaire.test'": True}.__getitem__
+    ) == "'smarthost'"
+
+
+def test_ensure_outbound_relay_reactivation_is_idempotent_then_restores():
+    """Deux activations : **une** route Brevo, **une** série de branches, puis retour.
+
+    La première activation **crée** la route `brevo-hotel-pilote` ; la seconde la
+    **réutilise** (marqueur de gestion) sans en créer une deuxième, et ne laisse
+    qu'**une** branche Brevo par domaine activé. La règle précédente, capturée
+    avant la première écriture, est réinstallée **à l'identique**.
+    """
+    objects = {
+        "MtaRoute": [],
+        "MtaOutboundStrategy": [{"id": "singleton", "route": {"else": "'mx'"}}],
+    }
+    previous: list = []
+    admin = _admin_with(objects)
+
+    first = asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp-relay.brevo.com",
+            username="pierre",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="brevo-hotel-pilote",
+            domains=["hotel-pilote.pierre-ai.fr"],
+            on_previous=previous.append,
+        )
+    )
+    second = asyncio.run(
+        admin.ensure_outbound_relay(
+            host="smtp-relay.brevo.com",
+            username="pierre",
+            password_variable="PIERRE_RELAY_PASSWORD",
+            name="brevo-hotel-pilote",
+            domains=["hotel-pilote.pierre-ai.fr"],
+        )
+    )
+    assert (first, second) == (True, False)
+    # **Une seule** route Brevo, malgré deux activations.
+    brevo_routes = [
+        route for route in objects["MtaRoute"] if route.get("name") == "brevo-hotel-pilote"
+    ]
+    assert len(brevo_routes) == 1
+    assert brevo_routes[0]["description"] == RELAY_ROUTE_DESCRIPTION
+    # **Une seule** branche Brevo pour le domaine activé.
+    expression = objects["MtaOutboundStrategy"][0]["route"]
+    brevo_branches = [
+        branch
+        for _, branch in sorted(expression["match"].items(), key=lambda item: int(item[0]))
+        if branch.get("then") == "'brevo-hotel-pilote'"
+    ]
+    assert brevo_branches == [
+        {
+            "if": "source == 'authenticated' && sender_domain == 'hotel-pilote.pierre-ai.fr'",
+            "then": "'brevo-hotel-pilote'",
+        }
+    ]
+    # Retour arrière : la règle **précédente** est réinstallée exactement.
+    assert previous == [{"else": "'mx'"}]
+    asyncio.run(admin.restore_outbound_route(previous[0]))
+    assert objects["MtaOutboundStrategy"][0]["route"] == previous[0]
+
+
+def test_relay_name_defaults_to_the_dedicated_brevo_route():
+    """Le nom de route **par défaut** du pilote est la route dédiée `brevo-hotel-pilote`.
+
+    Sans surcharge `PREPROD_RELAY_NAME`, le provisionnement vise la route dédiée
+    (le `description` de gestion la distingue d'une route homonyme de l'opérateur).
+    """
+    from app.services.stalwart_admin import DEFAULT_RELAY_NAME
+
+    assert DEFAULT_RELAY_NAME == "brevo-hotel-pilote"
+    # `settings.RELAY_NAME` est le défaut : aucune surcharge dans l'environnement de test.
+    assert settings.RELAY_NAME == DEFAULT_RELAY_NAME
 
 
 def test_ensure_outbound_relay_signals_a_leftover_route_when_activation_fails():

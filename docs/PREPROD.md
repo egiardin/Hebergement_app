@@ -245,7 +245,8 @@ docker compose -f docker-compose.yml -f docker-compose.preprod.yml up -d --build
   route MX par défaut **intacte**), `PREPROD_RELAY_PORT` (défaut `587`),
   `PREPROD_RELAY_IMPLICIT_TLS` (défaut `false` = STARTTLS), `PREPROD_RELAY_USER`,
   `PREPROD_RELAY_PASSWORD_VAR` (défaut `PIERRE_RELAY_PASSWORD`),
-  `PREPROD_RELAY_NAME` (défaut `smarthost`) et `PREPROD_RELAY_DOMAINS` (CSV, vide par
+  `PREPROD_RELAY_NAME` (défaut `brevo-hotel-pilote`, **route dédiée**) et
+  `PREPROD_RELAY_DOMAINS` (CSV, vide par
   défaut). **Aucun secret dans le dépôt** : le mot de passe est lu par **Stalwart**
   dans sa **propre** variable d'environnement (`PIERRE_RELAY_PASSWORD`), renseignée
   au déploiement. Le relais n'est **pas** appliqué à **tout** le courrier distant :
@@ -1184,8 +1185,26 @@ variables dans `PATH_TO_ENV` sur la **machine serveur** (§2), jamais dans le d�
 | **TLS implicite** (`PREPROD_RELAY_IMPLICIT_TLS`) | `false` = STARTTLS (587), `true` = TLS implicite (465) | `false` |
 | **Utilisateur SMTP** (`PREPROD_RELAY_USER`) | identifiant du relais fourni par le prestataire | — |
 | **Mot de passe — variable** (`PREPROD_RELAY_PASSWORD_VAR`) | **nom** de la variable d'environnement lue par Stalwart | `PIERRE_RELAY_PASSWORD` |
-| **Nom de la route** (`PREPROD_RELAY_NAME`) | nom de la route `Relay` côté Stalwart | `smarthost` |
+| **Nom de la route** (`PREPROD_RELAY_NAME`) | nom de la route `Relay` côté Stalwart (**route dédiée** au pilote) | `brevo-hotel-pilote` |
 | **Domaines relayés** (`PREPROD_RELAY_DOMAINS`) | domaines dont le courrier distant passe par le prestataire (CSV) | `hotel-pilote.pierre-ai.fr` (**vide = aucun relais**) |
+
+> **Nom de route réservé — pas de collision silencieuse.** La route créée par le
+> provisionnement est **dédiée** au pilote : elle porte une `description` de gestion
+> (`pierre:managed-outbound-relay`) qui l'**identifie** — le nom **seul** ne suffit
+> **pas**. **Avant tout `/set`** (route ou stratégie sortante), le provisionnement
+> vérifie que le nom demandé est **libre** :
+> - **nom libre** → la route dédiée est **créée**, puis les branches Brevo activées ;
+> - **route reconnue** comme la route gérée (elle porte la `description` de gestion)
+>   → **réutilisée idempotemment** (réglages réécrits sans recréer la route ni
+>   renvoyer `name`, **en lecture seule** chez Stalwart) ;
+> - **route tierce ou provenance ambiguë** (nom déjà pris **sans** la `description`
+>   de gestion) → l'activation **s'arrête avant toute écriture** sur une erreur qui
+>   **nomme la collision** (`RelayNameConflict`) : la route homonyme et la stratégie
+>   sortante restent **intactes**. Une règle de l'opérateur qui pointerait vers cette
+>   route **garde donc sa destination** — son courrier **ne part pas** vers Brevo.
+>
+> Si la création est **refusée** parce que le nom a été pris **entre la lecture et
+> l'écriture**, l'erreur est **conservée** et la route existante reste intacte.
 
 Deux secrets **côté serveur** (jamais dans le dépôt) :
 
@@ -1391,7 +1410,7 @@ s'active par `INVITE_MAIL_MODE=smtp`.
 | `PREPROD_RELAY_USER` | identifiant SMTP Brevo | *(compte Brevo)* |
 | `PREPROD_RELAY_PASSWORD_VAR` | **nom** du secret lu par Stalwart | `PIERRE_RELAY_PASSWORD` |
 | `PREPROD_RELAY_PASSWORD` | valeur du secret (jamais affichée) | *(hors dépôt)* |
-| `PREPROD_RELAY_NAME` | nom de la route sortante | `smarthost` |
+| `PREPROD_RELAY_NAME` | nom de la route sortante (**route dédiée** au pilote) | `brevo-hotel-pilote` |
 | **`PREPROD_RELAY_DOMAINS`** | **domaines dont le courrier distant passe par Brevo** (CSV) | `hotel-pilote.pierre-ai.fr` |
 | `INVITE_MAIL_MODE` | envoi réel (sinon `outbox`) | `smtp` |
 | `INVITE_BASE_URL` | liens d'activation **en préprod** | `https://app-test.pierre-ai.fr` |

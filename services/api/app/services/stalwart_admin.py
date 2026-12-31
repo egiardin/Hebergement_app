@@ -63,6 +63,20 @@ _RELAY_BRANCH_PATTERN = re.compile(
     r"^source == 'authenticated' && sender_domain == '[^']+'$"
 )
 
+# Nom de route **par défaut** du relais Brevo de l'hôtel pilote. La route est
+# **dédiée** à ce provisioning : on ne la confond **pas** avec une route de
+# l'opérateur — voir `RELAY_ROUTE_DESCRIPTION`.
+DEFAULT_RELAY_NAME = "brevo-hotel-pilote"
+
+# `description` **réservée** qui **signe** la route sortante **gérée** par ce
+# provisioning. Le **nom seul** ne suffit **pas** à reconnaître notre route : une
+# route de l'opérateur peut porter le même nom tout en pointant ailleurs. On écrit
+# cette `description` à la **création** et on ne **réutilise** (mise à jour
+# idempotente) **qu'**une route qui la porte — toute route homonyme **sans** ce
+# marqueur est une **collision** (`RelayNameConflict`) : l'activation s'arrête
+# **avant tout `/set`**, route et stratégie sortante laissées **intactes**.
+RELAY_ROUTE_DESCRIPTION = "pierre:managed-outbound-relay"
+
 
 def _match_key_order(key: Any) -> tuple[int, Any]:
     """Ordre des clés de `match` : numérique croissant, puis clés non numériques.
@@ -100,6 +114,23 @@ class AccountConflict(Exception):
     def __init__(self, address: str):
         super().__init__(f"Compte Stalwart déjà présent : {address}")
         self.address = address
+
+
+class RelayNameConflict(Exception):
+    """Le nom de route demandé est déjà pris par une route **non gérée**.
+
+    On n'écrase **jamais** une route de l'opérateur : l'activation s'arrête **avant
+    tout `/set`** — la route homonyme et la stratégie sortante restent **intactes**.
+    Une route homonyme n'est réutilisée **que** si elle est **reconnue** comme la
+    route dédiée (voir `RELAY_ROUTE_DESCRIPTION`).
+    """
+
+    def __init__(self, name: str):
+        super().__init__(
+            f"Route sortante « {name} » déjà présente et non reconnue comme gérée : "
+            "activation interrompue, route et stratégie sortante laissées intactes."
+        )
+        self.name = name
 
 
 def _reject_refusals(
@@ -498,6 +529,13 @@ class StalwartAdmin(JMAPClient):
         règle d'origine si la stratégie n'en portait pas) : l'appelant peut la
         **conserver** pour une restauration explicite ultérieure.
 
+        La route gérée est **reconnue** par sa `description` **réservée**
+        (`RELAY_ROUTE_DESCRIPTION`), **pas** par son seul nom : si le nom demandé est
+        **déjà pris** par une route qui ne porte **pas** ce marqueur (route tierce ou
+        provenance ambiguë), l'activation **s'arrête avant tout `/set`** en levant
+        `RelayNameConflict` — la route homonyme et la stratégie sortante restent
+        **intactes**.
+
         Renvoie `True` si la route a été **créée** (`False` si elle existait déjà
         et a seulement été mise à jour).
         """
@@ -532,6 +570,10 @@ class StalwartAdmin(JMAPClient):
             "port": port,
             "protocol": "smtp",
             "implicitTls": implicit_tls,
+            # `description` **réservée** : elle **signe** la route gérée par ce
+            # provisioning et permet de la **reconnaître** lors d'une réactivation.
+            # Le **nom seul** ne suffit pas (voir `RELAY_ROUTE_DESCRIPTION`).
+            "description": RELAY_ROUTE_DESCRIPTION,
             "auth": (
                 {
                     "@type": "Basic",
@@ -546,22 +588,37 @@ class StalwartAdmin(JMAPClient):
             ),
         }
 
+        # Contrôle **avant tout `/set`** sur la route. On n'écrase **jamais** une route
+        # de l'opérateur : si le nom demandé est **déjà pris** par une route qui **ne
+        # porte pas** notre marqueur `description`, c'est une **collision** — une
+        # règle de l'opérateur qui pointerait vers cette route continuerait de la
+        # **nommer** tout en voyant son courrier partir ailleurs. On s'arrête donc
+        # **ici**, avant la moindre écriture : la route homonyme et la stratégie
+        # sortante restent **intactes**.
         existing = {route.get("name"): route for route in await self._objects(MTA_ROUTE)}
         route = existing.get(name)
-        created = route is None
-        if created:
+        if route is None:
+            created = True
+            # Si le nom est pris **entre la lecture et l'écriture**, Stalwart refuse
+            # la création : on **garde l'erreur** (`_reject_refusals`) et la route
+            # existante reste **intacte**.
             written = await self._set(MTA_ROUTE, create={"new": fields})
             _reject_refusals(written, create="new")
-        else:
+        elif route.get("description") == RELAY_ROUTE_DESCRIPTION:
+            # Route **déjà gérée** par ce provisioning : réutilisation
+            # **idempotente** des réglages, sans recréer la route.
+            created = False
             # `name` est **en lecture seule** côté Stalwart : le renvoyer dans un
             # `update` fait refuser **tout** le patch (`invalidPatch: Cannot modify
             # read-only property`). On ne met à jour que les champs **mutables** ;
-            # la route **réutilisée** garde son nom — une réactivation remplace donc
-            # ses réglages sans recréer la route, y compris si une **autre** route de
-            # l'opérateur portait déjà ce nom.
+            # la route **réutilisée** garde son nom.
             update_fields = {key: value for key, value in fields.items() if key != "name"}
             written = await self._set(MTA_ROUTE, update={route["id"]: update_fields})
             _reject_refusals(written, update=route["id"])
+        else:
+            # Route homonyme **non reconnue** comme gérée (tierce ou provenance
+            # ambiguë) : **collision**, on n'écrit rien.
+            raise RelayNameConflict(name)
 
         # Activation : peut échouer **après** l'écriture de la route. L'état effectif
         # est alors relu pour signaler clairement ce qui reste en place.
